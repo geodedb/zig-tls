@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.29] - 2026-12-14
+
+### Changed
+
+- Publish the existing FIPS v0.1.4 dependency pin for the SONNY-6477
+  dependency convergence; no TLS API changes.
+
 ## [0.1.28] - 2026-11-15
 
 ### Changed
