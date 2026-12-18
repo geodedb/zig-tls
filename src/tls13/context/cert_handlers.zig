@@ -321,6 +321,26 @@ pub fn validateClientChainAndLeaf(
     return parsed.leaf;
 }
 
+/// SONNY-7881: the first non-leaf presented certificate that carries a
+/// configured anchor's subject and key, with that anchor's DER; null when
+/// none does. Unparseable certificates never match.
+fn presentedAnchor(
+    alloc: std.mem.Allocator,
+    chain: []const []const u8,
+    anchors: anytype,
+    anchor_spkis: []const []const u8,
+) ?struct { index: usize, der: []const u8 } {
+    var i: usize = 1;
+    while (i < chain.len) : (i += 1) {
+        var c = x509.parseCert(alloc, chain[i]) catch continue;
+        defer c.deinit(alloc);
+        for (anchors, anchor_spkis) |a, sp| {
+            if (std.mem.eql(u8, a.subject, c.subject_der) and std.mem.eql(u8, sp, c.spki)) return .{ .index = i, .der = a.der };
+        }
+    }
+    return null;
+}
+
 /// Build a complete path to a caller-pinned trust anchor and validate it.
 ///
 /// (a) Trust anchors by SPKI: each configured CA's SubjectPublicKeyInfo is
@@ -332,6 +352,12 @@ pub fn validateClientChainAndLeaf(
 ///     EVERY anchor the peer had not sent, so the chain walk (each
 ///     certificate signed by the next) failed as soon as a second, unrelated
 ///     anchor was configured.
+/// (c) SONNY-7881: a presented certificate (other than the leaf) with an
+///     anchor's subject AND key is that trust anchor (RFC 5280 §6.1.1(d)), so
+///     the path ends there and the anchor replaces it. WebPKI servers send
+///     their root cross-signed by an older root (Let's Encrypt Root YR by
+///     ISRG Root X1, GTS Root R4 by GlobalSign); the walk used to check that
+///     cross-signed copy against its own key and reject the chain.
 fn validateWithAnchors(
     alloc: std.mem.Allocator,
     chain: [][]const u8,
@@ -370,7 +396,13 @@ fn validateWithAnchors(
 
     var effective = std.ArrayList([]const u8).empty;
     defer effective.deinit(alloc);
-    try effective.appendSlice(alloc, chain);
+    if (presentedAnchor(alloc, chain, anchor_subjects.items, anchor_spkis.items)) |hit| {
+        // (c): end the path at the anchor itself.
+        try effective.appendSlice(alloc, chain[0..hit.index]);
+        try effective.append(alloc, hit.der);
+    } else {
+        try effective.appendSlice(alloc, chain);
+    }
     var added: usize = 0;
     while (added < anchor_subjects.items.len) : (added += 1) {
         var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch break;
@@ -595,6 +627,52 @@ test "cert_handlers: validateChainAndLeaf completes leaf-only chain via trusted_
     try std.testing.expectError(
         HandshakeError.CertificateValidationFailed,
         validateChainAndLeaf(std.testing.allocator, leaf_only[0..], now, sni, .secure, null, &wrong_anchor),
+    );
+}
+
+// SONNY-7881: real WebPKI servers send their root cross-signed by an older
+// root (Let's Encrypt Root YR by ISRG Root X1, Amazon Root CA 1 by
+// Starfield, GTS Root R4 by GlobalSign). A client pinning the self-signed
+// root must verify: the presented certificate with the anchor's name and key
+// IS the trust anchor, so the path ends there. Fixtures:
+// tests/test_certs/gen_cross_signed.sh.
+const cross = struct {
+    const root_a = @embedFile("cross_root_a.der");
+    const root_b = @embedFile("cross_root_b.der");
+    const a_by_b = @embedFile("cross_a_by_b.der");
+    const imposter = @embedFile("cross_imposter.der");
+    const inter = @embedFile("cross_inter.der");
+    const leaf = @embedFile("cross_leaf.der");
+    const now: i64 = 1798761600; // 2027-01-01, inside the fixtures' validity
+    const sni = "registry.example.test";
+
+    fn check(chain: []const []const u8, anchors: []const []const u8) !void {
+        var buf: [4][]const u8 = undefined;
+        @memcpy(buf[0..chain.len], chain);
+        var parsed = try validateChainLeafAndIssuer(std.testing.allocator, buf[0..chain.len], now, sni, .secure, null, anchors);
+        parsed.deinit(std.testing.allocator);
+    }
+};
+
+test "SONNY-7881: a presented cross-signed copy of the pinned root ends the path" {
+    try cross.check(&.{ cross.leaf, cross.inter, cross.a_by_b }, &.{cross.root_a});
+    // Several anchors, the matching one not first.
+    try cross.check(&.{ cross.leaf, cross.inter, cross.a_by_b }, &.{ @embedFile("gap838_ca.der"), cross.root_a });
+}
+
+test "SONNY-7881: pinning the cross-signer still completes the path" {
+    try cross.check(&.{ cross.leaf, cross.inter, cross.a_by_b }, &.{cross.root_b});
+    try cross.check(&.{ cross.leaf, cross.inter }, &.{cross.root_a});
+}
+
+test "SONNY-7881: an anchor's name with another key is not the anchor" {
+    try std.testing.expectError(
+        HandshakeError.CertificateValidationFailed,
+        cross.check(&.{ cross.leaf, cross.inter, cross.imposter }, &.{cross.root_a}),
+    );
+    try std.testing.expectError(
+        HandshakeError.CertificateValidationFailed,
+        cross.check(&.{ cross.leaf, cross.inter, cross.a_by_b }, &.{@embedFile("gap838_ca.der")}),
     );
 }
 

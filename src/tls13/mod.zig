@@ -282,4 +282,8 @@ pub const HandshakeError = types.HandshakeError;
 test {
     const std = @import("std");
     std.testing.refAllDecls(@This());
+    // SONNY-7881: refAllDecls does not reach the private context/
+    // submodules, so cert_handlers' inline chain-validation tests (GAP-0838
+    // included) were never compiled into any test binary.
+    _ = @import("context/cert_handlers.zig");
 }

@@ -2592,6 +2592,8 @@ pub const Context = struct {
             .supported_groups = self.config.supported_groups,
             .signature_algorithms = self.config.supported_signature_schemes,
             .alpn_protocols = self.config.alpn_protocols,
+            // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
+            .server_name = self.config.server_name,
             .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
             .cookie = cookie,
             .include_early_data = !retry and has_resumption_psk and self.config.enable_early_data,
