@@ -105,14 +105,35 @@ fn parseServerName(ctx: *ParseCtx, data: []const u8) anyerror!void {
     }
 }
 
+/// The host name to send as SNI, or null when none may be sent: RFC 6066 §3
+/// carries a DNS host name without its trailing dot; "Literal IPv4 and IPv6
+/// addresses are not permitted in HostName".
+pub fn sniHostName(server_name: ?[]const u8) ?[]const u8 {
+    var name = server_name orelse return null;
+    if (name.len > 0 and name[name.len - 1] == '.') name = name[0 .. name.len - 1];
+    if (name.len == 0 or name.len > 255) return null;
+    if (std.mem.indexOfScalar(u8, name, ':') != null) return null; // IPv6 literal (bracketed or not)
+    if (std.Io.net.Ip4Address.parse(name, 0)) |_| return null else |_| {}
+    return name;
+}
+
+/// SONNY-7881: emit server_name (RFC 6066 §3) for the configured host. It
+/// used to be a no-op, so a server choosing its certificate by SNI served
+/// its default one and every real-registry handshake failed validation.
 fn buildServerName(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
-    // The current buildClientHello does NOT emit server_name (the extension is
-    // managed by higher layers via Params only when a concrete hostname is
-    // supplied). Preserve that behavior: skip entirely. Keeping the handler
-    // slot so the table structure is uniform.
-    _ = ctx;
-    _ = out;
-    _ = alloc;
+    const name = sniHostName(ctx.params.server_name) orelse return;
+    const name_len: u16 = @intCast(name.len);
+    const list_len: u16 = name_len + 3; // name_type(1) + HostName length(2) + name
+    const ext_len: u16 = list_len + 2;
+    try out.appendSlice(alloc, &.{
+        0x00,                    0x00, // extension_type server_name
+        @intCast(ext_len >> 8),  @intCast(ext_len & 0xff),
+        @intCast(list_len >> 8), @intCast(list_len & 0xff),
+        0x00, // host_name
+        @intCast(name_len >> 8),
+        @intCast(name_len & 0xff),
+    });
+    try out.appendSlice(alloc, name);
 }
 
 // ============================================================================
@@ -539,6 +560,7 @@ fn buildSupportedVersions(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.me
 // ============================================================================
 pub const HANDLERS: []const ExtHandler = &.{
     // Build-order (RFC 8446 §4.2) authoritative:
+    .{ .tag = .server_name, .parse = parseServerName, .build = buildServerName },
     .{ .tag = .supported_versions, .parse = parseSupportedVersions, .build = buildSupportedVersions },
     .{ .tag = .supported_groups, .parse = parseSupportedGroups, .build = buildSupportedGroups },
     .{ .tag = .signature_algorithms, .parse = parseSignatureAlgorithms, .build = buildSignatureAlgorithms },
@@ -548,10 +570,6 @@ pub const HANDLERS: []const ExtHandler = &.{
     .{ .tag = .quic_transport_parameters, .parse = parseQuicTransportParameters, .build = buildQuicTransportParameters },
     .{ .tag = .early_data, .parse = parseEarlyData, .build = buildEarlyData },
     .{ .tag = .psk_key_exchange_modes, .parse = parsePskKeyExchangeModes, .build = buildPskKeyExchangeModes },
-    // Parse-only extensions that have no build emission live at the tail
-    // (before pre_shared_key). Their relative order among themselves is
-    // inconsequential because their build handlers are no-ops.
-    .{ .tag = .server_name, .parse = parseServerName, .build = buildServerName },
     // CWE-345 / RFC 8446 §4.2.11: pre_shared_key MUST be last on the wire
     // and in this table.
     .{ .tag = .pre_shared_key, .parse = parsePreSharedKey, .build = buildPreSharedKey },

@@ -1176,6 +1176,24 @@ pub fn build(b: *std.Build) void {
     const run_context_hrr_test = b.addRunArtifact(context_hrr_test);
     test_step.dependOn(&run_context_hrr_test.step);
 
+    // SONNY-7881: client server_name (SNI) emission, first and post-HRR
+    // ClientHello; IP literals are never sent (RFC 6066 §3).
+    const client_sni_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/client_sni_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+            },
+        }),
+    });
+    const run_client_sni_test = b.addRunArtifact(client_sni_test);
+    test_step.dependOn(&run_client_sni_test.step);
+    const client_sni_step = b.step("test-client-sni", "Run client server_name (SNI) emission regressions");
+    client_sni_step.dependOn(&run_client_sni_test.step);
+
     // QUIC-INTEROP-HRR: Server-side HRR conformance tests.
     // RFC 8446 §4.1.4: server emits HRR when client offers a non-X25519
     // key_share but supported_groups overlaps. Regression coverage for the

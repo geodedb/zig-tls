@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.30] - 2026-12-18
+
+### Fixed
+
+- The client now sends server_name (SNI, RFC 6066 §3) from
+  `Config.server_name` in the first ClientHello and again after a
+  HelloRetryRequest. The build handler was a no-op, so a server that picks
+  its certificate by SNI served its default one and real WebPKI handshakes
+  failed validation. IP literals are never sent, and a trailing dot is
+  dropped (SONNY-7881).
+- Validation pinned to `trusted_ca_der` now ends the path at a presented
+  certificate that carries an anchor's subject and key. A server's root
+  sent cross-signed by an older root (Let's Encrypt Root YR by ISRG Root X1,
+  GTS Root R4 by GlobalSign) was checked against its own key, so pinning
+  the self-signed root rejected the chain (SONNY-7881).
+- The inline tests in `src/tls13/context/cert_handlers.zig` now run; no test
+  binary reached them before.
+
 ## [0.1.29] - 2026-12-14
 
 ### Changed

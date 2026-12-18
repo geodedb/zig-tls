@@ -470,6 +470,11 @@ pub const ClientHelloParams = struct {
     /// ALPN protocol names (RFC 7301). If empty/null, the extension is omitted.
     alpn_protocols: ?[]const []const u8 = null,
 
+    /// DNS host name for the server_name extension (RFC 6066 §3). Omitted
+    /// when null, empty, or an IPv4/IPv6 literal; one trailing dot is
+    /// dropped (SONNY-7881).
+    server_name: ?[]const u8 = null,
+
     /// QUIC transport parameters (RFC 9001 §8.2). If null, the extension is omitted.
     quic_transport_parameters: ?[]const u8 = null,
 
@@ -547,6 +552,7 @@ pub const ClientHelloResult = struct {
 ///
 /// ## Extension Order (RFC 8446 §4.2)
 ///
+/// 0. server_name (if `params.server_name` is a DNS host name)
 /// 1. supported_versions (REQUIRED)
 /// 2. supported_groups
 /// 3. signature_algorithms
