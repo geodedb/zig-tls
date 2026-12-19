@@ -1470,7 +1470,16 @@ pub const Context = struct {
         // RFC 8446 §4.4.3: Client selects a signature scheme from the
         // CertificateRequest's signature_algorithms that it supports.
         self.negotiated_signature = null;
+        // The signing key must match the selected scheme (RFC 8446 §4.4.3).
+        const client_alg = if (self.config.client_cert_der) |der|
+            x509.inferSignatureAlgorithm(der, self.allocator) catch return HandshakeError.NoSignatureScheme
+        else
+            null;
         for (self.config.supported_signature_schemes) |ours| {
+            if (client_alg) |alg| {
+                const candidate = sig.fromTls13SignatureScheme(ours) catch continue;
+                if (candidate != alg) continue;
+            }
             for (cr_parsed.signature_algorithms) |theirs| {
                 if (ours == theirs) {
                     self.negotiated_signature = ours;
