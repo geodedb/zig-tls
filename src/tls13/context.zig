@@ -2493,9 +2493,10 @@ pub const Context = struct {
     /// so tests + future transports can hook in without duplicating policy.
     ///
     /// RFC 8446 §6: Alert messages are 2 bytes — AlertLevel (1B) +
-    /// AlertDescription (1B). TLS 1.3 treats all alerts as fatal in practice
-    /// (§6.1) except `close_notify` (§6.1) and `user_canceled` (§6.1), which
-    /// may be sent as warning. Fatal alerts terminate the connection.
+    /// AlertDescription (1B). Every alert except the closure alerts
+    /// `close_notify` and `user_canceled` (§6.1) is an error alert: it ends the
+    /// connection "regardless of the AlertLevel in the message", and so does an
+    /// unknown one.
     fn handleInboundAlert(self: *Context, level: EncryptionLevel, payload: []const u8) !void {
         _ = level; // encryption level is observed but not used for dispatch
         if (payload.len != 2) return HandshakeError.InvalidAlert;
@@ -2507,7 +2508,8 @@ pub const Context = struct {
             cb(self, decoded.description);
         }
 
-        if (decoded.level == .fatal) {
+        const closure = decoded.description == .close_notify or decoded.description == .user_canceled;
+        if (decoded.level == .fatal or !closure) {
             self.abortHandshake();
             return HandshakeError.PeerFatalAlert;
         }
@@ -2521,15 +2523,16 @@ pub const Context = struct {
     /// - Decodes the alert via `alert.Alert.decode`.
     /// - Populates `ctx.flags.alert` with the description numeric value.
     /// - Invokes the `on_alert` callback if configured.
-    /// - On fatal alerts: wipes all secrets (RFC 8446 §6.2), transitions
+    /// - On any error alert, whatever its level byte says, and on any alert at
+    ///   level fatal: wipes all secrets (RFC 8446 §6.2), transitions
     ///   `ctx.phase = .terminated` and returns `HandshakeError.PeerFatalAlert`.
-    /// - On warning alerts: returns normally; caller decides whether to
-    ///   treat the warning as terminal. `close_notify` closes only the peer's
-    ///   sending direction (§6.1), so the context stays usable.
+    /// - On `close_notify` and `user_canceled` below level fatal: returns
+    ///   normally. `close_notify` closes only the peer's sending direction
+    ///   (§6.1), so the context stays usable.
     ///
     /// Errors:
     /// - `HandshakeError.InvalidAlert`  — payload length != 2.
-    /// - `HandshakeError.PeerFatalAlert` — fatal alert was received.
+    /// - `HandshakeError.PeerFatalAlert` — the alert ended the connection.
     pub fn deliverAlert(self: *Context, level: EncryptionLevel, payload: []const u8) !void {
         return self.handleInboundAlert(level, payload);
     }
