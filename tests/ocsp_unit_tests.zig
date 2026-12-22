@@ -430,3 +430,40 @@ test "normalizeInteger - empty input" {
     const normalized = ocsp.normalizeInteger(&empty);
     try testing.expectEqualSlices(u8, &empty, normalized);
 }
+
+// ============================================================================
+// Response without nextUpdate (RFC 6960 §4.2.2.1)
+// ============================================================================
+
+/// Validate the OpenSSL-made response that has no nextUpdate at `now`.
+/// Fixtures: tests/test_certs/gen_ocsp_no_next_update.sh.
+fn validateNoNextUpdate(now: i64) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/ocsp_nnu_leaf.der");
+    const ca_der = @embedFile("test_certs/ocsp_nnu_ca.der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    return ocsp.validateStapledResponse(
+        a,
+        @embedFile("test_certs/ocsp_nnu_response.der"),
+        &leaf,
+        leaf_der,
+        .{ .cert = &ca, .der = ca_der },
+        now,
+    );
+}
+
+/// thisUpdate of ocsp_nnu_response.der: 2026-12-22T23:29:48Z.
+const nnu_this_update: i64 = 1797982188;
+
+test "validateStapledResponse - no nextUpdate: accepted for a day after thisUpdate" {
+    try validateNoNextUpdate(nnu_this_update);
+    try validateNoNextUpdate(nnu_this_update + 24 * 60 * 60);
+}
+
+test "validateStapledResponse - no nextUpdate: stale after a day" {
+    try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 24 * 60 * 60 + 1));
+    try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 5 * 365 * 24 * 60 * 60));
+}
