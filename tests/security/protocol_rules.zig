@@ -80,3 +80,96 @@ test "alpn (control): a client accepts any protocol it offered" {
     try testing.expectEqual(@as(?anyerror, null), result.err);
     try testing.expectEqualStrings("hq", result.selected.?);
 }
+
+// ---------------------------------------------------------------------------
+// Alerts (RFC 8446 §6)
+// ---------------------------------------------------------------------------
+
+test "alert: an error alert from the peer is fatal whatever its level says" {
+    // §6: "All the alerts listed in Section 6.2 MUST be sent with
+    // AlertLevel=fatal and MUST be treated as error alerts when received
+    // regardless of the AlertLevel in the message. Unknown Alert types MUST be
+    // treated as error alerts."
+    for ([_][2]u8{ .{ 1, 40 }, .{ 1, 20 }, .{ 0, 47 }, .{ 7, 80 }, .{ 1, 200 } }) |payload| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var client = try Context.init(clientConfig(), .{});
+        defer client.deinit();
+        try runClient(arena_state.allocator(), &client, .complete);
+        try testing.expectError(error.PeerFatalAlert, client.deliverAlert(.Application, &payload));
+        try testing.expectEqual(tls13.HandshakePhase.terminated, client.phase);
+        try testing.expect(!client.secrets.slot(.Application, .recv).valid);
+    }
+}
+
+test "alert (control): close_notify and user_canceled do not end the connection" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try runClient(arena_state.allocator(), &client, .complete);
+    try client.deliverAlert(.Application, &.{ 1, 90 });
+    try client.deliverAlert(.Application, &.{ 1, 0 });
+    try testing.expect(client.handshakeComplete());
+}
+
+/// The alert must be queued at Initial: the endpoint has no Handshake key to
+/// protect it with, and the peer none to read it with.
+fn expectAlertAtInitial(arena: std.mem.Allocator, ctx: *Context, description: u8) !void {
+    try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Handshake));
+    try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Application));
+    try testing.expectEqualSlices(u8, &.{ 2, description }, try poll(arena, ctx, .Initial));
+}
+
+test "alert: a client that refuses the ServerHello answers at Initial" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    const hello = try arena.dupe(u8, try server.serverHello(try poll(arena, &client, .Initial), null));
+    hello[4] = 2; // legacy_version
+    try testing.expectError(error.IllegalLegacyVersion, client.processCrypto(.Initial, hello));
+    try expectAlertAtInitial(arena, &client, 47);
+}
+
+test "alert: a server that refuses the second ClientHello answers at Initial" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server = try Context.init(serverConfig(), .{});
+    defer server.deinit();
+    var client = try hostile.Client.init(arena);
+    defer client.deinit();
+    try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true }));
+    _ = try client.absorbRetry(try poll(arena, &server, .Initial));
+    try testing.expectError(error.InvalidCookie, server.processCrypto(.Initial, try client.clientHello(.{ .cookie = "forged" })));
+    try expectAlertAtInitial(arena, &server, 47);
+}
+
+test "alert: a client whose embedder refuses the Handshake keys answers at Initial" {
+    const Refuse = struct {
+        fn onSecret(_: *Context, _: Level, _: []const u8) anyerror!void {
+            return error.NoRoomForKeys;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{ .on_secret_available = Refuse.onSecret });
+    defer client.deinit();
+    try testing.expectError(error.NoRoomForKeys, runClient(arena, &client, .complete));
+    try expectAlertAtInitial(arena, &client, 80);
+}
+
+test "alert (control): with Handshake keys the alert goes out at Handshake" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try testing.expectError(error.UnexpectedMessage, runClient(arena, &client, .no_encrypted_extensions));
+    try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Handshake));
+}
