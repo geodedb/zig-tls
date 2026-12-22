@@ -450,6 +450,9 @@ pub fn rsaPssVerifyGeneric(
 
     if (exponent.len > modulus.len) return false;
     if (sig.len != modulus.len) return false;
+    // std asserts emLen == modulus.len, which is false for a modulus of 8k+1
+    // bits (RFC 8017 §8.1.2). The key may come from an untrusted certificate.
+    if (modulus.len == 0 or modulus[0] == 1) return false;
 
     // Use inline switch on modulus length to satisfy comptime requirement.
     // Supports 1024-bit (128), 2048-bit (256), 3072-bit (384), 4096-bit (512) RSA keys.
@@ -482,7 +485,7 @@ pub fn rsaPssVerifyGeneric(
 ///
 /// QUAL-389: the SPKI modulus/exponent prep + size guards + inline modulus-len
 /// switch below are intentionally parallel to `rsaPssVerifyGeneric`; keep the
-/// two in sync (only the stdlib verifier — PKCS1v1_5 vs PSS — differs).
+/// two in sync (only the stdlib verifier and the PSS modulus-length guard differ).
 pub fn rsaPkcs1VerifyGeneric(
     comptime Hash: type,
     pubkey_spki_der: []const u8,
