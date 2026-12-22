@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from this release cannot resume with a server from an earlier release that
   has a certificate configured or sets `request_client_cert`: it sends those
   messages in PSK handshakes too. Upgrade servers first.
+- A caller must not pass the same handshake bytes to `processCrypto` twice. A
+  repeat was already an error, but it now also wipes the secrets of a completed
+  handshake. `quic` 0.1.60 and earlier can repeat bytes after a failed send:
+  move to this release together with a `quic` release that requires it.
 - A resumed mTLS session has no client certificate: on the server
   `peer_cert_chain` is null and `peer_authentication` is `.psk`. Keep the
   client's identity with the ticket if you need it.
