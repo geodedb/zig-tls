@@ -12,19 +12,18 @@
 //
 // Strategy (documented per the QUAL-317 Task 1 plan):
 //
-// We construct a minimal Client-role Context with `allow_insecure = true`
-// (avoids SEC-029 MissingServerName precondition) and a zero-length QUIC
+// We construct a minimal Client-role Context with a zero-length QUIC
 // transport_parameters blob (satisfies RFC 9001 §8.2 presence check but
 // carries no semantic payload). The capture harness does NOT start a
 // real handshake -- it simply feeds each fixture into `processCrypto` at
 // the Initial level as if the peer had sent CRYPTO frame payload. The
-// parser reaches `parseHandshakeOne` followed by `handleHandshakeMessage`
+// parser reaches `parseHandshakeOne` followed by `dispatchHandshake`
 // and either returns an error or (for well-formed inputs) transitions
 // state. We record the resulting error tag, not the wire output.
 //
 // A Client-role context feeding arbitrary bytes at Initial level exercises:
 //   * length-prefix / truncation handling in parseHandshakeOne
-//   * handshake-type dispatch in handleHandshakeMessage
+//   * handshake-type dispatch in dispatchHandshake
 //   * UnexpectedMessage guards (most fixtures will hit this)
 //   * allocator pressure on malformed length fields
 //   * CRYPTO buffer overflow guard (SEC-018, 64KiB cap)
@@ -144,12 +143,9 @@ fn captureOne(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, input: []const u8
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Client role + insecure sentinel + zero-length transport_parameters gives
-    // a Context that passes `init()` without needing a real cert/key.
-    // SEC-077: sentinel value only; this harness never reaches cert validation,
-    // so the -Dtls-insecure-testing build gate never trips. If a future
-    // change drives processCrypto to Certificate handling, add a
-    // build_options.tls_insecure_testing guard at harness entry.
+    // Client role + zero-length transport_parameters gives a Context that
+    // passes `init()` without a real cert/key. This harness never reaches
+    // certificate validation.
     const tp_bytes: []const u8 = &[_]u8{};
     const config = tls13.Config{
         .allocator = alloc,
@@ -158,7 +154,6 @@ fn captureOne(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, input: []const u8
         .supported_groups = &.{tls13_full.NamedGroup.x25519},
         .supported_signature_schemes = &.{tls13_full.SignatureScheme.ed25519},
         .quic_transport_parameters = tp_bytes,
-        .allow_insecure = .testing_only_i_know_what_i_am_doing,
     };
 
     var ctx = tls13.Context.init(config, .{}) catch |e| {

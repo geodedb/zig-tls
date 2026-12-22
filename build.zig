@@ -9,7 +9,8 @@ pub fn build(b: *std.Build) void {
 
     // SEC-077: Build gate for insecure cert-validation bypass.
     // When false (default), any runtime use of
-    // x509.InsecureValidation.testing_only_i_know_what_i_am_doing panics.
+    // x509.InsecureValidation.testing_only_i_know_what_i_am_doing panics,
+    // starting with Context.init.
     // Must be explicitly set to true at build time to enable test-only
     // validation bypass; NEVER set in a production build.
     const tls_insecure_testing = b.option(
@@ -622,6 +623,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13_full", .module = tls13_full_mod },
                 .{ .name = "sig", .module = sig_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "build_options", .module = build_options_mod },
             },
         },
         .{
@@ -653,6 +655,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13", .module = tls13_mod },
                 .{ .name = "tls13_full", .module = tls13_full_mod },
                 .{ .name = "quic_logger", .module = logger_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
             },
         },
         .{
@@ -1217,6 +1220,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "tls13", .module = tls13_mod },
                 .{ .name = "tls13_full", .module = tls13_full_mod },
             },

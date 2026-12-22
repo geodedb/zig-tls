@@ -276,6 +276,15 @@ pub const ApiError = types.ApiError;
 /// Handshake protocol errors.
 pub const HandshakeError = types.HandshakeError;
 
+/// Local configuration mistakes, reported before anything is sent.
+pub const ConfigError = types.ConfigError;
+
+/// How the peer proved its identity (`Context.peer_authentication`).
+pub const PeerAuthentication = context.PeerAuthentication;
+
+/// SEC-077: whether a build may skip certificate validation.
+pub const insecureModePermitted = context.insecureModePermitted;
+
 // ============================================================================
 
 // Re-export test helpers for testing
@@ -286,4 +295,5 @@ test {
     // submodules, so cert_handlers' inline chain-validation tests (GAP-0838
     // included) were never compiled into any test binary.
     _ = @import("context/cert_handlers.zig");
+    _ = @import("context/peer_flight.zig");
 }

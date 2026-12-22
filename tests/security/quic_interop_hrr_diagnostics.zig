@@ -30,6 +30,7 @@ const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
 const tls13_full = @import("tls13_full");
+const certs = @import("test_certs");
 const active_group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
 const active_code: u16 = @intFromEnum(active_group);
 const quic_logger = @import("quic_logger");
@@ -220,6 +221,20 @@ fn makeServerCtx() !tls13.Context {
     }, .{});
 }
 
+/// As makeServerCtx, with a certificate, so that a ClientHello can be answered
+/// in full: a failed flight wipes the Handshake secrets.
+fn makeServerCtxWithCert() !tls13.Context {
+    return tls13.Context.init(.{
+        .allocator = testing.allocator,
+        .role = .Server,
+        .supported_groups = &.{active_group},
+        .supported_signature_schemes = &.{.ed25519},
+        .server_cert_der = certs.ed25519,
+        .server_key_der = certs.ed25519_key,
+        .quic_transport_parameters = &[_]u8{},
+    }, .{});
+}
+
 fn makeServerCtxNoSigSchemes() !tls13.Context {
     return tls13.Context.init(.{
         .allocator = testing.allocator,
@@ -295,7 +310,7 @@ test "[TLS-HRR] CH1 parse-state dump records PQ-hybrid raw codepoint (quic-go pa
 test "[TLS-HRR] CH1 with no key_share extension surfaces MissingKeyShare via diagnostic" {
     // RFC 8446 §4.2.8: ClientHello MUST include a key_share extension.
     // `ClientHelloInfo.parse` raises `MissingKeyShare` and
-    // `dispatchHandshake.client_hello` propagates it via `failAlert`.
+    // `dispatchHandshake.client_hello` propagates it to `processCrypto`.
     // The diagnostic distinguishes "client did not offer key_share at
     // all" (RFC violation) from "client offered an unsupported group"
     // (legitimate HRR trigger). Without it the QUIC layer only sees a
@@ -540,16 +555,13 @@ test "[TLS-HS] handshake send secret install fires success-path diagnostic" {
     if (comptime tls13.fips_enabled) return error.SkipZigTest;
     // A direct X25519 ClientHello drives the orchestrator past the HRR gate
     // and into `emitServerFlight`, which calls
-    // `installHandshakeTrafficPair(server_hs, client_hs)` BEFORE the cert
-    // emission step. Without server certs configured, `buildCertificateMsg`
-    // raises `MissingCertificate` AFTER the install completes — which is
-    // exactly the observability moment the QUIC team asked for. The
-    // post-install slot.valid check confirms the install actually happened;
-    // the `[TLS-HS]` capture confirms it was *observable*.
+    // `installHandshakeTrafficPair(server_hs, client_hs)`. The slot.valid
+    // check confirms the install happened; the `[TLS-HS]` capture confirms it
+    // was *observable*.
     beginCapture();
     defer endCapture();
 
-    var server_ctx = try makeServerCtx();
+    var server_ctx = try makeServerCtxWithCert();
     defer server_ctx.deinit();
 
     var x25519_key: [32]u8 = undefined;
@@ -561,16 +573,7 @@ test "[TLS-HS] handshake send secret install fires success-path diagnostic" {
     });
     defer testing.allocator.free(ch1);
 
-    // Same downstream-error catch shape as the existing HRR-server CH2 test:
-    // installHandshakeTrafficPair runs first; the cert/sig path errors after.
-    server_ctx.processCrypto(.Initial, ch1) catch |err| switch (err) {
-        error.MissingCertificate,
-        error.NoSignatureScheme,
-        error.UnexpectedMessage,
-        error.InternalError,
-        => {},
-        else => return err,
-    };
+    try server_ctx.processCrypto(.Initial, ch1);
 
     // The send slot must be valid AND the diagnostic line must have fired.
     // Together they prove the install completed AND was observable.

@@ -26,6 +26,7 @@
 //! - hello_retry.zig            HRR emit + handle + CH2 rebuild
 //! - cert_handlers.zig          Cert chain + CertificateVerify
 //! - key_update.zig             Post-handshake KeyUpdate (CWE-226 fixed)
+//! - peer_flight.zig            Which message the peer may send next
 //!
 //! Each module is value-in / value-out — no *Context parameter. Context
 //! reads its own fields, builds state-slice literals (or passes explicit
@@ -110,6 +111,8 @@ const hello_retry_mod = @import("context/hello_retry.zig");
 const server_flight_builders = @import("context/server_flight_builders.zig");
 // QUAL-317: pure post-handshake KeyUpdate flow (RFC 8446 §4.6.3 + §7.2).
 const key_update_mod = @import("context/key_update.zig");
+// RFC 8446 App. A: legal order of the peer's handshake messages.
+const peer_flight_mod = @import("context/peer_flight.zig");
 
 // Note: ApiError and HandshakeError are now imported from types.zig (canonical source).
 // TrafficDirection, BidirSecrets, etc. remain defined here pending further extraction.
@@ -227,8 +230,10 @@ const cipherSuiteHash = types.cipherSuiteHash;
 /// - §5.2: QUIC installs keys and updates packet protection state
 /// - §5.3: Initial secrets (v1/v2) computed by QUIC before TLS, not via callbacks
 ///
-/// All callbacks are optional (null means not registered). Errors returned from
-/// callbacks propagate to the caller but do not abort the handshake state.
+/// All callbacks are optional (null means not registered). An error returned
+/// from a callback during `processCrypto` propagates to the caller and is
+/// terminal, like any other processCrypto error (on_handshake_metadata is the
+/// exception: its errors are logged and ignored).
 pub const Callbacks = struct {
     /// Called when a new traffic secret becomes available during handshake.
     /// RFC 8446 §7.1: Traffic secrets are derived progressively during handshake
@@ -337,9 +342,8 @@ pub const Callbacks = struct {
     /// The borrowed slices in `ticket` point into the inbound handshake
     /// frame and are only valid for the duration of the call; callers
     /// who need to retain them across the callback boundary MUST copy.
-    /// Errors propagate back through `processCrypto`, allowing the
-    /// application to refuse a ticket without aborting the handshake
-    /// state machine (the dispatcher already enforced role + level).
+    /// Errors propagate back through `processCrypto` and terminate the
+    /// connection; to ignore a ticket, return normally.
     ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
@@ -460,6 +464,30 @@ const HandshakeFlags = struct {
         self.* = HandshakeFlags{};
     }
 };
+
+/// How the peer proved its identity in this handshake. Set only where the
+/// proof succeeded; receiving a message is not proof. Meaningful to an embedder
+/// once `handshakeComplete()` returns true.
+pub const PeerAuthentication = enum {
+    /// Nothing proven. A client never completes in this state; a server does
+    /// only if it did not send a CertificateRequest.
+    none,
+    /// The peer holds the selected PSK. No certificate was exchanged.
+    psk,
+    /// Certificate chain and CertificateVerify signature verified.
+    certificate,
+    /// Server only: the client answered our CertificateRequest with an empty
+    /// Certificate and Config.require_client_cert is false.
+    declined,
+    /// CertificateVerify received but not checked (insecure testing builds).
+    unverified_testing,
+};
+
+/// SEC-077: whether this build may run with `mode`. `Context.init` panics when
+/// it may not, so that no code path can skip validation in production.
+pub fn insecureModePermitted(mode: x509.InsecureValidation, insecure_testing_build: bool) bool {
+    return mode == .secure or insecure_testing_build;
+}
 
 const encryption_level_count = std.meta.fields(EncryptionLevel).len;
 
@@ -589,6 +617,10 @@ const CryptoStreams = struct {
 pub const Context = struct {
     // --- Hot fields: accessed on every processCrypto / message dispatch ---
     phase: HandshakePhase = .initial,
+    /// The message the peer must send next (RFC 8446 App. A).
+    peer_flight: peer_flight_mod.State,
+    /// How the peer authenticated; checked again before its Finished counts.
+    peer_authentication: PeerAuthentication = .none,
     hash_kind: Hash = .sha256,
     allocator: std.mem.Allocator,
     // No comptime default: under the FIPS backend HashStream.init performs
@@ -650,6 +682,7 @@ pub const Context = struct {
     // mTLS state (RFC 8446 §4.3.2)
     client_cert_requested: bool = false, // Client: tracks that server sent CertificateRequest
     client_cert_request_context: ?[]u8 = null, // Client: stores request context from CertificateRequest
+    cert_request_sent: bool = false, // Server: our flight contained a CertificateRequest
     // 0-RTT state (server role)
     // PERF-002: Lazy-allocated anti-replay window.  Only heap-allocated when the
     // context is a server with enable_early_data=true.  Saves ~2KB inline for
@@ -679,6 +712,17 @@ pub const Context = struct {
         // hard-fails (panics) if the provider is absent or not self-tested.
         // Under -Dfips=false this is a comptime no-op (std_shim.assertActive).
         fips_cb.assertActive();
+
+        // SEC-077: checked here so that no path can miss it. The gate inside
+        // x509 chain validation is never reached by an mTLS server that skips
+        // validation.
+        if (!insecureModePermitted(config.allow_insecure, build_options.tls_insecure_testing)) {
+            @panic("SEC-077: Config.allow_insecure requires -Dtls-insecure-testing=true. This build is NOT authorized to bypass certificate validation.");
+        }
+
+        if (config.require_client_cert and !config.request_client_cert) {
+            return types.ConfigError.ClientCertificateNotRequested;
+        }
 
         // GAP-0080: Validate that config.supported_groups only contains
         // implemented groups. x25519 is the classical ECDHE group; under
@@ -718,6 +762,7 @@ pub const Context = struct {
             .allocator = config.allocator,
             .scratch_arena = std.heap.ArenaAllocator.init(config.allocator),
             .phase = .initial,
+            .peer_flight = peer_flight_mod.State.initial(config.role),
             .transcripts = TranscriptSet.init(),
             .secrets = SecretSchedule.init(),
             .streams = .{},
@@ -903,7 +948,7 @@ pub const Context = struct {
     /// 1. Append data to inbound buffer for this encryption level
     /// 2. Parse complete handshake messages using `parseHandshakeOne()`
     /// 3. For each complete message:
-    ///    - Validate message type and state (handleHandshakeMessage)
+    ///    - Check that the message is legal now (peer_flight.zig)
     ///    - Update transcript hash (except Finished, which is added after verification)
     ///    - Execute state transitions (afterHandshakeMessage)
     ///    - Consume buffered bytes
@@ -916,6 +961,11 @@ pub const Context = struct {
     /// # Errors
     /// - HandshakeError.*: Protocol violations (unexpected message, failed verification, etc.)
     /// - OutOfMemory: Failed to allocate buffer space
+    /// - Any error returned by a callback
+    ///
+    /// Every error is terminal: all secrets are wiped, `phase` becomes
+    /// `.terminated`, and one fatal alert (RFC 8446 §6.2) is queued, which
+    /// `pollCrypto` still returns afterwards.
     ///
     /// # Example (Client receiving ServerHello)
     /// ```zig
@@ -935,9 +985,17 @@ pub const Context = struct {
     /// - State transitions happen in afterHandshakeMessage()
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
-        // A rejected hybrid handshake cannot retain an ephemeral private key
-        // or install traffic keys on a later call with the same Context.
-        errdefer if (comptime fips_cb.fips_enabled) self.abortHandshake();
+        self.processInbound(level, data) catch |err| {
+            // The phase is already terminal if an alert was queued or received
+            // on the way here (e.g. by a callback); never queue a second one.
+            // Queuing is best effort: the caller sees the abort regardless.
+            if (self.phase != .terminated) self.sendFatalAlert(alert_mod.fromHandshakeError(err)) catch {};
+            self.abortHandshake();
+            return err;
+        };
+    }
+
+    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
 
@@ -971,6 +1029,19 @@ pub const Context = struct {
 
             logger.debugPrint("  Parsed handshake message: type={X:0>2} ({s}), len={}\n", .{ @intFromEnum(parsed.typ), @tagName(parsed.typ), parsed.body.len });
 
+            // A callback for an earlier message may have closed the connection.
+            if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
+
+            const is_hrr = parsed.typ == .server_hello and parsed.body.len >= 34 and
+                tls13_full.isHelloRetryRequest(parsed.body[2..34].*);
+
+            // RFC 8446 App. A: refuse an out-of-order message before it can
+            // touch the transcript or any handler state.
+            const message = peer_flight_mod.Message.from(parsed.typ, is_hrr);
+            if (!peer_flight_mod.permits(self.peer_flight, message, level, self.config.post_handshake_auth)) {
+                return HandshakeError.UnexpectedMessage;
+            }
+
             // RFC 8446 §4.4.4: Update transcript BEFORE processing message so
             // that handlers computing Handshake secrets see the transcript up
             // to and including the current message (e.g. ClientHello+ServerHello).
@@ -985,8 +1056,6 @@ pub const Context = struct {
             //     signature over Hash(...Certificate || CertificateVerify),
             //     which never matches the server's Hash(...Certificate),
             //     breaking every RFC-compliant server-authenticated handshake.
-            const is_hrr = parsed.typ == .server_hello and parsed.body.len >= 34 and
-                tls13_full.isHelloRetryRequest(parsed.body[2..34].*);
             // HRR transforms the CH1 transcript inside its handler. Folding
             // HRR first would incorrectly hash CH1 || HRR as message_hash.
             if (parsed.typ != .finished and parsed.typ != .certificate_verify and !is_hrr) {
@@ -994,7 +1063,7 @@ pub const Context = struct {
             }
 
             // Validate and process message type.
-            try self.handleHandshakeMessage(level, parsed, message_bytes);
+            try self.dispatchHandshake(level, parsed, message_bytes);
 
             // R5-01 / RFC 8446 §4.4.3: now that the CertificateVerify signature
             // has been verified over the pre-CV transcript, fold CV in so the
@@ -1008,9 +1077,17 @@ pub const Context = struct {
                 self.transcripts.handshake.update(message_bytes);
             }
 
-            // Finished verification happens in handleHandshakeMessage, transcript
+            // Finished verification happens in handlePeerFinished, transcript
             // updated there after successful verification
             try self.afterHandshakeMessage(level, parsed);
+
+            // Handled in full: move on to what the peer owes us next.
+            self.peer_flight = peer_flight_mod.advance(self.peer_flight, message, .{
+                .psk_selected = self.peer_authentication == .psk,
+                .retry_sent = self.hrr_sent,
+                .certificate_requested = self.cert_request_sent,
+                .certificate_empty = self.peer_cert_chain == null,
+            }) orelse return HandshakeError.InternalError;
 
             stream.consume(parsed.n);
         }
@@ -1034,7 +1111,7 @@ pub const Context = struct {
     ///
     /// # Returns
     /// - true: Both Finished messages exchanged, application keys ready
-    /// - false: Handshake still in progress
+    /// - false: Handshake still in progress, or the connection was terminated
     ///
     /// # Usage
     /// ```zig
@@ -1044,7 +1121,7 @@ pub const Context = struct {
     /// }
     /// ```
     pub fn handshakeComplete(self: *Context) bool {
-        return self.flags.peer_finished_verified and self.flags.local_finished_sent;
+        return self.phase != .terminated and self.flags.peer_finished_verified and self.flags.local_finished_sent;
     }
 
     /// Get a view of negotiated handshake metadata (ALPN, transport parameters).
@@ -1224,6 +1301,8 @@ pub const Context = struct {
 
     /// QUAL-072: Callback errors are now propagated to the caller instead of being swallowed.
     fn bumpPhaseAfterFinished(self: *Context) !void {
+        // on_peer_finished may have closed the connection; stay terminated.
+        if (self.phase == .terminated) return;
         if (self.flags.peer_finished_verified and self.flags.local_finished_sent) {
             self.phase = .application_ready;
 
@@ -1262,33 +1341,6 @@ pub const Context = struct {
     /// Returns the negotiated SignatureScheme once selected during the server flight.
     pub fn negotiatedSignatureScheme(self: *const Context) ?tls13_full.SignatureScheme {
         return self.negotiated_signature;
-    }
-
-    /// RFC 8446 §4: Validate and process handshake message based on type and role.
-    /// Enforces message sequencing and role-based authorization.
-    fn handleHandshakeMessage(self: *Context, level: EncryptionLevel, parsed: HandshakeMessage, raw: []const u8) !void {
-        // GAP-0138 / QUAL-393: any error surfaced from below (other than the
-        // two alert-layer pass-throughs) queues a fatal alert mapped via
-        // alert.fromHandshakeError before the error propagates back to the
-        // caller. QUAL-395: this includes OutOfMemory and any other non-protocol
-        // error — they map to internal_error and are best-effort alerted
-        // (failAlert swallows a secondary send failure). Only PeerFatalAlert /
-        // InvalidAlert pass through unchanged.
-        return self.dispatchHandshake(level, parsed, raw) catch |err| switch (err) {
-            // PeerFatalAlert / InvalidAlert are alert-layer events that already
-            // manage phase + alert queuing; pass through WITHOUT re-alerting.
-            error.PeerFatalAlert, error.InvalidAlert => return err,
-            // QUAL-393: every other failure — including any future typed
-            // HandshakeError variant — queues the fatal alert that
-            // `alert.fromHandshakeError` maps it to (unmapped -> internal_error)
-            // and re-raises. Previously this was a hand-maintained allowlist
-            // that silently drifted out of sync with `fromHandshakeError`
-            // (e.g. IllegalLegacyVersion / IllegalSessionIdEcho / TooManyExtensions
-            // / TooManyKeyUpdates aborted without ever sending their §4.1.3/§4.6.3
-            // alert). Routing the default through `failAlert` makes the centralized
-            // map the single source of truth and eliminates that drift class.
-            else => return self.failAlert(err),
-        };
     }
 
     /// QUAL-375 (bundled with QUAL-344, QUAL-350): per-handshake-type
@@ -1559,6 +1611,11 @@ pub const Context = struct {
         // RFC 8446 §4.4.4: Finished must be sent at Handshake encryption level
         if (level != .Handshake) return HandshakeError.UnexpectedMessage;
 
+        // The MAC below proves key exchange, not identity. Independently of
+        // the message order, refuse a peer that owed us a proof and gave none.
+        const identity_required = self.config.role == .Client or self.cert_request_sent;
+        if (identity_required and self.peer_authentication == .none) return HandshakeError.UnexpectedMessage;
+
         // Retrieve peer's handshake traffic secret (recv direction)
         const slot = self.secrets.slot(.Handshake, .recv);
         if (!slot.valid) return HandshakeError.UnexpectedMessage;
@@ -1622,6 +1679,7 @@ pub const Context = struct {
 
         // Mark peer Finished as verified and invoke callback
         try self.confirmPeerFinished();
+        if (self.phase == .terminated) return; // closed by on_peer_finished
 
         // RFC 8446 §4.4: Client sends Finished after verifying server Finished
         if (self.config.role == .Client and !self.flags.local_finished_sent) {
@@ -2277,7 +2335,11 @@ pub const Context = struct {
         const transcript_after_sh = self.transcripts.handshake.finalize(self.hash_kind);
 
         // --- 0-RTT early data handling ---
-        if (neg.ch_view.early_data and self.config.enable_early_data and neg.early_secret.slice().len > 0) {
+        // RFC 8446 §4.2.10: early data is protected with the first offered PSK
+        // and is never accepted after a HelloRetryRequest. Without a selected
+        // PSK the early secret is a public constant.
+        const early_psk_selected = neg.psk_selected and neg.selected_psk_index == 0 and !self.hrr_sent;
+        if (neg.ch_view.early_data and self.config.enable_early_data and early_psk_selected) {
             const client_random = neg.ch_view.random;
             var accept_early = true;
 
@@ -2318,19 +2380,22 @@ pub const Context = struct {
         // rolled back so we never leak one-half of a key pair.
         try self.installHandshakeTrafficPair(hs.server_hs, hs.client_hs);
         if (self.phase == .negotiating) self.phase = .keys_installed;
+        if (neg.psk_selected) self.peer_authentication = .psk; // binder verified by selectPsk
 
         // --- EncryptedExtensions (Handshake level) ---
         const ee_body = try self.buildEncryptedExtensionsMsg(neg.ch_view);
         try self.appendOutboundFramed(.Handshake, .encrypted_extensions, ee_body, true);
 
         // --- CertificateRequest (mTLS, optional) ---
-        if (self.config.request_client_cert) {
+        // RFC 8446 §4.3.2: not allowed when authenticating with a PSK.
+        if (self.config.request_client_cert and !neg.psk_selected) {
             const cr_body = try tls13_full.buildCertificateRequest(
                 self.scratch_arena.allocator(),
                 self.config.supported_signature_schemes,
                 self.config.client_auth_ca_certs,
             );
             try self.appendOutboundFramed(.Handshake, .certificate_request, cr_body, true);
+            self.cert_request_sent = true;
             traceHandshake("Server: Sent CertificateRequest message\n", .{});
         }
 
@@ -2475,26 +2540,6 @@ pub const Context = struct {
         return self.sendFatalAlert(.handshake_failure);
     }
 
-    /// GAP-0138: Queue a fatal alert mapped from a handshake-layer error
-    /// and return that error to the caller.
-    ///
-    /// Convenience used by handshake handlers to satisfy RFC 8446 §6.2 —
-    /// "Whenever an implementation encounters a fatal error condition, it
-    /// SHOULD send an appropriate alert prior to closing the connection."
-    /// The mapping is delegated to `alert.fromHandshakeError` so it stays
-    /// in sync with the RFC §6.2 alert codes.
-    ///
-    /// On success the outbound CryptoBuffer for the appropriate level
-    /// contains the 2-byte alert payload, and `self.phase` is set to
-    /// `.terminated`. The original `err` is then returned. Allocation
-    /// failures during alert queuing are swallowed; the QUIC transport
-    /// observes the abort via `self.phase == .terminated`.
-    fn failAlert(self: *Context, err: anyerror) anyerror {
-        const desc = alert_mod.fromHandshakeError(err);
-        self.sendFatalAlert(desc) catch {};
-        return err;
-    }
-
     /// Construct and queue a ClientHello with QUIC extensions when acting as the client.
     /// This must be called by the QUIC layer before polling for Initial CRYPTO data.
     fn supportsActiveGroup(self: *const Context) bool {
@@ -2546,6 +2591,9 @@ pub const Context = struct {
         if (self.client_random != null) return; // already started, including after key disposal
         // Reject unsupported policy before mutating state or generating keys.
         if (!self.supportsActiveGroup()) return HandshakeError.UnsupportedKeyShareGroup;
+        if ((self.config.client_cert_der == null) != (self.config.client_key_der == null)) {
+            return types.ConfigError.MismatchedCertificateAndKey;
+        }
         errdefer self.abortHandshake();
         if (self.config.supported_cipher_suites.len != 0) {
             self.hash_kind = cipherSuiteHash(self.config.supported_cipher_suites[0]);
@@ -2858,7 +2906,8 @@ pub const Context = struct {
         // server_hs for recv. If either install or its callback fails, both
         // slots are rolled back so no half-key remains resident.
         try self.installHandshakeTrafficPair(hs.client_hs, hs.server_hs);
-        self.phase = .keys_installed;
+        if (self.phase == .negotiating) self.phase = .keys_installed;
+        if (server_selected_psk_index != null) self.peer_authentication = .psk;
     }
 
     fn sendClientFinished(self: *Context) !void {
@@ -3252,6 +3301,7 @@ pub const Context = struct {
         // leaf was still parsed above so Context state remains coherent.
         if (self.config.allow_insecure == .testing_only_i_know_what_i_am_doing) {
             traceHandshake("Client: Certificate validation skipped (insecure testing mode)\\n", .{});
+            self.peer_authentication = .unverified_testing;
             return;
         }
 
@@ -3289,6 +3339,7 @@ pub const Context = struct {
             .transcript_hash = transcript_hash.slice(),
         }, self.allocator);
 
+        self.peer_authentication = .certificate;
         traceHandshake("Client: Certificate chain + OCSP + SCT validated; CertificateVerify signature verified\\n", .{});
     }
 
@@ -3315,6 +3366,8 @@ pub const Context = struct {
         if (result.was_empty) {
             traceHandshake("Server: Client sent empty Certificate (no client cert)\n", .{});
             self.freePeerCertChain();
+            if (self.config.require_client_cert) return HandshakeError.ClientCertificateRequired;
+            self.peer_authentication = .declined;
             return;
         }
 
@@ -3404,8 +3457,10 @@ pub const Context = struct {
                 return err;
             };
 
+            self.peer_authentication = .certificate;
             traceHandshake("Server: Client certificate validated and CertificateVerify verified\n", .{});
         } else {
+            self.peer_authentication = .unverified_testing;
             traceHandshake("Server: Client certificate validation skipped (insecure testing mode)\n", .{});
         }
     }

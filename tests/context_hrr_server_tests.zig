@@ -33,6 +33,7 @@ const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
 const tls13_full = @import("tls13_full");
+const certs = @import("test_certs");
 const active_group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
 const active_code: u16 = @intFromEnum(active_group);
 const share_len = if (tls13.fips_enabled) 1216 else 32;
@@ -160,6 +161,20 @@ fn makeServerCtx() !tls13.Context {
         .role = .Server,
         .supported_groups = &.{active_group},
         .supported_signature_schemes = &.{.ed25519},
+        .quic_transport_parameters = &[_]u8{},
+    }, .{});
+}
+
+/// As makeServerCtx, with a certificate, so that a ClientHello can be answered
+/// in full: a failed flight wipes the Handshake secrets.
+fn makeServerCtxWithCert() !tls13.Context {
+    return tls13.Context.init(.{
+        .allocator = testing.allocator,
+        .role = .Server,
+        .supported_groups = &.{active_group},
+        .supported_signature_schemes = &.{.ed25519},
+        .server_cert_der = certs.ed25519,
+        .server_key_der = certs.ed25519_key,
         .quic_transport_parameters = &[_]u8{},
     }, .{});
 }
@@ -469,15 +484,10 @@ test "HRR-server: CH2 with x25519 after HRR is accepted (parser does not reject)
     // extension echoing HRR's cookie. The orchestrator should reach the
     // X25519 gate and proceed past it on second pass.
     //
-    // This test bounds at "no error during CH2 parse + second-pass
-    // negotiation" — the full server flight (Cert + CV + Finished) is
-    // exercised by integration tests under tests/conformance/. Here we
-    // verify the parser+validator+orchestrator reach a known-good state.
-    //
     // Under -Dfips=true standalone X25519 is rejected (not FIPS-approved), so
     // the server cannot "proceed past the X25519 gate"; skip in FIPS mode.
     if (comptime tls13.fips_enabled) return error.SkipZigTest;
-    var server_ctx = try makeServerCtx();
+    var server_ctx = try makeServerCtxWithCert();
     defer server_ctx.deinit();
 
     // ----- CH1 with secp256r1 key_share -----
@@ -512,38 +522,14 @@ test "HRR-server: CH2 with x25519 after HRR is accepted (parser does not reject)
     );
     defer testing.allocator.free(ch2);
 
-    // CH2 must reach negotiateCipherAndKeys's X25519 path. The full flight
-    // emits ServerHello + EE + Cert + CV + Finished — without server certs
-    // configured, the cert step returns an error AFTER the X25519 path is
-    // reached. We accept either:
-    //   - clean success (no certs requested in PSK-only path; not used here),
-    //   - the cert-related error from buildCertificateMsg (which proves the
-    //     parser+orchestrator reached cert emission, i.e. past the X25519 gate).
-    server_ctx.processCrypto(.Initial, ch2) catch |err| switch (err) {
-        // `MissingCertificate` is raised by `buildCertificateMsg` AFTER the
-        // X25519 path completes ServerHello + Handshake-secret installation
-        // — exactly the proof we need that the bug is fixed (the previous
-        // failure mode was MissingKeyShare at the parser, before
-        // negotiateCipherAndKeys was even reachable). The other accepted
-        // errors are similarly downstream of the X25519 gate.
-        error.MissingCertificate,
-        error.NoSignatureScheme,
-        error.UnexpectedMessage,
-        error.InternalError,
-        => {},
-        else => return err,
-    };
+    // CH2 is answered with the full server flight.
+    try server_ctx.processCrypto(.Initial, ch2);
 
     // RFC 9001 §5.1: Handshake-level secrets MUST be installed before the
-    // server emits any Handshake-level CRYPTO frames. The orchestrator sets
-    // `phase = .keys_installed` immediately after `installHandshakeTrafficPair`
-    // (context.zig:1894). At least one of the Handshake secret slots must
-    // also be valid by this point.
-    const hs_send = server_ctx.secrets.slot(.Handshake, .send);
-    const hs_recv = server_ctx.secrets.slot(.Handshake, .recv);
-    try testing.expect(hs_send.valid or hs_recv.valid or
-        server_ctx.phase == .keys_installed or
-        server_ctx.phase == .application_ready);
+    // server emits any Handshake-level CRYPTO frames.
+    try testing.expect(server_ctx.secrets.slot(.Handshake, .send).valid);
+    try testing.expect(server_ctx.secrets.slot(.Handshake, .recv).valid);
+    try testing.expectEqual(tls13.HandshakePhase.keys_installed, server_ctx.phase);
 }
 
 // ============================================================================

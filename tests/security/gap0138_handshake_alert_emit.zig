@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! GAP-0138 regression: a fatal HandshakeError in handleHandshakeMessage
+//! GAP-0138 regression: a fatal HandshakeError in processCrypto
 //! must queue a fatal alert on the outbound CryptoBuffer (RFC 8446 §6.2)
 //! and transition Context.phase to .terminated.
 //!
@@ -9,8 +9,8 @@
 //!
 //! Per-error mapping (RFC 8446 §6.2 / alert.fromHandshakeError) for the
 //! remaining HandshakeError variants is exercised transitively through the
-//! per-gap regression tests (sec088_*, sec092_*, gap0139_*); the catch list
-//! in handleHandshakeMessage is enumerated and audited in `src/tls13/context.zig`.
+//! per-gap regression tests (sec088_*, sec092_*, gap0139_*); every error is
+//! mapped in one place, at the end of `Context.processCrypto`.
 //!
 //! Each case asserts:
 //!   * processCrypto returns the expected typed HandshakeError.
