@@ -8,18 +8,28 @@
 //! that the endpoint enforces the message order, not merely that a MAC was
 //! wrong.
 //!
-//! SHA-256 suites and X25519 only. All allocations come from the caller's
+//! SHA-256 suites only. Key exchange uses the build's active group: X25519, or
+//! the X25519MLKEM768 hybrid under -Dfips=true. All allocations come from the caller's
 //! arena.
 
 const std = @import("std");
 const tls13 = @import("tls13");
 const tls13_full = @import("tls13_full");
 const sig = @import("sig");
+const cb = @import("crypto_backend");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const X25519 = std.crypto.dh.X25519;
 const Secret = tls13.Secret;
+
+/// The only group a Context of this build negotiates.
+pub const group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
+const client_share_len = if (tls13.fips_enabled) tls13_full.x25519_mlkem768_ch_keyshare_len else 32;
+const server_share_len = if (tls13.fips_enabled) tls13_full.x25519_mlkem768_sh_keyshare_len else 32;
+const shared_len = if (tls13.fips_enabled) 64 else 32;
+
+const PrivateKey = if (tls13.fips_enabled) cb.Kem.KeyPair else [32]u8;
 
 const suite: tls13_full.CipherSuite = .TLS_AES_128_GCM_SHA256;
 
@@ -46,6 +56,22 @@ const Transcript = struct {
         try self.bytes.appendSlice(arena, digest.slice());
     }
 };
+
+const ServerShare = struct { public: [server_share_len]u8, shared: [shared_len]u8 };
+
+/// The server's half of the key exchange with `client_share`.
+fn answerShare(client_share: []const u8) !ServerShare {
+    var out: ServerShare = undefined;
+    if (comptime tls13.fips_enabled) {
+        var peer = try cb.Kem.importPublic(.x25519_ml_kem_768, client_share);
+        defer peer.deinit();
+        _ = try cb.Kem.encapsulatePublic(.x25519_ml_kem_768, &peer, &out.public, &out.shared);
+    } else {
+        const keys = try tls13.x25519KeypairAndShared(client_share[0..32].*);
+        out = .{ .public = keys.pub_key, .shared = keys.shared.? };
+    }
+    return out;
+}
 
 fn hashOf(bytes: []const u8) Secret {
     var digest: [32]u8 = undefined;
@@ -108,7 +134,7 @@ pub const Server = struct {
         const arena = self.flight.arena;
         try self.flight.transcript.add(arena, client_hello);
         try self.flight.transcript.collapse(arena);
-        const built = try tls13_full.buildHelloRetryRequest(arena, .x25519, "retry-cookie", null);
+        const built = try tls13_full.buildHelloRetryRequest(arena, group, "retry-cookie", null);
         const hrr = try tls13.encodeHandshake(arena, .server_hello, try withoutExtension(arena, built, 0x33));
         try self.flight.transcript.add(arena, hrr);
         return hrr;
@@ -121,13 +147,13 @@ pub const Server = struct {
         try self.flight.transcript.add(arena, client_hello);
         const parsed = try tls13_full.parseClientHello(arena, client_hello[4..]);
         const share = parsed.key_share orelse return Error.TestMissingKeyShare;
-        const keys = try tls13.x25519KeypairAndShared(share.key_exchange[0..32].*);
+        const answer = try answerShare(share.key_exchange);
         const body = try tls13_full.buildServerHello(
             arena,
             [_]u8{0x5a} ** 32,
             suite,
-            .x25519,
-            &keys.pub_key,
+            group,
+            &answer.public,
             null,
             null,
             if (psk != null) 0 else null,
@@ -135,7 +161,7 @@ pub const Server = struct {
         const framed = try tls13.encodeHandshake(arena, .server_hello, body);
         try self.flight.transcript.add(arena, framed);
         const early = tls13.deriveEarlySecret(.sha256, psk);
-        const hs = tls13.deriveHandshakeTraffic(.sha256, &keys.shared.?, self.flight.transcript.hash(), &early);
+        const hs = tls13.deriveHandshakeTraffic(.sha256, &answer.shared, self.flight.transcript.hash(), &early);
         self.flight.send_secret = hs.server_hs;
         return framed;
     }
@@ -161,8 +187,8 @@ pub const Server = struct {
 /// Plays the client against a real server Context.
 pub const Client = struct {
     flight: Flight,
-    private_key: [32]u8,
-    public_key: [32]u8,
+    private_key: PrivateKey,
+    public_key: [client_share_len]u8,
     /// PSK behind the identity the server is expected to select, if any.
     psk: ?[]const u8 = null,
 
@@ -181,12 +207,28 @@ pub const Client = struct {
     };
 
     pub fn init(arena: Allocator) !Client {
-        const keys = try tls13.x25519KeypairAndShared(null);
-        return .{
-            .flight = .{ .arena = arena },
-            .private_key = keys.priv_key,
-            .public_key = keys.pub_key,
-        };
+        var self: Client = .{ .flight = .{ .arena = arena }, .private_key = undefined, .public_key = undefined };
+        if (comptime tls13.fips_enabled) {
+            self.private_key = try cb.Kem.generate(.x25519_ml_kem_768);
+            errdefer self.private_key.deinit();
+            _ = try cb.Kem.exportPublic(.x25519_ml_kem_768, &self.private_key, &self.public_key);
+        } else {
+            const keys = try tls13.x25519KeypairAndShared(null);
+            self.private_key = keys.priv_key;
+            self.public_key = keys.pub_key;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Client) void {
+        if (comptime tls13.fips_enabled) self.private_key.deinit();
+    }
+
+    fn sharedSecret(self: *Client, server_share: []const u8) ![shared_len]u8 {
+        if (comptime !tls13.fips_enabled) return X25519.scalarmult(self.private_key, server_share[0..32].*);
+        var shared: [shared_len]u8 = undefined;
+        _ = try cb.Kem.decapsulate(.x25519_ml_kem_768, &self.private_key, server_share, &shared);
+        return shared;
     }
 
     pub fn clientHello(self: *Client, options: HelloOptions) ![]const u8 {
@@ -195,9 +237,9 @@ pub const Client = struct {
         const built = try tls13_full.buildClientHello(arena, .{
             .random = [_]u8{0xa5} ** 32,
             .key_share_bytes = if (options.wrong_group) &p256_share else &self.public_key,
-            .key_share_group = if (options.wrong_group) .secp256r1 else .x25519,
+            .key_share_group = if (options.wrong_group) .secp256r1 else group,
             .cipher_suites = &.{suite},
-            .supported_groups = &.{ .secp256r1, .x25519 },
+            .supported_groups = &.{ .secp256r1, group },
             .signature_algorithms = &.{.ed25519},
             .quic_transport_parameters = &.{},
             .cookie = options.cookie,
@@ -256,7 +298,7 @@ pub const Client = struct {
         const arena = self.flight.arena;
         try self.flight.transcript.add(arena, server_hello);
         const share = findExtension(server_hello[4..], 0x33) orelse return Error.TestMissingKeyShare;
-        const shared = try X25519.scalarmult(self.private_key, share[4..36].*);
+        const shared = try self.sharedSecret(share[4..]);
         const early = tls13.deriveEarlySecret(.sha256, self.psk);
         const hs = tls13.deriveHandshakeTraffic(.sha256, &shared, self.flight.transcript.hash(), &early);
         self.flight.send_secret = hs.client_hs;

@@ -63,7 +63,7 @@ fn clientConfig() tls13.Config {
         .allocator = testing.allocator,
         .role = .Client,
         .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{.x25519},
+        .supported_groups = &.{hostile.group},
         .supported_signature_schemes = &.{.ed25519},
         .server_name = "ed25519.example.com",
         .trusted_ca_der = &.{certs.ed25519},
@@ -76,7 +76,7 @@ fn serverConfig() tls13.Config {
         .allocator = testing.allocator,
         .role = .Server,
         .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{.x25519},
+        .supported_groups = &.{hostile.group},
         .supported_signature_schemes = &.{.ed25519},
         .server_cert_der = certs.ed25519,
         .server_key_der = certs.ed25519_key,
@@ -164,6 +164,7 @@ fn runClient(arena: std.mem.Allocator, client: *Context, script: ServerScript) !
 /// A scripted client that has absorbed a real server's flight.
 fn clientAfterServerFlight(arena: std.mem.Allocator, server: *Context) !hostile.Client {
     var client = try hostile.Client.init(arena);
+    errdefer client.deinit();
     try server.processCrypto(.Initial, try client.clientHello(.{}));
     try client.absorbServerFlight(try poll(arena, server, .Initial), try poll(arena, server, .Handshake));
     return client;
@@ -174,7 +175,6 @@ fn clientAfterServerFlight(arena: std.mem.Allocator, server: *Context) !hostile.
 // ---------------------------------------------------------------------------
 
 test "auth a: client refuses a server flight without Certificate and CertificateVerify" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -185,7 +185,6 @@ test "auth a: client refuses a server flight without Certificate and Certificate
 }
 
 test "auth b1: client refuses a Certificate that is not followed by CertificateVerify" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -196,7 +195,6 @@ test "auth b1: client refuses a Certificate that is not followed by CertificateV
 }
 
 test "auth b2: client refuses a flight without EncryptedExtensions" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -207,7 +205,6 @@ test "auth b2: client refuses a flight without EncryptedExtensions" {
 }
 
 test "auth c: offering a PSK the server did not select does not authenticate the server" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -221,7 +218,6 @@ test "auth c: offering a PSK the server did not select does not authenticate the
 }
 
 test "auth backstop: Finished needs an authenticated peer even if the order check is bypassed" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -241,6 +237,7 @@ test "auth backstop: Finished needs an authenticated peer even if the order chec
     var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
     defer server.deinit();
     var scripted = try clientAfterServerFlight(arena, &server);
+    defer scripted.deinit();
     server.peer_flight = .server_wait_finished;
     try scripted.flight.finished();
     try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Handshake, try scripted.flight.take()));
@@ -252,13 +249,13 @@ test "auth backstop: Finished needs an authenticated peer even if the order chec
 // ---------------------------------------------------------------------------
 
 test "auth d: mTLS server refuses a client Certificate without CertificateVerify" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
     defer server.deinit();
     var client = try clientAfterServerFlight(arena, &server);
+    defer client.deinit();
     try client.flight.certificate(certs.client_chain_leaf);
     try client.flight.finished();
     try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Handshake, try client.flight.take()));
@@ -266,26 +263,26 @@ test "auth d: mTLS server refuses a client Certificate without CertificateVerify
 }
 
 test "auth d2: mTLS server refuses a client that ignores the CertificateRequest" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
     defer server.deinit();
     var client = try clientAfterServerFlight(arena, &server);
+    defer client.deinit();
     try client.flight.finished();
     try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Handshake, try client.flight.take()));
     try expectRefused(arena, &server, .unexpected_message);
 }
 
 test "auth e1: a second client Certificate cannot replace the verified one" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
     defer server.deinit();
     var client = try clientAfterServerFlight(arena, &server);
+    defer client.deinit();
     try client.flight.certificate(certs.client_chain_leaf);
     try client.certificateVerify(certs.client_chain_leaf_key);
     try client.flight.certificate(certs.p256); // someone else's certificate
@@ -295,7 +292,6 @@ test "auth e1: a second client Certificate cannot replace the verified one" {
 }
 
 test "auth e2: a client Certificate after the handshake is refused at every level" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     for ([_]Level{ .Handshake, .Application }) |level| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
@@ -303,6 +299,7 @@ test "auth e2: a client Certificate after the handshake is refused at every leve
         var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
         defer server.deinit();
         var client = try clientAfterServerFlight(arena, &server);
+        defer client.deinit();
         try client.flight.certificate(certs.client_chain_leaf);
         try client.certificateVerify(certs.client_chain_leaf_key);
         try client.flight.finished();
@@ -317,7 +314,6 @@ test "auth e2: a client Certificate after the handshake is refused at every leve
 }
 
 test "auth f1: an empty client Certificate is accepted by default" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var server = try Context.init(mtlsServerConfig(), .{});
@@ -331,7 +327,6 @@ test "auth f1: an empty client Certificate is accepted by default" {
 }
 
 test "auth f2: require_client_cert refuses an empty client Certificate with certificate_required" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -367,12 +362,12 @@ fn earlyRecvInstalled(options: hostile.Client.HelloOptions) !bool {
     var server = try earlyDataServer();
     defer server.deinit();
     var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
     try server.processCrypto(.Initial, try client.clientHello(options));
     return server.secrets.slot(.Initial, .recv).valid;
 }
 
 test "auth g1: early data with an unknown ticket installs no early key" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     try testing.expect(!try earlyRecvInstalled(.{
         .early_data = true,
         .identities = &.{.{ .name = unknown_ticket, .key = &psk }},
@@ -380,7 +375,6 @@ test "auth g1: early data with an unknown ticket installs no early key" {
 }
 
 test "auth g2: early data with a PSK selected at index 1 installs no early key" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     try testing.expect(!try earlyRecvInstalled(.{
         .early_data = true,
         .identities = &.{ .{ .name = unknown_ticket, .key = &psk }, .{ .name = ticket, .key = &psk } },
@@ -388,13 +382,13 @@ test "auth g2: early data with a PSK selected at index 1 installs no early key" 
 }
 
 test "auth g3: early data after a HelloRetryRequest installs no early key" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var server = try earlyDataServer();
     defer server.deinit();
     var client = try hostile.Client.init(arena);
+    defer client.deinit();
     const identities = [_]hostile.Client.Identity{.{ .name = ticket, .key = &psk }};
     try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true, .early_data = true, .identities = &identities }));
     const cookie = try client.absorbRetry(try poll(arena, &server, .Initial));
@@ -404,7 +398,6 @@ test "auth g3: early data after a HelloRetryRequest installs no early key" {
 }
 
 test "auth g4 (control): early data with a valid PSK at index 0 installs the early key" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     try testing.expect(try earlyRecvInstalled(.{
         .early_data = true,
         .identities = &.{.{ .name = ticket, .key = &psk }},
@@ -416,7 +409,6 @@ test "auth g4 (control): early data with a valid PSK at index 0 installs the ear
 // ---------------------------------------------------------------------------
 
 test "auth h: a PSK handshake sends no certificate messages and completes" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -446,7 +438,6 @@ test "auth h: a PSK handshake sends no certificate messages and completes" {
 // ---------------------------------------------------------------------------
 
 test "auth i1: a server whose on_peer_finished fails never reports completion" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -463,7 +454,6 @@ test "auth i1: a server whose on_peer_finished fails never reports completion" {
 }
 
 test "auth i2: a client whose on_peer_finished fails never reports completion" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -493,7 +483,6 @@ test "auth i3: a message the parser cannot frame is terminal and alerted" {
 // ---------------------------------------------------------------------------
 
 test "auth C6: a client certificate without its key, or the reverse, stops before ClientHello" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     for ([_]bool{ true, false }) |cert_only| {
         var config = clientConfig();
         if (cert_only) config.client_cert_der = certs.client_chain_leaf else config.client_key_der = certs.client_chain_leaf_key;
@@ -505,7 +494,6 @@ test "auth C6: a client certificate without its key, or the reverse, stops befor
 }
 
 test "auth C6 (control): a server certificate without its key, or the reverse, never completes" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     for ([_]bool{ true, false }) |cert_only| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
@@ -514,6 +502,7 @@ test "auth C6 (control): a server certificate without its key, or the reverse, n
         var server = try Context.init(config, .{});
         defer server.deinit();
         var client = try hostile.Client.init(arena_state.allocator());
+        defer client.deinit();
         const expected: anyerror = if (cert_only) error.UnexpectedMessage else error.MissingCertificate;
         try testing.expectError(expected, server.processCrypto(.Initial, try client.clientHello(.{})));
         try testing.expect(!server.handshakeComplete());
@@ -533,7 +522,6 @@ test "auth 9: insecure validation is permitted only by an insecure-testing build
 }
 
 test "auth 3: insecure testing mode skips verification but not message order" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     if (comptime !build_options.tls_insecure_testing) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -558,7 +546,6 @@ test "auth 3: insecure testing mode skips verification but not message order" {
 // ---------------------------------------------------------------------------
 
 test "auth j1 (control): server authentication completes, with and without a CertificateRequest" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     for ([_]ServerScript{ .complete, .complete_with_request }) |script| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
@@ -572,7 +559,6 @@ test "auth j1 (control): server authentication completes, with and without a Cer
 }
 
 test "auth j2 (control): mTLS completes and keeps the verified certificate" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var server = try Context.init(mtlsServerConfig(), .{});
@@ -591,7 +577,6 @@ test "auth j2 (control): mTLS completes and keeps the verified certificate" {
 }
 
 test "auth j3 (control): a scripted server that selects the offered PSK completes" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -610,7 +595,6 @@ test "auth j3 (control): a scripted server that selects the offered PSK complete
 }
 
 test "auth j4 (control): the client completes after a HelloRetryRequest" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -633,13 +617,13 @@ test "auth j4 (control): the client completes after a HelloRetryRequest" {
 }
 
 test "auth j5 (control): the server completes after a HelloRetryRequest" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var server = try Context.init(serverConfig(), .{});
     defer server.deinit();
     var client = try hostile.Client.init(arena);
+    defer client.deinit();
     try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true }));
     const cookie = try client.absorbRetry(try poll(arena, &server, .Initial));
     try server.processCrypto(.Initial, try client.clientHello(.{ .cookie = cookie }));
