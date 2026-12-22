@@ -413,3 +413,80 @@ test "checkRevocation: future-dated thisUpdate beyond skew is rejected (CrlStale
     const now: i64 = cl.this_update_unix - 3600;
     try testing.expectError(CheckError.CrlStale, checkRevocation(a, &leaf, &cl, &ca, now));
 }
+
+// Fixtures crl_hs_*: tests/test_certs/gen_crl_handshake.sh.
+const hs_now: i64 = 1812585600; // 2027-06-10, inside every fixture's validity
+
+fn checkHs(crls: []const []const u8, now: i64) !void {
+    return checkHsWith(test_certs.crl_hs_leaf, test_certs.crl_hs_ca, crls, now);
+}
+
+fn checkHsWith(leaf_der: []const u8, ca_der: []const u8, crls: []const []const u8, now: i64) !void {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    return requireNotRevoked(a, &leaf, &ca, crls, now);
+}
+
+test "requireNotRevoked: a current CRL decides" {
+    try checkHs(&.{test_certs.crl_hs_good}, hs_now);
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{test_certs.crl_hs_revoked}, hs_now));
+}
+
+test "requireNotRevoked: another CA's CRL is skipped, not trusted" {
+    try testing.expectError(error.NoApplicableCrl, checkHs(&.{test_certs.crl_empty}, hs_now));
+    try checkHs(&.{ test_certs.crl_empty, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_empty, test_certs.crl_hs_revoked }, hs_now));
+}
+
+test "requireNotRevoked: revoked in any usable CRL wins, in either order" {
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_hs_good, test_certs.crl_hs_revoked }, hs_now));
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_hs_revoked, test_certs.crl_hs_good }, hs_now));
+}
+
+test "requireNotRevoked: fails closed without a usable CRL" {
+    const a = testing.allocator;
+    try testing.expectError(error.NoApplicableCrl, checkHs(&.{}, hs_now));
+    // Expired: nextUpdate is in 2126.
+    try testing.expectError(error.CrlExpired, checkHs(&.{test_certs.crl_hs_good}, 5_000_000_000));
+    // Not yet valid.
+    try testing.expectError(error.CrlStale, checkHs(&.{test_certs.crl_hs_good}, 1_700_000_000));
+    // A changed signature.
+    var forged = test_certs.crl_hs_good.*;
+    forged[forged.len - 1] ^= 1;
+    try testing.expectError(error.CrlBadSignature, checkHs(&.{&forged}, hs_now));
+    // Unreadable input is an error even next to a good CRL.
+    try testing.expectError(error.CrlMalformed, checkHs(&.{ test_certs.crl_hs_good, "junk" }, hs_now));
+    // No issuer, so nothing can verify the CRL.
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    try testing.expectError(error.MissingIssuer, requireNotRevoked(a, &leaf, null, &.{test_certs.crl_hs_good}, hs_now));
+}
+
+test "requireNotRevoked: an issuer without cRLSign cannot vouch (RFC 5280 §6.3.3(f))" {
+    try testing.expectError(
+        error.CrlIssuerNotAuthorized,
+        checkHsWith(test_certs.crl_hs_leaf, test_certs.crl_hs_ca_no_sign, &.{test_certs.crl_hs_good}, hs_now),
+    );
+}
+
+test "requireNotRevoked: a CRL with an unhandled critical extension decides nothing (RFC 5280 §5.2)" {
+    // Both are validly signed and list nothing: one is a delta, the other
+    // covers CA certificates only. Neither says that the leaf is good.
+    try testing.expectError(error.CrlUnsupported, checkHs(&.{test_certs.crl_hs_delta}, hs_now));
+    try testing.expectError(error.CrlUnsupported, checkHs(&.{test_certs.crl_hs_idp}, hs_now));
+    try checkHs(&.{ test_certs.crl_hs_delta, test_certs.crl_hs_good }, hs_now);
+}
+
+test "checkRevocation: a delta CRL is not reported as good" {
+    const a = testing.allocator;
+    var cl = try CertificateList.parse(a, test_certs.crl_hs_delta);
+    defer cl.deinit(a);
+    const ca = try x509.parseCert(a, test_certs.crl_hs_ca);
+    defer ca.deinit(a);
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    try testing.expectError(error.CrlUnsupported, checkRevocation(a, &leaf, &cl, &ca, hs_now));
+}
