@@ -12,6 +12,11 @@ const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
 
+// build.zig lists test roots one by one; this file is one, these are not.
+test {
+    _ = @import("protocol_rules.zig");
+}
+
 const Context = tls13.Context;
 const Level = tls13.EncryptionLevel;
 const SessionTicket = tls13.ParsedNewSessionTicket;
