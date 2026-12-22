@@ -138,6 +138,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.IllegalCipherSuites => .illegal_parameter, // SEC-099 / RFC 8446 §4.1.2
         error.PskBinderMismatch => .illegal_parameter, // SEC-098 / RFC 8446 §4.2.11
         error.CryptoError => .internal_error,
+        error.ReentrantCall => .internal_error, // embedder mistake, not the peer's
         error.MissingServerName => .handshake_failure,
         error.OutOfMemory => .internal_error,
 

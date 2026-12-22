@@ -194,6 +194,14 @@ pub const HandshakeError = error{
     /// is set. RFC 8446 §4.4.2.4: maps to `certificate_required`.
     ClientCertificateRequired,
 
+    /// A callback closed the connection during this call (`sendCloseNotify`,
+    /// `sendFatalAlert`, or `deliverAlert` with a fatal alert).
+    ConnectionClosed,
+
+    /// A callback called `processCrypto` for the encryption level that is
+    /// already being processed.
+    ReentrantCall,
+
     /// Certificate chain validation failed (RFC 5280 §6).
     /// This includes validity period, hostname mismatch, chain verification, etc.
     CertificateValidationFailed,

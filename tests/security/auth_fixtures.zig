@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Configurations and drivers shared by the handshake security tests
+//! (auth_ordering.zig, connection_close.zig).
+
+const std = @import("std");
+const testing = std.testing;
+const tls13 = @import("tls13");
+const certs = @import("test_certs");
+const hostile = @import("hostile_peer.zig");
+
+const Context = tls13.Context;
+const Level = tls13.EncryptionLevel;
+
+pub const psk = [_]u8{0x42} ** 32;
+pub const ticket = "known-ticket";
+
+pub fn lookupTicket(_: *Context, identity: []const u8) ?[]const u8 {
+    return if (std.mem.eql(u8, identity, ticket)) &psk else null;
+}
+
+pub fn clientConfig() tls13.Config {
+    return .{
+        .allocator = testing.allocator,
+        .role = .Client,
+        .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
+        .supported_groups = &.{hostile.group},
+        .supported_signature_schemes = &.{.ed25519},
+        .server_name = "ed25519.example.com",
+        .trusted_ca_der = &.{certs.ed25519},
+        .quic_transport_parameters = &.{},
+    };
+}
+
+pub fn serverConfig() tls13.Config {
+    return .{
+        .allocator = testing.allocator,
+        .role = .Server,
+        .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
+        .supported_groups = &.{hostile.group},
+        .supported_signature_schemes = &.{.ed25519},
+        .server_cert_der = certs.ed25519,
+        .server_key_der = certs.ed25519_key,
+        .quic_transport_parameters = &.{},
+    };
+}
+
+pub fn mtlsServerConfig() tls13.Config {
+    var config = serverConfig();
+    config.request_client_cert = true;
+    config.trusted_ca_der = &.{certs.client_chain_ca};
+    return config;
+}
+
+pub fn poll(arena: std.mem.Allocator, ctx: *Context, level: Level) ![]const u8 {
+    // pollCrypto hands over the context's own buffer, so it must be given the
+    // context's allocator.
+    const out = ctx.pollCrypto(testing.allocator, level) catch |err| switch (err) {
+        error.NothingToRead => return &.{},
+        else => return err,
+    };
+    defer testing.allocator.free(out);
+    return arena.dupe(u8, out);
+}
+
+/// Relay between two real endpoints until neither has anything to send.
+pub fn relay(arena: std.mem.Allocator, client: *Context, server: *Context) !void {
+    try client.startClientHandshake();
+    var progressed = true;
+    while (progressed) {
+        progressed = false;
+        for ([_]Level{ .Initial, .Handshake, .Application }) |level| {
+            const from_client = try poll(arena, client, level);
+            if (from_client.len != 0) try server.processCrypto(level, from_client);
+            const from_server = try poll(arena, server, level);
+            if (from_server.len != 0) try client.processCrypto(level, from_server);
+            if (from_client.len + from_server.len != 0) progressed = true;
+        }
+    }
+}
+
+pub const ServerScript = enum { no_authentication, no_certificate_verify, no_encrypted_extensions, complete, complete_with_request };
+
+/// Drive a real client against a scripted server flight.
+pub fn runClient(arena: std.mem.Allocator, client: *Context, script: ServerScript) !void {
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try server.serverHello(try poll(arena, client, .Initial), null));
+    if (script != .no_encrypted_extensions) try server.encryptedExtensions();
+    if (script == .complete_with_request) try server.certificateRequest();
+    if (script != .no_authentication) try server.flight.certificate(certs.ed25519);
+    switch (script) {
+        .no_authentication, .no_certificate_verify => {},
+        else => try server.certificateVerify(certs.ed25519_key),
+    }
+    try server.flight.finished();
+    return client.processCrypto(.Handshake, try server.flight.take());
+}
+
+/// A scripted client that has absorbed a real server's flight.
+pub fn clientAfterServerFlight(arena: std.mem.Allocator, server: *Context) !hostile.Client {
+    var client = try hostile.Client.init(arena);
+    errdefer client.deinit();
+    try server.processCrypto(.Initial, try client.clientHello(.{}));
+    try client.absorbServerFlight(try poll(arena, server, .Initial), try poll(arena, server, .Handshake));
+    return client;
+}

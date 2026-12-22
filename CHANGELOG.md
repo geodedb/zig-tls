@@ -20,12 +20,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Config.allow_insecure` in a build without `-Dtls-insecure-testing=true`
   panics in `Context.init`. mTLS servers skipped client-certificate
   validation without reaching the SEC-077 gate.
+- Closing from inside a callback ends the handshake there. Before, the
+  remaining secrets were still delivered, later callbacks still ran and
+  `processCrypto` returned success.
+- A fatal alert, sent or received, wipes all secrets. `exportSecret`,
+  `exportKeyingMaterial`, `sendKeyUpdate`, `installTrafficSecret`,
+  `markLocalFinished` and `confirmPeerFinished` fail with `UnexpectedMessage`
+  on a terminated context, including after `sendCloseNotify`.
+- `processCrypto` called from a callback for the encryption level being
+  processed fails with `ReentrantCall`. It could read moved or freed memory.
 
 ### Added
 
 - `Config.require_client_cert`: refuse a client that answers a
   CertificateRequest with an empty Certificate (alert `certificate_required`).
-- `Context.peer_authentication`: how the peer proved its identity.
+- `Context.peer_authentication`: how the peer proved its identity
+  (`tls13.PeerAuthentication`).
+- `HandshakeError.ClientCertificateRequired`, `ConnectionClosed` and
+  `ReentrantCall`, and `ConfigError.ClientCertificateNotRequested` from
+  `Context.init`. An exhaustive `switch` over these errors no longer compiles
+  until it handles them.
 
 ### Changed
 
@@ -35,7 +49,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server that selects a PSK no longer sends CertificateRequest, Certificate
   or CertificateVerify, and a client refuses them (RFC 8446 §4.3.2). Clients
   from this release cannot resume with a server from an earlier release that
-  has a certificate configured.
+  has a certificate configured or sets `request_client_cert`: it sends those
+  messages in PSK handshakes too. Upgrade servers first.
+- A resumed mTLS session has no client certificate: on the server
+  `peer_cert_chain` is null and `peer_authentication` is `.psk`. Keep the
+  client's identity with the ticket if you need it.
+- Out-of-order messages fail with `UnexpectedMessage` before they are parsed.
+  A second ClientHello no longer gives `DuplicateClientHello`, and a
+  CertificateVerify before Certificate no longer gives `MissingCertificate`.
+- `processCrypto` returns `HandshakeError.ConnectionClosed` when a callback
+  closed the connection.
+- After an error during the handshake, `pollCrypto` returns only the alert;
+  unsent handshake messages are dropped. If they include a ClientHello or
+  ServerHello, the alert is queued at Initial instead of Handshake.
 - `startClientHandshake` returns `error.MismatchedCertificateAndKey` when only
   one of `client_cert_der` / `client_key_der` is set.
 

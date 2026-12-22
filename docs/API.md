@@ -88,11 +88,20 @@ Setting it without `request_client_cert` makes `Context.init` return
 `error.ClientCertificateNotRequested`.
 
 A PSK handshake carries no client certificate, with either setting: RFC 8446
-§4.3.2 forbids `CertificateRequest` when a PSK is selected.
+§4.3.2 forbids `CertificateRequest` when a PSK is selected. On a resumed mTLS
+session the server therefore sees `ctx.peer_cert_chain == null`. Store the
+client's identity with the ticket if you need it after resumption.
 
-After completion, `ctx.peer_authentication` says how the peer proved its
-identity: `.certificate`, `.psk`, `.declined` (empty client certificate) or
-`.none` (server that did not ask).
+After completion, `ctx.peer_authentication` (`ztls.tls13.PeerAuthentication`)
+says how the peer proved its identity:
+
+| Value | Meaning |
+|-------|---------|
+| `.certificate` | Certificate chain and CertificateVerify verified |
+| `.psk` | The peer holds the selected PSK; no certificate was exchanged |
+| `.declined` | Server: the client answered with an empty Certificate |
+| `.none` | Server: no client certificate was requested |
+| `.unverified_testing` | Not verified: `allow_insecure` in a `-Dtls-insecure-testing=true` build |
 
 **Client-side (respond with a certificate):**
 
@@ -143,6 +152,21 @@ const callbacks = ztls.Callbacks{
 | `on_peer_finished` | Peer Finished message verified |
 | `on_handshake_metadata` | ALPN and transport params available |
 | `fetch_certificate_chain` | Dynamic certificate retrieval (server) |
+
+#### What a callback may do
+
+- **Return an error.** `processCrypto` fails with it, queues a fatal alert
+  (`internal_error`, unless it is one of the library's own errors) and wipes the
+  secrets. Errors from `on_handshake_metadata` are ignored.
+- **Close the connection** with `sendCloseNotify`, `sendFatalAlert` or a fatal
+  `deliverAlert`. No other callback runs, the secrets are wiped, and
+  `processCrypto` returns `HandshakeError.ConnectionClosed` (or the callback's
+  own error). Poll and send what is queued.
+- **Pass on data buffered for a later level** with `processCrypto`, once both
+  keys of that level have arrived in `on_secret_available`, or from
+  `on_peer_finished` and `on_handshake_complete`. A nested call for the level
+  being processed fails with `HandshakeError.ReentrantCall`, which is terminal:
+  queue the data and deliver it after the outer call returns.
 
 ### EncryptionLevel
 
@@ -370,8 +394,10 @@ The QUIC transport calls `Context.deliverAlert(level, payload)` when a TLS
 alert payload is seen on the CRYPTO stream. The 2-byte payload is decoded,
 `flags.alert` is populated with the `AlertDescription` numeric value, and
 the `on_alert` callback is invoked (if configured). Fatal alerts
-transition the Context to `.terminated` and return
-`HandshakeError.PeerFatalAlert`.
+wipe all secrets, transition the Context to `.terminated` and return
+`HandshakeError.PeerFatalAlert`. A `close_notify` warning closes only the
+peer's sending direction, so the Context stays usable: answer with
+`sendCloseNotify()` when you have nothing more to send.
 
 ```zig
 const callbacks = ztls.Callbacks{
@@ -403,6 +429,16 @@ ctx.deliverAlert(level, two_byte_payload) catch |e| switch (e) {
 - `Context.sendFatalAlert(desc)` — emit a fatal alert on the current
   encryption level (Initial/Handshake/Application, selected by `ctx.phase`).
   Convenience wrappers: `sendInternalError()`, `sendHandshakeFailure()`.
+
+`sendCloseNotify()` drops nothing that is still queued, and keeps the traffic
+secrets until `deinit` so that the alert can be protected.
+`sendFatalAlert()` wipes all secrets. During the handshake it also drops our own
+handshake messages that were not polled yet, and queues the alert at Initial if
+a ClientHello or ServerHello was among them. After completion it drops nothing,
+because the peer needs our Finished and any KeyUpdate to read the alert.
+
+After any alert send, `exportSecret`, `exportKeyingMaterial` and `sendKeyUpdate`
+fail with `HandshakeError.UnexpectedMessage`.
 
 After any alert send, the Context is `.terminated`; the caller MUST drain
 outbound bytes and emit them on the QUIC CRYPTO stream, then close the
@@ -492,6 +528,8 @@ pub const max_inner_padding = 255;         // RFC 8446 Section 5.4
 
 ### HandshakeError
 
+`ztls.tls13.HandshakeError`. The most common errors:
+
 ```zig
 pub const HandshakeError = error{
     UnexpectedMessage,
@@ -507,11 +545,23 @@ pub const HandshakeError = error{
     DowngradeAttempt,
     EmptyCertificateChain,
     MissingCertificate,
+    ClientCertificateRequired, // empty client Certificate with require_client_cert
+    ConnectionClosed,          // a callback closed the connection
+    ReentrantCall,             // processCrypto called for the level being processed
     CertificateValidationFailed,
     InvalidSignature,
     UnsupportedSignatureAlgorithm,
 };
 ```
+
+### ConfigError
+
+`ztls.tls13.ConfigError`: a mistake in the local `Config`.
+
+| Error | Returned by |
+|-------|-------------|
+| `ClientCertificateNotRequested` | `Context.init`: `require_client_cert` without `request_client_cert` |
+| `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der` |
 
 ### RecordError
 
