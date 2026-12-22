@@ -11,6 +11,10 @@
 //!      reject (RFC 8446 §4.6.2 requires the extension to have been
 //!      negotiated).
 //!   4. Application level WITH `post_handshake_auth = true` -> accept.
+//!
+//! Cases 1 and 3 are refused by the message order (peer_flight.zig) in every
+//! state, so through processCrypto they cannot reach the gate in
+//! `inboundCertificateRequest`. context.zig tests that gate directly.
 
 const std = @import("std");
 const tls13 = @import("tls13");
@@ -42,6 +46,7 @@ test "GAP-0139: CR at Initial level is rejected" {
     const msg = try buildCertReqMessage(testing.allocator);
     defer testing.allocator.free(msg);
 
+    ctx.peer_flight = .client_wait_certificate_or_request; // only the level is wrong
     const result = ctx.processCrypto(.Initial, msg);
     try testing.expectError(tls13.HandshakeError.UnexpectedMessage, result);
 }
@@ -49,6 +54,10 @@ test "GAP-0139: CR at Initial level is rejected" {
 test "GAP-0139: CR at Application level without post_handshake_auth is rejected" {
     var ctx = try makeClientCtx(false);
     defer ctx.deinit();
+
+    // A finished handshake, so that only the missing extension is wrong.
+    ctx.phase = .application_ready;
+    ctx.peer_flight = .client_connected;
 
     const msg = try buildCertReqMessage(testing.allocator);
     defer testing.allocator.free(msg);

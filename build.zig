@@ -628,6 +628,20 @@ pub fn build(b: *std.Build) void {
             },
         },
         .{
+            // Closing, alerts and re-entry: what a callback may do and what
+            // is left of a connection afterwards (RFC 8446 §6).
+            .name = "connection_close",
+            .source = "tests/security/connection_close.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+                .{ .name = "sct", .module = sct_mod },
+            },
+        },
+        .{
             // GAP-0139: CertificateRequest level + post-handshake-auth gate.
             .name = "gap0139_certreq_level_gate",
             .source = "tests/security/gap0139_certreq_level_gate.zig",
@@ -829,6 +843,24 @@ pub fn build(b: *std.Build) void {
     });
     const run_tls13_test = b.addRunArtifact(tls13_test);
     test_step.dependOn(&run_tls13_test.step);
+
+    // SEC-077: the gate in Context.init is a panic, which a test block cannot
+    // observe. This program exits 0 only if the gate behaved as it must.
+    const sec077_gate = b.addExecutable(.{
+        .name = "sec077_init_gate",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/security/sec077_init_gate.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+            },
+        }),
+    });
+    const run_sec077_gate = b.addRunArtifact(sec077_gate);
+    run_sec077_gate.expectExitCode(0);
+    test_step.dependOn(&run_sec077_gate.step);
 
     // Lib tests
     const lib_test = b.addTest(.{

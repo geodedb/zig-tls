@@ -498,6 +498,8 @@ const CryptoBuffer = struct {
     inbound: ArrayListUnmanaged(u8) = .empty,
     outbound: ArrayListUnmanaged(u8) = .empty,
     read_offset: usize = 0,
+    /// processCrypto is reading `inbound`; its slices must not move.
+    busy: bool = false,
 
     fn init(level: EncryptionLevel) CryptoBuffer {
         return .{ .level = level };
@@ -965,7 +967,21 @@ pub const Context = struct {
     ///
     /// Every error is terminal: all secrets are wiped, `phase` becomes
     /// `.terminated`, and one fatal alert (RFC 8446 §6.2) is queued, which
-    /// `pollCrypto` still returns afterwards.
+    /// `pollCrypto` still returns afterwards. Handshake messages of ours that
+    /// were not polled yet are dropped if the handshake was not complete.
+    ///
+    /// # Calls from inside a callback
+    /// - A callback may close the connection (`sendCloseNotify`,
+    ///   `sendFatalAlert`, `deliverAlert` with a fatal alert). No further
+    ///   callback runs, the secrets are wiped, and this function returns
+    ///   `HandshakeError.ConnectionClosed`, or the callback's own error if it
+    ///   returned one. No alert is added to what the callback queued.
+    /// - A callback may pass on data buffered for a later level once it has that
+    ///   level's keys: `on_secret_available`, for both keys of a level, or
+    ///   `on_peer_finished` and `on_handshake_complete`. A call for the level
+    ///   that is being processed fails with `HandshakeError.ReentrantCall`,
+    ///   which is terminal like any other error: queue the data and deliver it
+    ///   after this call returns.
     ///
     /// # Example (Client receiving ServerHello)
     /// ```zig
@@ -986,8 +1002,8 @@ pub const Context = struct {
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.processInbound(level, data) catch |err| {
-            // The phase is already terminal if an alert was queued or received
-            // on the way here (e.g. by a callback); never queue a second one.
+            // The phase is already terminal if a callback closed the connection
+            // or received a fatal alert; never queue another alert then.
             // Queuing is best effort: the caller sees the abort regardless.
             if (self.phase != .terminated) self.sendFatalAlert(alert_mod.fromHandshakeError(err)) catch {};
             self.abortHandshake();
@@ -995,9 +1011,35 @@ pub const Context = struct {
         };
     }
 
+    /// Call after every embedder callback: if it closed the connection, the
+    /// error unwinds to processCrypto, so nothing more is sent or announced.
+    fn ensureOpen(self: *const Context) HandshakeError!void {
+        if (self.phase == .terminated) return HandshakeError.ConnectionClosed;
+    }
+
+    /// Record that `message` was verified, and with it what the peer may send
+    /// next. A callback may pass on more data as soon as it learns a secret, so
+    /// this comes before any callback that announces what `message` unlocked.
+    fn advancePeerFlight(self: *Context, message: peer_flight_mod.Message) !void {
+        self.peer_flight = peer_flight_mod.advance(self.peer_flight, message, .{
+            .psk_selected = self.peer_authentication == .psk,
+            // hrr_sent stays set after the retry; without our Finished this
+            // ClientHello was answered with the retry itself.
+            .retry_sent = self.hrr_sent and !self.flags.local_finished_sent,
+            .certificate_requested = self.cert_request_sent,
+            .certificate_empty = self.peer_cert_chain == null,
+        }) orelse return HandshakeError.InternalError;
+    }
+
     fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
+
+        // Called from a callback of the message being processed at this level:
+        // appending would move the bytes the outer call still reads.
+        if (stream.busy) return HandshakeError.ReentrantCall;
+        stream.busy = true;
+        defer stream.busy = false;
 
         // SEC-018: Enforce maximum CRYPTO buffer size per RFC 9001 §7.5 recommendation.
         // Prevents memory exhaustion from excessively large or fragmented handshake messages.
@@ -1028,9 +1070,6 @@ pub const Context = struct {
             const message_bytes = buffer[0..parsed.n];
 
             logger.debugPrint("  Parsed handshake message: type={X:0>2} ({s}), len={}\n", .{ @intFromEnum(parsed.typ), @tagName(parsed.typ), parsed.body.len });
-
-            // A callback for an earlier message may have closed the connection.
-            if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
 
             const is_hrr = parsed.typ == .server_hello and parsed.body.len >= 34 and
                 tls13_full.isHelloRetryRequest(parsed.body[2..34].*);
@@ -1082,14 +1121,12 @@ pub const Context = struct {
             try self.afterHandshakeMessage(level, parsed);
 
             // Handled in full: move on to what the peer owes us next.
-            self.peer_flight = peer_flight_mod.advance(self.peer_flight, message, .{
-                .psk_selected = self.peer_authentication == .psk,
-                // hrr_sent stays set after the retry; without our Finished this
-                // ClientHello was answered with the retry itself.
-                .retry_sent = self.hrr_sent and !self.flags.local_finished_sent,
-                .certificate_requested = self.cert_request_sent,
-                .certificate_empty = self.peer_cert_chain == null,
-            }) orelse return HandshakeError.InternalError;
+            switch (message) {
+                // Their handlers did so once the message was verified, before
+                // announcing the secrets it unlocks.
+                .server_hello, .finished => {},
+                else => try self.advancePeerFlight(message),
+            }
 
             stream.consume(parsed.n);
         }
@@ -1191,7 +1228,9 @@ pub const Context = struct {
     /// - Secrets are role-dependent (client/server secrets swapped for send/recv)
     /// - Generation counter enables key updates
     /// - Secrets should be zeroized after use (handled by SecretSlot)
+    /// - Refused with `UnexpectedMessage` on a terminated context
     pub fn installTrafficSecret(self: *Context, level: EncryptionLevel, dir: TrafficDirection, secret: Secret) !void {
+        if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         if (secret_trace_enabled) {
             std.debug.print("[installTrafficSecret] level={s} dir={s} secret=", .{ @tagName(level), @tagName(dir) });
             for (secret.slice()) |b| std.debug.print("{X:0>2}", .{b});
@@ -1202,6 +1241,7 @@ pub const Context = struct {
         slot.store(level, self.hash_kind, secret);
         const cb_state: []const u8 = if (self.callbacks.on_secret_available) |cb| blk: {
             try cb(self, level, secret.slice());
+            try self.ensureOpen();
             break :blk "fired";
         } else "not_registered";
 
@@ -1243,6 +1283,7 @@ pub const Context = struct {
 
     /// Mark that our Finished flight has been transmitted (§4.4.4) and update phase state.
     pub fn markLocalFinished(self: *Context) !void {
+        if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.flags.local_finished_sent = true;
         try self.bumpPhaseAfterFinished();
     }
@@ -1250,9 +1291,11 @@ pub const Context = struct {
     /// Mark that the peer Finished verified successfully (§4.4.4) and update phase state.
     /// QUAL-072: Callback errors are now propagated to the caller instead of being swallowed.
     pub fn confirmPeerFinished(self: *Context) !void {
+        if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.flags.peer_finished_verified = true;
         if (self.callbacks.on_peer_finished) |cb| {
             try cb(self);
+            try self.ensureOpen();
         }
         try self.bumpPhaseAfterFinished();
     }
@@ -1303,8 +1346,6 @@ pub const Context = struct {
 
     /// QUAL-072: Callback errors are now propagated to the caller instead of being swallowed.
     fn bumpPhaseAfterFinished(self: *Context) !void {
-        // on_peer_finished may have closed the connection; stay terminated.
-        if (self.phase == .terminated) return;
         if (self.flags.peer_finished_verified and self.flags.local_finished_sent) {
             self.phase = .application_ready;
 
@@ -1323,6 +1364,7 @@ pub const Context = struct {
 
             if (self.callbacks.on_handshake_complete) |cb| {
                 try cb(self);
+                try self.ensureOpen();
             }
         }
     }
@@ -1651,6 +1693,8 @@ pub const Context = struct {
         };
         if (!verified) return HandshakeError.FinishedVerifyFailed;
 
+        try self.advancePeerFlight(.finished);
+
         // Store transcript hash at Finished point (used for key derivation)
         self.transcripts.finished_hash.set(slot.hash, transcript_hash);
 
@@ -1681,7 +1725,6 @@ pub const Context = struct {
 
         // Mark peer Finished as verified and invoke callback
         try self.confirmPeerFinished();
-        if (self.phase == .terminated) return; // closed by on_peer_finished
 
         // RFC 8446 §4.4: Client sends Finished after verifying server Finished
         if (self.config.role == .Client and !self.flags.local_finished_sent) {
@@ -2000,6 +2043,7 @@ pub const Context = struct {
             fn lookup(opaque_ctx: *anyopaque, identity: []const u8) ?[]const u8 {
                 const self_ptr: *Context = @ptrCast(@alignCast(opaque_ctx));
                 const cb = self_ptr.callbacks.on_ticket_lookup orelse return null;
+                if (self_ptr.phase == .terminated) return null; // closed by an earlier lookup
                 return cb(self_ptr, identity);
             }
         };
@@ -2028,7 +2072,9 @@ pub const Context = struct {
                 .hrr_framed = self.hrr_message orelse return HandshakeError.InternalError,
             } else null,
         };
-        return psk_selection_mod.selectPsk(input);
+        const selection = psk_selection_mod.selectPsk(input);
+        try self.ensureOpen();
+        return selection;
     }
     // QUAL-095: Shared state produced by negotiateCipherAndKeys, consumed by
     // the individual message builders and the flight emitter.
@@ -2254,7 +2300,7 @@ pub const Context = struct {
         else
             try self.ensureLocalTransportParameters();
         const selected_alpn = try self.selectServerAlpn(ch_view);
-        self.notifyMetadata();
+        try self.notifyMetadata();
         return server_flight_builders.buildEncryptedExtensionsMsg(self.scratch_arena.allocator(), .{
             .alpn = selected_alpn,
             .quic_transport_parameters = server_tp,
@@ -2460,8 +2506,7 @@ pub const Context = struct {
         }
 
         if (decoded.level == .fatal) {
-            self.clearClientKeyShare();
-            self.phase = .terminated;
+            self.abortHandshake();
             return HandshakeError.PeerFatalAlert;
         }
     }
@@ -2474,10 +2519,11 @@ pub const Context = struct {
     /// - Decodes the alert via `alert.Alert.decode`.
     /// - Populates `ctx.flags.alert` with the description numeric value.
     /// - Invokes the `on_alert` callback if configured.
-    /// - On fatal alerts: transitions `ctx.phase = .terminated` and returns
-    ///   `HandshakeError.PeerFatalAlert`.
+    /// - On fatal alerts: wipes all secrets (RFC 8446 §6.2), transitions
+    ///   `ctx.phase = .terminated` and returns `HandshakeError.PeerFatalAlert`.
     /// - On warning alerts: returns normally; caller decides whether to
-    ///   treat the warning as terminal.
+    ///   treat the warning as terminal. `close_notify` closes only the peer's
+    ///   sending direction (§6.1), so the context stays usable.
     ///
     /// Errors:
     /// - `HandshakeError.InvalidAlert`  — payload length != 2.
@@ -2491,7 +2537,12 @@ pub const Context = struct {
     /// outbound stream. Caller retrieves bytes via the Application outbound
     /// buffer and schedules them on the QUIC CRYPTO stream. The Context is
     /// transitioned to `.terminated`; no further handshake/application
-    /// progress is accepted.
+    /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
+    ///
+    /// An orderly close drops nothing: handshake bytes not polled yet stay
+    /// queued, and the traffic secrets stay in place to protect the alert until
+    /// `deinit`. Called from a callback inside `processCrypto`, the secrets are
+    /// wiped before that call returns; use the ones `on_secret_available` gave.
     pub fn sendCloseNotify(self: *Context) !void {
         self.clearClientKeyShare();
         self.phase = .terminated;
@@ -2507,7 +2558,14 @@ pub const Context = struct {
     /// GAP-0134: Send a fatal alert per RFC 8446 §6. The alert is queued on
     /// the highest currently-installed encryption level (Initial pre-
     /// handshake; Handshake during negotiation; Application once keys are
-    /// up). Transitions the Context to `.terminated`.
+    /// up). Wipes all secrets (§6.2) and transitions the Context to
+    /// `.terminated`.
+    ///
+    /// Before the handshake is complete, our own handshake bytes that were not
+    /// polled yet are dropped: they may be half a flight. If a hello was among
+    /// them the peer has no Handshake keys, so the alert goes out at Initial.
+    /// Afterwards nothing is dropped: the peer needs our Finished, and any
+    /// KeyUpdate, to read the alert.
     ///
     /// Callers typically follow with drain-and-emit on the QUIC CRYPTO
     /// stream and a QUIC CONNECTION_CLOSE frame of type 0x1c (CRYPTO_ERROR)
@@ -2517,15 +2575,16 @@ pub const Context = struct {
         const payload = a.encode();
         const level: EncryptionLevel = switch (self.phase) {
             .initial => .Initial,
-            .negotiating, .keys_installed => .Handshake,
+            .negotiating, .keys_installed => if (self.streams.buffer(.Initial).outbound.items.len != 0) .Initial else .Handshake,
             .application_ready, .post_handshake, .terminated => .Application,
         };
-        self.clearClientKeyShare();
-        self.phase = .terminated;
+        if (level != .Application) {
+            for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();
+        }
+        self.abortHandshake();
         // PERF-249: pre-size outbound for the 2-byte alert payload.
         try self.streams.buffers[@intFromEnum(level)].outbound.ensureUnusedCapacity(self.allocator, payload.len);
         try self.streams.buffers[@intFromEnum(level)].outbound.appendSlice(self.allocator, &payload);
-        self.phase = .terminated;
     }
 
     /// GAP-0134: Convenience wrapper — send fatal `internal_error` (RFC 8446
@@ -2904,12 +2963,16 @@ pub const Context = struct {
         const hs = deriveHandshakeTraffic(self.hash_kind, shared[0..], sh_snapshot, &early_secret);
         self.handshake_secret = hs.handshake;
 
+        // The ServerHello is accepted: the server's flight may follow, even from
+        // inside the callbacks below.
+        self.phase = .keys_installed;
+        if (server_selected_psk_index != null) self.peer_authentication = .psk;
+        try self.advancePeerFlight(.server_hello);
+
         // QUAL-346: atomic install — CLIENT uses client_hs for send,
         // server_hs for recv. If either install or its callback fails, both
         // slots are rolled back so no half-key remains resident.
         try self.installHandshakeTrafficPair(hs.client_hs, hs.server_hs);
-        if (self.phase == .negotiating) self.phase = .keys_installed;
-        if (server_selected_psk_index != null) self.peer_authentication = .psk;
     }
 
     fn sendClientFinished(self: *Context) !void {
@@ -2984,7 +3047,7 @@ pub const Context = struct {
         _ = self.scratch_arena.reset(.retain_capacity);
     }
 
-    fn notifyMetadata(self: *Context) void {
+    fn notifyMetadata(self: *Context) !void {
         if (self.flags.metadata_notified) return;
         if (self.callbacks.on_handshake_metadata) |cb| {
             // QUAL-110 (by-design): Metadata callback errors are intentionally logged
@@ -2995,6 +3058,7 @@ pub const Context = struct {
             cb(self, self.metadataView()) catch |err| {
                 logger.debugPrint("[TLS] on_handshake_metadata callback error: {}\n", .{err});
             };
+            try self.ensureOpen();
         }
         self.flags.metadata_notified = true;
     }
@@ -3014,12 +3078,12 @@ pub const Context = struct {
     ///
     /// Both ends of a connection derive the same value. Fails with
     /// `HandshakeError.UnexpectedMessage` before the exporter master secret
-    /// exists, `error.ExporterLengthTooLarge` when `out` is longer than
+    /// exists and once the context is terminated, `error.ExporterLengthTooLarge` when `out` is longer than
     /// HKDF-Expand can produce (255 * Hash.length), and
     /// `error.LabelTooLong` for a label over 249 bytes (RFC 8446 §7.1).
     pub fn exportKeyingMaterial(self: *Context, label: []const u8, context: []const u8, out: []u8) !void {
         const exp_slot = &self.secrets.exporter_master;
-        if (!exp_slot.valid) return HandshakeError.UnexpectedMessage;
+        if (self.phase == .terminated or !exp_slot.valid) return HandshakeError.UnexpectedMessage;
         const hash = exp_slot.hash;
         if (out.len > 255 * ks.digestLength(hash)) return error.ExporterLengthTooLarge;
         const empty_hash = ks.hashBytes(hash, "");
@@ -3055,7 +3119,8 @@ pub const Context = struct {
     /// 4. Queue message in Application-level CRYPTO stream
     ///
     /// # Errors
-    /// - HandshakeError.UnexpectedMessage: Called before handshake complete
+    /// - HandshakeError.UnexpectedMessage: Called before handshake complete, or
+    ///   on a terminated context
     /// - OutOfMemory: Failed to allocate KeyUpdate message
     ///
     /// # Example
@@ -3075,7 +3140,7 @@ pub const Context = struct {
         // RFC 8446 §4.6.3: KeyUpdate only valid at Application encryption level
         // Handshake must be complete and application secrets must be installed
         const send_slot = self.secrets.slot(.Application, .send);
-        if (!send_slot.valid) return HandshakeError.UnexpectedMessage;
+        if (self.phase == .terminated or !send_slot.valid) return HandshakeError.UnexpectedMessage;
 
         // QUAL-317: delegate HKDF-Expand-Label derivation + wire-message
         // framing to the pure key_update module. The shell retains:
@@ -3327,6 +3392,7 @@ pub const Context = struct {
             self.config.require_scts,
             self.config.on_sct_list,
         );
+        try self.ensureOpen();
 
         // QUAL-357 step 4: CertificateVerify signature (RFC 8446 §4.4.3).
         // RFC 8446 §4.2.3: signature-algorithm policy check first.
@@ -3504,7 +3570,7 @@ pub const Context = struct {
         }
 
         // Notify QUIC layer of handshake metadata
-        self.notifyMetadata();
+        try self.notifyMetadata();
 
         logger.debugPrint("handleEncryptedExtensions: Extracted {} bytes of transport params, ALPN={s}\n", .{ if (parsed.quic_transport_parameters) |tp| tp.len else 0, if (parsed.alpn) |alpn| alpn else "none" });
     }
@@ -3551,6 +3617,7 @@ pub const Context = struct {
 
         if (self.callbacks.on_session_ticket) |cb| {
             try cb(self, parsed);
+            try self.ensureOpen();
         }
     }
 
@@ -3799,50 +3866,79 @@ test "QUAL-099: Client handles HelloRetryRequest and generates ClientHello2" {
 }
 
 test "QUAL-099: Client rejects duplicate HelloRetryRequest" {
-    // SEC-077: allow_insecure=.testing_only_i_know_what_i_am_doing panics
-    // unless the library was built with -Dtls-insecure-testing=true.
-    if (!build_options.tls_insecure_testing) return error.SkipZigTest;
     // RFC 8446 §4.1.4: A client which receives a second HRR in the same
     // connection MUST abort the handshake with an "unexpected_message" alert.
+    // The message order refuses it first; `rewind` undoes that step, so the
+    // second pass proves that handleHelloRetryRequest refuses it by itself.
     const allocator = std.testing.allocator;
 
-    const tp_bytes: []const u8 = &[_]u8{};
+    for ([_]bool{ false, true }) |rewind| {
+        var ctx = try Context.init(.{
+            .allocator = allocator,
+            .role = .Client,
+            .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
+            .supported_groups = &.{active_group},
+            .supported_signature_schemes = &.{tls13_full.SignatureScheme.ed25519},
+            .quic_transport_parameters = &.{},
+        }, .{});
+        defer ctx.deinit();
 
-    var config = Config{
-        .allocator = allocator,
-        .role = .Client,
-        .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{tls13_full.NamedGroup.x25519},
-        .supported_signature_schemes = &.{tls13_full.SignatureScheme.ed25519},
-        .quic_transport_parameters = tp_bytes,
-        .allow_insecure = .testing_only_i_know_what_i_am_doing,
-    };
-    _ = &config;
+        try ctx.startClientHandshake();
 
-    var ctx = try Context.init(config, .{});
-    defer ctx.deinit();
+        // First HRR should succeed
+        const hrr_body = try buildCookieOnlyTestHrr(allocator, "cookie1");
+        defer allocator.free(hrr_body);
 
-    try ctx.startClientHandshake();
+        const hrr_msg = try encodeHandshake(allocator, .server_hello, hrr_body);
+        defer allocator.free(hrr_msg);
 
-    // First HRR should succeed
-    const hrr_body = try buildCookieOnlyTestHrr(allocator, "cookie1");
-    defer allocator.free(hrr_body);
+        try ctx.processCrypto(.Initial, hrr_msg);
+        try std.testing.expect(ctx.hrr_received);
+        if (rewind) ctx.peer_flight = .client_wait_server_hello;
 
-    const hrr_msg = try encodeHandshake(allocator, .server_hello, hrr_body);
-    defer allocator.free(hrr_msg);
+        // Second HRR must be rejected
+        const hrr_body2 = try buildCookieOnlyTestHrr(allocator, "cookie2");
+        defer allocator.free(hrr_body2);
 
-    try ctx.processCrypto(.Initial, hrr_msg);
-    try std.testing.expect(ctx.hrr_received);
+        const hrr_msg2 = try encodeHandshake(allocator, .server_hello, hrr_body2);
+        defer allocator.free(hrr_msg2);
 
-    // Second HRR must be rejected
-    const hrr_body2 = try buildCookieOnlyTestHrr(allocator, "cookie2");
-    defer allocator.free(hrr_body2);
+        const result = ctx.processCrypto(.Initial, hrr_msg2);
+        try std.testing.expectError(HandshakeError.UnexpectedMessage, result);
+    }
+}
 
-    const hrr_msg2 = try encodeHandshake(allocator, .server_hello, hrr_body2);
-    defer allocator.free(hrr_msg2);
+test "GAP-0139: inboundCertificateRequest refuses a wrong level or phase by itself" {
+    // processCrypto never gets this far: the message order refuses these
+    // combinations first. The handler is called directly so that its own gate
+    // stays tested as the second line of defence.
+    const allocator = std.testing.allocator;
+    const body = try tls13_full.buildCertificateRequest(allocator, &.{.ed25519}, null);
+    defer allocator.free(body);
+    const message = HandshakeMessage{ .typ = .certificate_request, .body = body, .n = body.len + 4 };
 
-    const result = ctx.processCrypto(.Initial, hrr_msg2);
-    try std.testing.expectError(HandshakeError.UnexpectedMessage, result);
+    const Case = struct { level: EncryptionLevel, phase: HandshakePhase, post_handshake_auth: bool, accepted: bool };
+    for ([_]Case{
+        .{ .level = .Initial, .phase = .negotiating, .post_handshake_auth = true, .accepted = false },
+        .{ .level = .Handshake, .phase = .application_ready, .post_handshake_auth = true, .accepted = false },
+        .{ .level = .Application, .phase = .application_ready, .post_handshake_auth = false, .accepted = false },
+        .{ .level = .Application, .phase = .keys_installed, .post_handshake_auth = true, .accepted = false },
+        .{ .level = .Handshake, .phase = .keys_installed, .post_handshake_auth = false, .accepted = true },
+        .{ .level = .Application, .phase = .application_ready, .post_handshake_auth = true, .accepted = true },
+    }) |case| {
+        var ctx = try Context.init(.{
+            .allocator = allocator,
+            .role = .Client,
+            .supported_groups = &.{active_group},
+            .supported_signature_schemes = &.{.ed25519},
+            .post_handshake_auth = case.post_handshake_auth,
+        }, .{});
+        defer ctx.deinit();
+        ctx.phase = case.phase;
+        const result = ctx.inboundCertificateRequest(case.level, message);
+        if (case.accepted) try result else try std.testing.expectError(HandshakeError.UnexpectedMessage, result);
+        try std.testing.expectEqual(case.accepted, ctx.client_cert_requested);
+    }
 }
 
 test "QUAL-099: HRR transcript manipulation preserves integrity" {
