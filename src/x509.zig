@@ -2172,9 +2172,12 @@ pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
         };
     }
     if (oidIsRsaPss(algo_oid)) {
-        // Constrain to SHA-256 and saltLen=32. Verify TBSCertificate directly (no TLS context).
-        // Note: We reuse the RSA-PSS verifier from sig.zig by providing the raw TBS as message.
-        return sigmod.verifyCertificateVerify(.rsa_pss_sha256, issuer_spki_der, sig_der, "", tbs, alloc) catch false;
+        // Constrain to SHA-256 and saltLen=32. The signature covers the raw
+        // TBSCertificate (RFC 5280 §4.1.1.3), so this must not go through the
+        // TLS 1.3 CertificateVerify helper, which frames a transcript hash.
+        // fips-exempt: -Dfips=false ONLY. Under -Dfips=true RSA-PSS cert sigs
+        // route through the provider in fipsVerifyCertSig.
+        return sigmod.rsaPssVerifyGeneric(std.crypto.hash.sha2.Sha256, issuer_spki_der, tbs, sig_der, alloc) catch false;
     }
     // NEWGAP-01: RSASSA-PKCS#1 v1.5 certificate signatures (RFC 5280 §6;
     // RFC 8446 §4.2.3 bans these only for the CertificateVerify handshake
