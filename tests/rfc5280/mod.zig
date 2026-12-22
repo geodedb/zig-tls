@@ -48,6 +48,7 @@ pub const section_4_certificate_structure = @import("section_4_certificate_struc
 pub const section_4_2_extensions = @import("section_4_2_extensions.zig");
 pub const section_5_crl = @import("section_5_crl.zig");
 pub const section_6_path_validation = @import("section_6_path_validation.zig");
+pub const name_chaining = @import("name_chaining.zig");
 
 test {
     std.testing.refAllDecls(@This());
