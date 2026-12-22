@@ -342,16 +342,20 @@ pub fn parseRsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !RsaSpki {
     const mod_tlv = try r.readTLV();
     if (asn1.tagClass(mod_tlv.tag) != .universal or asn1.tagNumber(mod_tlv.tag) != 2) return error.UnexpectedTag;
     const modulus = try alloc.dupe(u8, mod_tlv.val);
+    errdefer alloc.free(modulus);
     const e_val = try r.readInteger();
     return .{ .modulus = modulus, .exponent = e_val, .allocator = alloc };
 }
 
-fn tls13_build_context_and_hash(alg: SigAlg, context: []const u8, th: []const u8, buf: *[512]u8) []u8 {
+fn tls13_build_context_and_hash(alg: SigAlg, context: []const u8, th: []const u8, buf: *[512]u8) error{InvalidLength}![]u8 {
     _ = alg; // context depends only on TLS; alg included for future use
     // Per RFC8446 4.4.3: signed_content = 0x20 * 64 || context || 0x00 || transcript_hash
     // Max size: 64 + 255 + 1 + 48 = 368 bytes; 512-byte stack buffer is sufficient.
     const hash_len: usize = th.len; // sha256 or sha384 length
     const ctx_len: usize = context.len;
+    // `th` must be a digest. Reject anything longer rather than trust every
+    // caller: slicing past `buf` is undefined behaviour in ReleaseFast/Small.
+    if (ctx_len > 255 or hash_len > 64) return error.InvalidLength;
     const total = 64 + ctx_len + 1 + hash_len;
     var out = buf[0..total];
     @memset(out[0..64], 0x20);
@@ -645,7 +649,7 @@ pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []
         // Reconstruct the signed content (64*0x20 || context || 0x00 ||
         // transcript_hash) exactly as the std path does.
         var sc_buf: [512]u8 = undefined;
-        const sc = tls13_build_context_and_hash(alg, context, transcript_hash, &sc_buf);
+        const sc = try tls13_build_context_and_hash(alg, context, transcript_hash, &sc_buf);
         // Build the public key in the encoding fromPublicBytes wants per
         // family: Ed25519 = raw 32 bytes (parsed out of the SPKI BIT
         // STRING); ECDSA/RSA = the full SPKI DER (OSSL_DECODER/d2i_PUBKEY);
@@ -682,7 +686,7 @@ pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []co
     if (!cb.fips_enabled and isMlDsa(alg)) return error.Unsupported;
     if (comptime cb.fips_enabled) {
         var ts_buf: [512]u8 = undefined;
-        const to_sign = tls13_build_context_and_hash(alg, context, transcript_hash, &ts_buf);
+        const to_sign = try tls13_build_context_and_hash(alg, context, transcript_hash, &ts_buf);
         var kp = switch (alg) {
             .ed25519 => blk: {
                 var seed = try parsePkcs8Ed25519PrivateKey(privkey_der);
@@ -779,7 +783,7 @@ fn verifyEd25519(
     const pubkey = try Ed25519.PublicKey.fromBytes(pubkey_bytes);
     // Build TLS 1.3 signed content
     var sc_buf: [512]u8 = undefined;
-    const sc = tls13_build_context_and_hash(.ed25519, context, transcript_hash, &sc_buf);
+    const sc = try tls13_build_context_and_hash(.ed25519, context, transcript_hash, &sc_buf);
     // Verify Ed25519 signature
     if (sig.len != 64) return false;
     const signature = Ed25519.Signature.fromBytes(sig[0..64].*);
@@ -796,7 +800,7 @@ fn verifyRsaPssSha256(
 ) anyerror!bool {
     // Build TLS 1.3 signed content: 64 spaces || context || 0x00 || transcript_hash
     var sc_buf: [512]u8 = undefined;
-    const sc = tls13_build_context_and_hash(.rsa_pss_sha256, context, transcript_hash, &sc_buf);
+    const sc = try tls13_build_context_and_hash(.rsa_pss_sha256, context, transcript_hash, &sc_buf);
     return rsa_pss_verify_sha256(pubkey_spki_der, sc, sig, 32, alloc);
 }
 
@@ -815,7 +819,7 @@ fn verifyEcdsaP256Sha256(
     const signature = Ecdsa.Signature.fromDer(sig) catch return false;
     const pubkey = Ecdsa.PublicKey.fromSec1(spki.sec1_uncompressed) catch return false;
     var sc_buf: [512]u8 = undefined;
-    const sc = tls13_build_context_and_hash(.ecdsa_secp256r1_sha256, context, transcript_hash, &sc_buf);
+    const sc = try tls13_build_context_and_hash(.ecdsa_secp256r1_sha256, context, transcript_hash, &sc_buf);
     signature.verify(sc, pubkey) catch return false;
     return true;
 }
@@ -835,7 +839,7 @@ fn verifyEcdsaP384Sha384(
     const signature = Ecdsa384.Signature.fromDer(sig) catch return false;
     const pubkey = Ecdsa384.PublicKey.fromSec1(spki.sec1_uncompressed) catch return false;
     var sc_buf: [512]u8 = undefined;
-    const sc = tls13_build_context_and_hash(.ecdsa_secp384r1_sha384, context, transcript_hash, &sc_buf);
+    const sc = try tls13_build_context_and_hash(.ecdsa_secp384r1_sha384, context, transcript_hash, &sc_buf);
     signature.verify(sc, pubkey) catch return false;
     return true;
 }
@@ -856,7 +860,7 @@ fn signEd25519(
     defer secureZero(u8, &kp.secret_key.bytes);
     // Build TLS 1.3 signed content
     var ts_buf: [512]u8 = undefined;
-    const to_sign = tls13_build_context_and_hash(.ed25519, context, transcript_hash, &ts_buf);
+    const to_sign = try tls13_build_context_and_hash(.ed25519, context, transcript_hash, &ts_buf);
     // Sign the message
     const sig = try kp.sign(to_sign, null);
     // Return signature (Ed25519 signatures are always 64 bytes, no DER encoding)
@@ -897,7 +901,7 @@ fn signEcdsaP256Sha256(
     const Ecdsa = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, Sha256); // fips-exempt: consumer-owned escape hatch — non-fips ECDSA P-256 (fips path uses cb.Sig)
     // Build signing context content
     var ts_buf: [512]u8 = undefined;
-    const to_sign = tls13_build_context_and_hash(.ecdsa_secp256r1_sha256, context, transcript_hash, &ts_buf);
+    const to_sign = try tls13_build_context_and_hash(.ecdsa_secp256r1_sha256, context, transcript_hash, &ts_buf);
     traceSig("[SIG] Message to sign len={d}\n", .{to_sign.len});
     const secret = try Ecdsa.SecretKey.fromBytes(sk);
     const key_pair = try Ecdsa.KeyPair.fromSecretKey(secret);
