@@ -77,7 +77,8 @@
 //!     .role = .Server,
 //!     .server_cert_der = server_cert_der,
 //!     .server_key_der = private_key_der,
-//!     .request_client_cert = true, // Require client certificates
+//!     .request_client_cert = true, // Ask for a client certificate
+//!     .require_client_cert = true, // Refuse clients that do not send one
 //! };
 //! ```
 //!
@@ -439,6 +440,7 @@ pub const Context = tls13.Context;
 /// - `quic_transport_parameters`: QUIC transport parameters (RFC 9001 §8.2)
 /// - `server_cert_der` / `server_key_der`: Server leaf certificate and private key (server only)
 /// - `request_client_cert`: Whether to request a client certificate (server only)
+/// - `require_client_cert`: Whether to refuse a client that sends none (server only)
 pub const Config = tls13.Config;
 
 /// Callback functions for QUIC integration.

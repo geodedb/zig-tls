@@ -369,8 +369,8 @@ pub const Config = struct {
 
     /// SEC-077: Certificate-validation mode. Defaults to full validation.
     /// To use `.testing_only_i_know_what_i_am_doing`, the library must be
-    /// built with `-Dtls-insecure-testing=true`; otherwise a runtime panic
-    /// fires on any handshake that traverses cert validation.
+    /// built with `-Dtls-insecure-testing=true`; otherwise `Context.init`
+    /// panics, for clients and servers alike.
     ///
     /// **Role:** Both (affects validation of peer's certificate).
     ///
@@ -382,7 +382,7 @@ pub const Config = struct {
     ///
     /// **Security:** This is a **DANGEROUS** option. Production builds
     /// (where `-Dtls-insecure-testing` is absent / false) will `@panic`
-    /// if this variant reaches chain validation, preventing accidental use.
+    /// in `Context.init` if this variant is set, preventing accidental use.
     ///
     /// **Default:** `.secure` (full validation required).
     allow_insecure: x509.InsecureValidation = .secure,
@@ -392,12 +392,39 @@ pub const Config = struct {
     /// EncryptedExtensions, and the client responds with Certificate +
     /// CertificateVerify before Finished.
     ///
+    /// This is a request, not a requirement: a client without a certificate
+    /// answers with an empty Certificate and the handshake completes with an
+    /// unidentified client (`Context.peer_authentication == .declined`). Set
+    /// `require_client_cert` to refuse such clients. A certificate that is
+    /// sent must always verify.
+    ///
+    /// A PSK handshake carries no client certificate: RFC 8446 §4.3.2 forbids
+    /// CertificateRequest when a PSK is selected, so the client is identified
+    /// by the PSK alone (`.psk`). Servers that need the certificate identity
+    /// must bind it to the ticket or offer no PSKs.
+    ///
     /// Note: RFC 9001 forbids *post-handshake* client auth in QUIC, but
     /// *initial handshake* client auth (CertificateRequest before server
     /// Finished) is fully supported.
     ///
     /// Default: false (no client certificate requested)
     request_client_cert: bool = false,
+
+    /// Server: refuse a client that answers the CertificateRequest with an
+    /// empty Certificate. The handshake fails with
+    /// `HandshakeError.ClientCertificateRequired` and a `certificate_required`
+    /// alert (RFC 8446 §4.4.2.4).
+    ///
+    /// **Role:** Server only.
+    ///
+    /// **Requires:** `request_client_cert`; `Context.init` otherwise returns
+    /// `error.ClientCertificateNotRequested`.
+    ///
+    /// Does not apply to PSK handshakes, which carry no client certificate
+    /// (see `request_client_cert`).
+    ///
+    /// **Default:** false (an empty client Certificate is accepted).
+    require_client_cert: bool = false,
 
     /// GAP-0139 / RFC 8446 §4.6.2: Post-handshake client authentication.
     ///

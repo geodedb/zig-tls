@@ -69,6 +69,7 @@ test "GAP-0139: CR at Application level with post_handshake_auth=true is accepte
 
     // Pretend handshake has completed so the post-handshake path is valid.
     ctx.phase = .application_ready;
+    ctx.peer_flight = .client_connected;
 
     const msg = try buildCertReqMessage(testing.allocator);
     defer testing.allocator.free(msg);
@@ -84,6 +85,7 @@ test "GAP-0139: CR at Handshake level during initial handshake is accepted" {
     // Simulate that the handshake has reached the keys_installed phase
     // (server has sent ServerHello + EE; CR follows EE per §4.3.2).
     ctx.phase = .keys_installed;
+    ctx.peer_flight = .client_wait_certificate_or_request;
 
     const msg = try buildCertReqMessage(testing.allocator);
     defer testing.allocator.free(msg);

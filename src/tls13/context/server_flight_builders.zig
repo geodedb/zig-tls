@@ -134,10 +134,10 @@ pub fn buildCertificateMsg(
     cert_der: ?[]const u8,
     psk_selected: bool,
 ) !?[]u8 {
-    const leaf = cert_der orelse {
-        if (!psk_selected) return HandshakeError.MissingCertificate;
-        return null;
-    };
+    // RFC 8446 §2.2: with a PSK selected the server sends no certificate
+    // messages, even if a certificate is configured.
+    if (psk_selected) return null;
+    const leaf = cert_der orelse return HandshakeError.MissingCertificate;
     const cert_entries = [_]tls13_full.CertificateEntryData{.{ .cert = leaf }};
     return try tls13_full.buildCertificate(alloc, &[_]u8{}, &cert_entries);
 }
@@ -321,6 +321,8 @@ test "server_flight_builders: buildCertificateMsg PSK path returns null" {
     const alloc = testing.allocator;
     const result = try buildCertificateMsg(alloc, null, true);
     try testing.expectEqual(@as(?[]u8, null), result);
+    // Also when a certificate is configured.
+    try testing.expectEqual(@as(?[]u8, null), try buildCertificateMsg(alloc, &.{0xDE}, true));
 }
 
 test "server_flight_builders: buildCertificateMsg non-PSK without cert errors" {

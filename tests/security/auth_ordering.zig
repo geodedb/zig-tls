@@ -11,6 +11,7 @@ const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
 const tls13_full = @import("tls13_full");
+const build_options = @import("build_options");
 const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
 
@@ -219,6 +220,33 @@ test "auth c: offering a PSK the server did not select does not authenticate the
     try expectRefused(arena, &client, .unexpected_message);
 }
 
+test "auth backstop: Finished needs an authenticated peer even if the order check is bypassed" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var client = try Context.init(clientConfig(), Trace.callbacks());
+    defer client.deinit();
+    try client.startClientHandshake();
+    var peer = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try peer.serverHello(try poll(arena, &client, .Initial), null));
+    try peer.encryptedExtensions();
+    try client.processCrypto(.Handshake, try peer.flight.take());
+    client.peer_flight = .client_wait_finished;
+    try peer.flight.finished();
+    try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Handshake, try peer.flight.take()));
+    try expectRefused(arena, &client, .unexpected_message);
+
+    var server = try Context.init(mtlsServerConfig(), Trace.callbacks());
+    defer server.deinit();
+    var scripted = try clientAfterServerFlight(arena, &server);
+    server.peer_flight = .server_wait_finished;
+    try scripted.flight.finished();
+    try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Handshake, try scripted.flight.take()));
+    try expectRefused(arena, &server, .unexpected_message);
+}
+
 // ---------------------------------------------------------------------------
 // d, e, f: a server that requested a certificate
 // ---------------------------------------------------------------------------
@@ -288,11 +316,6 @@ test "auth e2: a client Certificate after the handshake is refused at every leve
     }
 }
 
-fn requireClientCert(config: *tls13.Config) !void {
-    if (comptime !@hasField(tls13.Config, "require_client_cert")) return error.TestRequireClientCertUnsupported;
-    @field(config, "require_client_cert") = true;
-}
-
 test "auth f1: an empty client Certificate is accepted by default" {
     if (comptime tls13.fips_enabled) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -304,6 +327,7 @@ test "auth f1: an empty client Certificate is accepted by default" {
     try relay(arena_state.allocator(), &client, &server);
     try testing.expect(server.handshakeComplete());
     try testing.expect(server.peer_cert_chain == null);
+    try testing.expectEqual(tls13.PeerAuthentication.declined, server.peer_authentication);
 }
 
 test "auth f2: require_client_cert refuses an empty client Certificate with certificate_required" {
@@ -312,7 +336,7 @@ test "auth f2: require_client_cert refuses an empty client Certificate with cert
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var config = mtlsServerConfig();
-    try requireClientCert(&config);
+    config.require_client_cert = true;
     var server = try Context.init(config, Trace.callbacks());
     defer server.deinit();
     var client = try Context.init(clientConfig(), .{});
@@ -323,7 +347,7 @@ test "auth f2: require_client_cert refuses an empty client Certificate with cert
 
 test "auth f3: require_client_cert without request_client_cert is refused at init" {
     var config = serverConfig();
-    try requireClientCert(&config);
+    config.require_client_cert = true;
     try testing.expectError(error.ClientCertificateNotRequested, Context.init(config, .{}));
 }
 
@@ -413,6 +437,8 @@ test "auth h: a PSK handshake sends no certificate messages and completes" {
     try server.processCrypto(.Handshake, try poll(arena, &client, .Handshake));
     try testing.expect(client.handshakeComplete());
     try testing.expect(server.handshakeComplete());
+    try testing.expectEqual(tls13.PeerAuthentication.psk, client.peer_authentication);
+    try testing.expectEqual(tls13.PeerAuthentication.psk, server.peer_authentication);
 }
 
 // ---------------------------------------------------------------------------
@@ -499,12 +525,32 @@ test "auth C6 (control): a server certificate without its key, or the reverse, n
 // ---------------------------------------------------------------------------
 
 test "auth 9: insecure validation is permitted only by an insecure-testing build" {
-    if (comptime !@hasDecl(tls13, "insecureModePermitted")) return error.TestInsecureGateMissing;
     // Context.init panics when this returns false.
     try testing.expect(tls13.insecureModePermitted(.secure, false));
     try testing.expect(tls13.insecureModePermitted(.secure, true));
     try testing.expect(tls13.insecureModePermitted(.testing_only_i_know_what_i_am_doing, true));
     try testing.expect(!tls13.insecureModePermitted(.testing_only_i_know_what_i_am_doing, false));
+}
+
+test "auth 3: insecure testing mode skips verification but not message order" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    if (comptime !build_options.tls_insecure_testing) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = clientConfig();
+    config.allow_insecure = .testing_only_i_know_what_i_am_doing;
+    for ([_]ServerScript{ .no_authentication, .no_certificate_verify }) |script| {
+        var client = try Context.init(config, Trace.callbacks());
+        defer client.deinit();
+        try testing.expectError(error.UnexpectedMessage, runClient(arena, &client, script));
+        try expectRefused(arena, &client, .unexpected_message);
+    }
+    var client = try Context.init(config, .{});
+    defer client.deinit();
+    try runClient(arena, &client, .complete);
+    try testing.expect(client.handshakeComplete());
+    try testing.expectEqual(tls13.PeerAuthentication.unverified_testing, client.peer_authentication);
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +586,8 @@ test "auth j2 (control): mTLS completes and keeps the verified certificate" {
     try testing.expect(client.handshakeComplete());
     try testing.expect(server.handshakeComplete());
     try testing.expectEqualSlices(u8, certs.client_chain_leaf, server.peer_cert_chain.?[0]);
+    try testing.expectEqual(tls13.PeerAuthentication.certificate, client.peer_authentication);
+    try testing.expectEqual(tls13.PeerAuthentication.certificate, server.peer_authentication);
 }
 
 test "auth j3 (control): a scripted server that selects the offered PSK completes" {

@@ -47,7 +47,8 @@ TLS 1.3 configuration parameters.
 | `server_key_der` | `?[]const u8` | DER private key (server) |
 | `allow_insecure` | `bool` | Skip cert validation (testing) |
 | `enable_early_data` | `bool` | Enable 0-RTT |
-| `request_client_cert` | `bool` | Server: request client cert (mTLS) |
+| `request_client_cert` | `bool` | Server: request client cert (mTLS); a client may decline |
+| `require_client_cert` | `bool` | Server: refuse a client that declines |
 | `client_cert_der` | `?[]const u8` | Client: DER cert for mTLS |
 | `client_key_der` | `?[]const u8` | Client: PKCS#8 private key for mTLS |
 | `client_auth_ca_certs` | `?[]const []const u8` | Server: trusted CA DNs for mTLS |
@@ -66,6 +67,7 @@ const cfg = ztls.Config{
     .server_cert_der = cert_der,
     .server_key_der = key_der,
     .request_client_cert = true,          // send CertificateRequest
+    .require_client_cert = true,          // refuse an empty client Certificate
     .client_auth_ca_certs = &trusted_ca_dns, // optional DN list
     // ...
 };
@@ -77,6 +79,20 @@ When `request_client_cert` is `true`, the server emits a
 distinguished names, which the server advertises in the
 `certificate_authorities` extension to help the client pick a suitable
 credential.
+
+`request_client_cert` alone is a request: a client without a certificate
+answers with an empty `Certificate` and the handshake completes. Set
+`require_client_cert` to fail that handshake with
+`HandshakeError.ClientCertificateRequired` (alert `certificate_required`).
+Setting it without `request_client_cert` makes `Context.init` return
+`error.ClientCertificateNotRequested`.
+
+A PSK handshake carries no client certificate, with either setting: RFC 8446
+§4.3.2 forbids `CertificateRequest` when a PSK is selected.
+
+After completion, `ctx.peer_authentication` says how the peer proved its
+identity: `.certificate`, `.psk`, `.declined` (empty client certificate) or
+`.none` (server that did not ask).
 
 **Client-side (respond with a certificate):**
 
@@ -94,13 +110,14 @@ const cfg = ztls.Config{
 private key must correspond to the certificate's Subject Public Key
 Info. If the server requests authentication but the client has no
 credential, the client responds with an empty `Certificate` message
-(per RFC 8446 §4.4.2.4), which servers typically treat as a handshake
-failure.
+(per RFC 8446 §4.4.2.4), which the server accepts or refuses according to
+its policy.
 
 **Semantic constraints enforced by the context:**
 
 - Setting `client_cert_der` without `client_key_der` (or vice versa)
-  is rejected at handshake start.
+  is rejected at handshake start: `startClientHandshake` returns
+  `error.MismatchedCertificateAndKey` and no ClientHello is produced.
 - Server-role contexts ignore `client_cert_der` / `client_key_der`.
 - Client-role contexts ignore `request_client_cert` /
   `client_auth_ca_certs`.

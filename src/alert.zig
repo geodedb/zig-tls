@@ -211,6 +211,13 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         // Certificate (message-ordering violation).
         error.MissingCertificate => .unexpected_message,
 
+        // unexpected_message (10): a message type that does not exist in TLS
+        // 1.3, or EndOfEarlyData, which QUIC forbids (RFC 9001 §8.3).
+        error.UnknownHandshakeType, error.ProtocolViolation => .unexpected_message,
+
+        // certificate_required (116): RFC 8446 §4.4.2.4.
+        error.ClientCertificateRequired => .certificate_required,
+
         else => .internal_error,
     };
 }
@@ -340,6 +347,8 @@ test "fromHandshakeError - comprehensive mapping" {
     try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.CertificateValidationFailed));
     try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.OcspValidationFailed));
     try std.testing.expectEqual(AlertDescription.unexpected_message, fromHandshakeError(error.MissingCertificate));
+    try std.testing.expectEqual(AlertDescription.unexpected_message, fromHandshakeError(error.UnknownHandshakeType));
+    try std.testing.expectEqual(AlertDescription.certificate_required, fromHandshakeError(error.ClientCertificateRequired));
     try std.testing.expectEqual(AlertDescription.internal_error, fromHandshakeError(error.OutOfMemory));
     try std.testing.expectEqual(AlertDescription.missing_extension, fromHandshakeError(error.MissingTransportParameters));
     try std.testing.expectEqual(AlertDescription.no_application_protocol, fromHandshakeError(error.AlpnNegotiationFailed));

@@ -19,6 +19,7 @@ test "GAP-0135: KeyUpdate CPU exhaustion budget" {
 
     // Fast-forward phase to application ready so it accepts KeyUpdate
     ctx.phase = .application_ready;
+    ctx.peer_flight = .client_connected;
 
     // We need to set a recv_slot application secret to avoid UnexpectedMessage
     const dummy_secret = tls13.Secret{ .len = 32, .bytes = [_]u8{0} ** 48 };

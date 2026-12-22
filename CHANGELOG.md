@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Handshake messages are accepted only in the order of RFC 8446 App. A. A
+  client accepted a server Finished without Certificate or CertificateVerify,
+  and an mTLS server accepted a client Certificate without CertificateVerify
+  or a second Certificate after it, so a peer could complete without proving
+  its identity. Finished now also requires an authenticated peer.
+- A server installs the 0-RTT key only when it selected the first offered PSK
+  and sent no HelloRetryRequest. Before, an unknown ticket installed a key
+  derived from public values.
+- `Config.allow_insecure` in a build without `-Dtls-insecure-testing=true`
+  panics in `Context.init`. mTLS servers skipped client-certificate
+  validation without reaching the SEC-077 gate.
+
+### Added
+
+- `Config.require_client_cert`: refuse a client that answers a
+  CertificateRequest with an empty Certificate (alert `certificate_required`).
+- `Context.peer_authentication`: how the peer proved its identity.
+
+### Changed
+
+- Every `processCrypto` error is terminal: secrets are wiped, the phase is
+  `.terminated`, one fatal alert is queued, and `handshakeComplete()` returns
+  false. This includes errors returned by callbacks.
+- A server that selects a PSK no longer sends CertificateRequest, Certificate
+  or CertificateVerify, and a client refuses them (RFC 8446 §4.3.2). Clients
+  from this release cannot resume with a server from an earlier release that
+  has a certificate configured.
+- `startClientHandshake` returns `error.MismatchedCertificateAndKey` when only
+  one of `client_cert_der` / `client_key_der` is set.
+
 ## [0.1.31] - 2026-12-21
 
 ### Changed

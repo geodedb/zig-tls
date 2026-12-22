@@ -100,6 +100,18 @@ pub const ApiError = error{
     NothingToRead,
 };
 
+/// Local configuration mistakes, reported before anything is sent to the peer.
+pub const ConfigError = error{
+    /// `Config.require_client_cert` is set without `Config.request_client_cert`:
+    /// a client may not send a certificate nobody asked for (RFC 8446 §4.4.2).
+    /// Returned by `Context.init`.
+    ClientCertificateNotRequested,
+
+    /// Only one of `Config.client_cert_der` / `Config.client_key_der` is set.
+    /// Returned by `Context.startClientHandshake`.
+    MismatchedCertificateAndKey,
+};
+
 /// Errors surfaced during TLS 1.3 handshake message parsing and validation.
 ///
 /// These errors map to TLS alerts (alert.zig) which are then converted to QUIC
@@ -177,6 +189,10 @@ pub const HandshakeError = error{
     /// CertificateVerify received but no Certificate message was processed.
     /// RFC 8446 §4.4: Certificate must precede CertificateVerify.
     MissingCertificate,
+
+    /// The client sent an empty Certificate and `Config.require_client_cert`
+    /// is set. RFC 8446 §4.4.2.4: maps to `certificate_required`.
+    ClientCertificateRequired,
 
     /// Certificate chain validation failed (RFC 5280 §6).
     /// This includes validity period, hostname mismatch, chain verification, etc.
