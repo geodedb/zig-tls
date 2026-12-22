@@ -9,7 +9,8 @@
 //! - Parses OCSPResponse and BasicOCSPResponse structures (ASN.1 DER)
 //! - Validates response status (successful) and SingleResponse certStatus
 //! - Matches CertID against the leaf certificate (issuer name/key hash, serial)
-//! - Enforces freshness via producedAt / thisUpdate / nextUpdate
+//! - Enforces freshness via producedAt / thisUpdate / nextUpdate; a response
+//!   without nextUpdate expires 24 hours after thisUpdate
 //! - Verifies BasicOCSPResponse signature with issuer or delegated responder
 //! - Validates delegated responder certificate EKU (id-kp-OCSPSigning)
 //!
@@ -40,6 +41,12 @@ const max_clock_skew: i64 = 300; // 5 minutes
 
 /// Maximum tolerated age past nextUpdate before considering response stale.
 const max_stale: i64 = 900; // 15 minutes grace period beyond nextUpdate
+
+/// Maximum age (seconds since thisUpdate) of a response without nextUpdate.
+/// RFC 6960 §4.2.2.1: an absent nextUpdate means newer status is available all
+/// the time. It does not mean the response never expires; without a limit, a
+/// "good" response saved before a revocation could be stapled forever.
+pub const max_age_without_next_update: i64 = 24 * 60 * 60;
 
 /// Errors that can arise during OCSP validation.
 pub const OcspError = error{
@@ -352,7 +359,7 @@ fn matchSingleResponse(
 
     var found = false;
     var status_is_good = false;
-    var single_next_update: ?i64 = null;
+    var single_expires_at: i64 = undefined; // set before `found`
 
     while (true) {
         const single_seq = responses_iter.readSequence() catch break;
@@ -395,30 +402,31 @@ fn matchSingleResponse(
 
         const times = try parseSingleResponseTimes(&single_dec, now_unix);
         status_is_good = true;
-        single_next_update = times.next_update;
+        single_expires_at = if (times.next_update) |nu|
+            nu + max_stale
+        else
+            times.this_update + max_age_without_next_update;
         found = true;
         break;
     }
 
     if (!found or !status_is_good) return OcspError.MissingSingleResponse;
 
-    if (single_next_update) |nu| {
-        if (now_unix > nu + max_stale) return OcspError.StaleResponse;
-    }
+    if (now_unix > single_expires_at) return OcspError.StaleResponse;
 }
 
 /// QUAL-340 helper: parse the status / thisUpdate / optional nextUpdate tail
 /// of a SingleResponse after the CertID has been matched and verified.
 /// `single_dec` is positioned immediately after the CertID SEQUENCE.
 ///
-/// Returns the nextUpdate value (if present); returns `OcspError` for
+/// Returns thisUpdate and nextUpdate (if present); returns `OcspError` for
 /// malformed encoding, bad status (revoked/unknown), or a future thisUpdate.
 /// Caller owns the "good status" bookkeeping; reaching this helper without
 /// an error implies `status == good`.
 fn parseSingleResponseTimes(
     single_dec: *asn1.Decoder,
     now_unix: i64,
-) OcspError!struct { next_update: ?i64 } {
+) OcspError!struct { this_update: i64, next_update: ?i64 } {
     const single_status_tlv = single_dec.readTLV() catch return OcspError.MalformedResponse;
     if (asn1.tagClass(single_status_tlv.tag) != .context) return OcspError.MalformedResponse;
     switch (asn1.tagNumber(single_status_tlv.tag)) {
@@ -445,7 +453,7 @@ fn parseSingleResponseTimes(
         }
     }
 
-    return .{ .next_update = next_update };
+    return .{ .this_update = single_this_update, .next_update = next_update };
 }
 
 /// QUAL-340 validator 4: resolve the signing SPKI (issuer's or a delegated
