@@ -235,3 +235,24 @@ test "RFC 5280 §4.2.1.10: the work of checking many names is bounded" {
         f.check(try b.constraints(a, &.{}, &trees), try b.cn(a, "leaf"), &names, "h0.good.test"),
     );
 }
+
+test "RFC 5280 §4.2.1.10: a dNSName or iPAddress with a constructed tag is constrained" {
+    // The SAN parser goes by tag number, so such names do authenticate a host.
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(a, &.{}, &.{ try b.dns(a, "bad.test"), try b.ip(a, &net10) });
+    const leaf = try b.cn(a, "leaf");
+    try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.tlv(a, 0xA2, &.{"h.bad.test"})}, "h.bad.test"));
+    try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.tlv(a, 0xA7, &.{&.{ 10, 1, 2, 3 }})}, "10.1.2.3"));
+}
+
+test "RFC 5280 §4.2.1.10: a wildcard that covers an excluded host is rejected" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(a, &.{}, &.{try b.dns(a, "host.good.test")});
+    const leaf = try b.cn(a, "leaf");
+    try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, "*.good.test")}, "host.good.test"));
+    try f.check(nc, leaf, &.{try b.dns(a, "*.sub.good.test")}, "h.sub.good.test");
+}
