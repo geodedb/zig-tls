@@ -1084,7 +1084,9 @@ pub const Context = struct {
             // Handled in full: move on to what the peer owes us next.
             self.peer_flight = peer_flight_mod.advance(self.peer_flight, message, .{
                 .psk_selected = self.peer_authentication == .psk,
-                .retry_sent = self.hrr_sent,
+                // hrr_sent stays set after the retry; without our Finished this
+                // ClientHello was answered with the retry itself.
+                .retry_sent = self.hrr_sent and !self.flags.local_finished_sent,
                 .certificate_requested = self.cert_request_sent,
                 .certificate_empty = self.peer_cert_chain == null,
             }) orelse return HandshakeError.InternalError;
