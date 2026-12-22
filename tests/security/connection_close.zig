@@ -410,6 +410,49 @@ test "close F3b: a server accepts a buffered KeyUpdate from on_handshake_complet
     try testing.expectEqual(@as(u32, 2), server.getKeyGeneration(.Application, .recv));
 }
 
+/// Hands the server's flight to processCrypto as soon as the client has both
+/// Handshake keys, as a QUIC stack with buffered Handshake packets may.
+const EarlyFlight = struct {
+    var flight: []const u8 = &.{};
+    var installs: usize = 0;
+
+    fn onSecret(ctx: *Context, level: Level, _: []const u8) anyerror!void {
+        if (level != .Handshake) return;
+        installs += 1;
+        if (installs == 2) try ctx.processCrypto(.Handshake, flight);
+    }
+};
+
+test "close F3e: a client accepts the server flight from on_secret_available" {
+    for ([_]bool{ false, true }) |with_psk| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        EarlyFlight.installs = 0;
+        var config = clientConfig();
+        if (with_psk) {
+            config.resumption_psk = &fixtures.psk;
+            config.resumption_ticket = fixtures.ticket;
+        }
+        var client = try Context.init(config, .{ .on_secret_available = EarlyFlight.onSecret });
+        defer client.deinit();
+        try client.startClientHandshake();
+        var server = hostile.Server.init(arena);
+        const hello = try server.serverHello(try poll(arena, &client, .Initial), if (with_psk) &fixtures.psk else null);
+        try server.encryptedExtensions();
+        if (!with_psk) {
+            try server.flight.certificate(certs.ed25519);
+            try server.certificateVerify(certs.ed25519_key);
+        }
+        try server.flight.finished();
+        EarlyFlight.flight = try server.flight.take();
+        try client.processCrypto(.Initial, hello);
+        try testing.expect(client.handshakeComplete());
+        try testing.expectEqual(tls13.HandshakePhase.application_ready, client.phase);
+        try client.processCrypto(.Application, &new_session_ticket);
+    }
+}
+
 test "close F3c (control): a Finished that does not verify never makes the client connected" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
