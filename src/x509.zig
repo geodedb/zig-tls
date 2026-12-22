@@ -2267,6 +2267,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 ///    - Path length constraints enforced (RFC 5280 §4.2.1.9)
 /// 4. **Chain Signature Verification**:
 ///    - Each certificate's signature verified by the next certificate's SPKI
+///    - Each certificate's issuer name matches the next one's subject (`namesMatch`)
 ///    - Root certificate is self-signed (verified by its own SPKI)
 /// 5. **Root Trust Validation**:
 ///    - Root must have BasicConstraints with cA=TRUE
@@ -2291,6 +2292,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `PathLenExceeded`: Intermediate cert violates path length constraint
 /// - `SignatureParse`: Malformed certificate signature
 /// - `BadSignature`: Certificate signature verification failed
+/// - `IssuerNameMismatch`: A certificate's issuer is not the subject of the next one
 /// - `UntrustedRoot`: Root SPKI rejected by trust store callback
 ///
 /// ## RFC References
@@ -2519,6 +2521,115 @@ fn validateNameConstraints(
     }
 }
 
+/// ASN.1 string types whose ASCII content is compared by RFC 5280 §7.1:
+/// UTF8String, PrintableString, TeletexString, IA5String, VisibleString.
+fn isTextTag(tag: u8) bool {
+    return switch (tag) {
+        0x0C, 0x13, 0x14, 0x16, 0x1A => true,
+        else => false,
+    };
+}
+
+/// Yields a string's bytes with leading and trailing spaces removed, runs of
+/// spaces reduced to one, and ASCII letters in lower case.
+const FoldedText = struct {
+    rest: []const u8,
+
+    fn init(s: []const u8) FoldedText {
+        return .{ .rest = std.mem.trim(u8, s, " ") };
+    }
+
+    fn next(self: *FoldedText) ?u8 {
+        if (self.rest.len == 0) return null;
+        const c = self.rest[0];
+        self.rest = if (c == ' ') std.mem.trimStart(u8, self.rest, " ") else self.rest[1..];
+        return toLowerAscii(c);
+    }
+};
+
+fn attrValuesMatch(a_tag: u8, a: []const u8, b_tag: u8, b: []const u8) bool {
+    if (a_tag == b_tag and std.mem.eql(u8, a, b)) return true;
+    if (!isTextTag(a_tag) or !isTextTag(b_tag)) return false;
+    var ia = FoldedText.init(a);
+    var ib = FoldedText.init(b);
+    while (ia.next()) |ca| {
+        const cb = ib.next() orelse return false;
+        if (ca != cb) return false;
+        // The same non-ASCII byte means different characters in different types.
+        if (ca >= 0x80 and a_tag != b_tag) return false;
+    }
+    return ib.next() == null;
+}
+
+const NameAttr = struct { oid: []const u8, tag: u8, value: []const u8 };
+
+/// Next AttributeTypeAndValue of an RDN, or null at its end.
+fn nextNameAttr(d: *asn1.Decoder) !?NameAttr {
+    if (d.off >= d.buf.len) return null;
+    var seq = asn1.Decoder.init(try d.readSequence());
+    const oid = try seq.readOID();
+    const value = try seq.readTLV();
+    return .{ .oid = oid, .tag = value.tag, .value = value.val };
+}
+
+/// Compare two RelativeDistinguishedNames (SET contents), in any order.
+fn rdnsMatch(a: []const u8, b: []const u8) !bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    // Real RDNs hold one or two attributes; the bound keeps matching cheap.
+    var b_attrs: [16]NameAttr = undefined;
+    var b_len: usize = 0;
+    var bd = asn1.Decoder.init(b);
+    while (try nextNameAttr(&bd)) |attr| : (b_len += 1) {
+        if (b_len == b_attrs.len) return false;
+        b_attrs[b_len] = attr;
+    }
+    var used = [_]bool{false} ** b_attrs.len;
+    var a_len: usize = 0;
+    var ad = asn1.Decoder.init(a);
+    while (try nextNameAttr(&ad)) |attr| : (a_len += 1) {
+        for (b_attrs[0..b_len], used[0..b_len]) |other, *taken| {
+            if (taken.* or !std.mem.eql(u8, attr.oid, other.oid)) continue;
+            if (!attrValuesMatch(attr.tag, attr.value, other.tag, other.value)) continue;
+            taken.* = true;
+            break;
+        } else return false;
+    }
+    return a_len == b_len;
+}
+
+fn nextRdn(d: *asn1.Decoder) !?[]const u8 {
+    if (d.off >= d.buf.len) return null;
+    const tlv = try d.readTLV();
+    if (tlv.tag != 0x31) return error.UnexpectedTag;
+    return tlv.val;
+}
+
+/// Compare two DER-encoded Names (RFC 5280 §7.1).
+///
+/// Equal encodings match. Otherwise the names match when they have the same
+/// RDNs in the same order and every attribute value is equal ignoring ASCII
+/// case, insignificant spaces and the string type. §7.1 requires this, and CAs
+/// do re-encode their name (PrintableString in the issued certificate,
+/// UTF8String in their own), so comparing the encodings alone would reject
+/// valid chains. Non-ASCII text and other value types must be byte-equal.
+/// Malformed names match only when their encodings are equal.
+pub fn namesMatch(a_der: []const u8, b_der: []const u8) bool {
+    if (std.mem.eql(u8, a_der, b_der)) return true;
+    return namesMatchNormalised(a_der, b_der) catch false;
+}
+
+fn namesMatchNormalised(a_der: []const u8, b_der: []const u8) !bool {
+    var outer_a = asn1.Decoder.init(a_der);
+    var outer_b = asn1.Decoder.init(b_der);
+    var a = asn1.Decoder.init(try outer_a.readSequence());
+    var b = asn1.Decoder.init(try outer_b.readSequence());
+    while (try nextRdn(&a)) |rdn_a| {
+        const rdn_b = (try nextRdn(&b)) orelse return false;
+        if (!try rdnsMatch(rdn_a, rdn_b)) return false;
+    }
+    return (try nextRdn(&b)) == null;
+}
+
 /// QUAL-338: Walk the signature chain, verifying each certificate's
 /// signature against its issuer's SPKI and enforcing the root-anchor
 /// trust contract.
@@ -2555,6 +2666,11 @@ fn validateSignatureChain(
         };
         const ok = verifyCertSig(issuer_spki, certs[i].tbs, algo_oid, sig_der, alloc);
         if (!ok) return error.BadSignature;
+        // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
+        // last certificate is the trust anchor and has no issuer in the path.
+        if (issuer_index != i and !namesMatch(certs[i].issuer_der, certs[issuer_index].subject_der)) {
+            return error.IssuerNameMismatch;
+        }
         if (i == certs.len - 1) {
             // Root must be CA and trusted if trust store provided
             if (certs[i].basic) |b| {
