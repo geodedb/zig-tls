@@ -3559,6 +3559,10 @@ pub const Context = struct {
 
         // RFC 7301: Store negotiated ALPN
         if (parsed.alpn) |alpn| {
+            // RFC 7301 §3.2: the server selects one of the protocols we offered.
+            if (alpn_selection.selectServerAlpn(&.{alpn}, self.config.alpn_protocols orelse &.{}) == null) {
+                return HandshakeError.ForbiddenExtension;
+            }
             // PERF-218: client path — source slice points into the transient
             // EncryptedExtensions parse buffer that the caller will free on
             // return, so a dupe is required here (owned=true).
