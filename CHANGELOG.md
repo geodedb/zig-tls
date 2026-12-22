@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.32] - 2026-12-22
+
 ### Security
 
 - Handshake messages are accepted only in the order of RFC 8446 App. A. A
@@ -29,6 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on a terminated context, including after `sendCloseNotify`.
 - `processCrypto` called from a callback for the encryption level being
   processed fails with `ReentrantCall`. It could read moved or freed memory.
+- RSA-PSS certificate signatures are verified over the raw TBSCertificate.
+  They went through the CertificateVerify helper, whose 512-byte stack buffer
+  any realistic certificate overran before trust was evaluated (memory
+  corruption in ReleaseFast and ReleaseSmall, a panic otherwise). Genuine
+  RSA-PSS certificates never verified. FIPS builds use another path and were
+  not affected.
+- An RSA-PSS issuer key whose modulus has 8k+1 bits is rejected. It tripped an
+  assertion in `std.crypto` and aborted the process, before trust was
+  evaluated.
+
+### Fixed
+
+- `sig.parseRsaSpki` no longer leaks the modulus when the exponent is malformed.
+- `lib.version` matches the package version; it was still 0.1.7.
 
 ### Added
 
@@ -62,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After an error during the handshake, `pollCrypto` returns only the alert;
   unsent handshake messages are dropped. If they include a ClientHello or
   ServerHello, the alert is queued at Initial instead of Handshake.
+- `sig.verifyCertificateVerify` and `sig.signCertificateVerify` return
+  `error.InvalidLength` for a transcript hash over 64 bytes or a context over
+  255 bytes.
 - `startClientHandshake` returns `error.MismatchedCertificateAndKey` when only
   one of `client_cert_der` / `client_key_der` is set.
 

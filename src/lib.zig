@@ -573,7 +573,7 @@ else
 pub const version = std.SemanticVersion{
     .major = 0,
     .minor = 1,
-    .patch = 7,
+    .patch = 32,
 };
 
 test {
@@ -583,13 +583,8 @@ test {
 
 test "version matches build.zig.zon" {
     // QUAL-385: build.zig.zon is the source of truth for the package version.
-    // Keep this constant in lock-step with the `.version` field there; this
-    // test fails loudly if the exported `version` drifts from the expected
-    // release version.
-    const expected = std.SemanticVersion{ .major = 0, .minor = 1, .patch = 7 };
-    try std.testing.expectEqual(expected.major, version.major);
-    try std.testing.expectEqual(expected.minor, version.minor);
-    try std.testing.expectEqual(expected.patch, version.patch);
+    const package = try std.SemanticVersion.parse(@import("build_options").package_version);
+    try std.testing.expectEqual(package, version);
 }
 
 // PERF-237b (0.2.0): the previous "parallel re-export is reachable" smoke
