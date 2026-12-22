@@ -248,11 +248,14 @@ test "close F2c: close_notify stays deliverable but ends the use of secrets" {
     var client = try Context.init(clientConfig(), Counter.callbacks());
     defer client.deinit();
     try runClient(arena, &client, .complete);
+    const send_slot = client.secrets.slot(.Application, .send);
+    const send_secret = send_slot.value;
     try client.sendCloseNotify();
     try expectPublicMethodsInert(&client);
     // The embedder may still seal the alert with the current key, and the
     // client Finished that must precede it is not dropped.
-    try testing.expect(client.secrets.slot(.Application, .send).valid);
+    try testing.expect(send_slot.valid);
+    try testing.expectEqualSlices(u8, send_secret.slice(), send_slot.value.slice());
     try testing.expectEqualSlices(tls13.HsType, &.{.finished}, try hostile.messageTypes(arena, try poll(arena, &client, .Handshake)));
     try testing.expectEqualSlices(u8, &close_notify, try poll(arena, &client, .Application));
 }
