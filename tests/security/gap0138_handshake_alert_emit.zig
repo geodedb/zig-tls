@@ -5,7 +5,9 @@
 //!
 //! Cases:
 //!   1. unexpected_message — server-only message (ClientHello) on a Client.
-//!   2. unexpected_message — CertReq at Initial level (GAP-0139 path).
+//!   2. unexpected_message — CertReq at Initial level. The message order
+//!      (peer_flight.zig) refuses it in every state, before the GAP-0139
+//!      handler gate; context.zig tests that gate directly.
 //!
 //! Per-error mapping (RFC 8446 §6.2 / alert.fromHandshakeError) for the
 //! remaining HandshakeError variants is exercised transitively through the
@@ -62,12 +64,15 @@ test "GAP-0138: unexpected_message alert on ClientHello to client" {
     const framed = try tls13.encodeHandshake(testing.allocator, .client_hello, body.items);
     defer testing.allocator.free(framed);
 
+    // The message order refuses a ClientHello in every client state. Use a
+    // server state, so that the role gate is what trips.
+    ctx.peer_flight = .server_wait_client_hello;
     const result = ctx.processCrypto(.Initial, framed);
     try testing.expectError(tls13.HandshakeError.UnexpectedMessage, result);
     try assertFatalAlert(&ctx, .Initial, 10); // unexpected_message = 10
 }
 
-test "GAP-0138: illegal_parameter alert on CertReq at Initial level" {
+test "GAP-0138: unexpected_message alert on CertReq at Initial level" {
     var ctx = try makeClientCtx();
     defer ctx.deinit();
     // Drain client's outbound CH if any (no startClientHandshake here -> none).
@@ -80,6 +85,6 @@ test "GAP-0138: illegal_parameter alert on CertReq at Initial level" {
 
     const result = ctx.processCrypto(.Initial, framed);
     try testing.expectError(tls13.HandshakeError.UnexpectedMessage, result);
-    // GAP-0139 maps to UnexpectedMessage -> unexpected_message alert (10).
+    // An out-of-order message maps to UnexpectedMessage -> unexpected_message alert (10).
     try assertFatalAlert(&ctx, .Initial, 10);
 }

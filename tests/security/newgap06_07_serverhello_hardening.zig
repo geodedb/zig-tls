@@ -163,8 +163,6 @@ test "QUAL-391: ServerHello with non-zero legacy_compression_method -> IllegalCo
 
 fn assertFatalAlert(ctx: *tls13.Context, level: tls13.EncryptionLevel, description: u8) !void {
     try testing.expect(ctx.phase == .terminated);
-    // The Initial outbound buffer already holds the ClientHello; the fatal
-    // alert is appended after it, so inspect the trailing 2 bytes.
     const out = try ctx.pollCrypto(testing.allocator, level);
     defer testing.allocator.free(out);
     try testing.expect(out.len >= 2);
@@ -177,6 +175,8 @@ test "QUAL-393: IllegalSessionIdEcho queues an illegal_parameter fatal alert" {
     var ctx = try clientCtx();
     defer ctx.deinit();
     try ctx.startClientHandshake();
+    // A server answers only a ClientHello that was sent.
+    testing.allocator.free(try ctx.pollCrypto(testing.allocator, .Initial));
 
     var exts = std.ArrayList(u8).empty;
     defer exts.deinit(alloc);
@@ -197,6 +197,8 @@ test "QUAL-393: TooManyExtensions queues a decode_error fatal alert" {
     var ctx = try clientCtx();
     defer ctx.deinit();
     try ctx.startClientHandshake();
+    // A server answers only a ClientHello that was sent.
+    testing.allocator.free(try ctx.pollCrypto(testing.allocator, .Initial));
 
     // supported_versions + key_share + 63 distinct unknown extensions = 65
     // distinct types, over the 64 cap.
