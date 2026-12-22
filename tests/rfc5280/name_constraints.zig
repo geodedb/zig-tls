@@ -25,10 +25,10 @@ const Fixture = struct {
         }, server_name);
     }
 
-    /// Leaf for h.good.test under an intermediate under a root.
-    fn checkThree(self: *Fixture, inter_nc: ?[]const u8, root_nc: ?[]const u8, dns_name: []const u8) !void {
+    /// Leaf for `dns_name` under an intermediate named `inter_cn` under a root.
+    fn checkThree(self: *Fixture, inter_cn: []const u8, inter_nc: ?[]const u8, root_nc: ?[]const u8, dns_name: []const u8) !void {
         const a = self.arena.allocator();
-        const inter = try b.cn(a, "Intermediate");
+        const inter = try b.cn(a, inter_cn);
         const root = try b.cn(a, "Root");
         return b.validate(&.{
             try b.cert(a, .{ .subject = try b.cn(a, "leaf"), .issuer = inter, .key = 1, .signer = 2, .san = &.{try b.dns(a, dns_name)} }),
@@ -127,9 +127,9 @@ test "RFC 5280 §6.1.4(g): an intermediate cannot widen its issuer's permitted n
     const a = f.arena.allocator();
     const root_nc = try b.constraints(a, &.{try b.dns(a, "good.test")}, &.{});
     const inter_nc = try b.constraints(a, &.{try b.dns(a, "bad.test")}, &.{});
-    try std.testing.expectError(violation, f.checkThree(inter_nc, root_nc, "h.bad.test"));
+    try std.testing.expectError(violation, f.checkThree("ca.good.test", inter_nc, root_nc, "h.bad.test"));
     // Narrowing within the issuer's names is fine.
-    try f.checkThree(try b.constraints(a, &.{try b.dns(a, "h.good.test")}, &.{}), root_nc, "h.good.test");
+    try f.checkThree("ca.good.test", try b.constraints(a, &.{try b.dns(a, "h.good.test")}, &.{}), root_nc, "h.good.test");
 }
 
 test "RFC 5280 §4.2.1.10: a CA's common name is not a DNS name" {
@@ -137,7 +137,7 @@ test "RFC 5280 §4.2.1.10: a CA's common name is not a DNS name" {
     defer f.deinit();
     const a = f.arena.allocator();
     const nc = try b.constraints(a, &.{try b.dns(a, "good.test")}, &.{});
-    try f.checkThree(null, nc, "h.good.test");
+    try f.checkThree("Intermediate", null, nc, "h.good.test");
 }
 
 test "RFC 5280 §4.2.1.10: directoryName constraints apply to the subject" {
