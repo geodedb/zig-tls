@@ -39,6 +39,16 @@ pub const crl_with_revoked = @embedFile("test_certs/crl_with_revoked.der");
 pub const crl_ca = @embedFile("test_certs/crl_ca.der");
 pub const crl_leaf = @embedFile("test_certs/crl_leaf.der");
 
+// crl.requireNotRevoked fixtures (gen_crl_handshake.sh).
+pub const crl_hs_ca = @embedFile("test_certs/crl_hs_ca.der");
+pub const crl_hs_ca_no_sign = @embedFile("test_certs/crl_hs_ca_no_sign.der");
+pub const crl_hs_leaf = @embedFile("test_certs/crl_hs_leaf.der");
+pub const crl_hs_leaf_key = @embedFile("test_certs/crl_hs_leaf_key.der");
+pub const crl_hs_good = @embedFile("test_certs/crl_hs_good.der");
+pub const crl_hs_revoked = @embedFile("test_certs/crl_hs_revoked.der");
+pub const crl_hs_delta = @embedFile("test_certs/crl_hs_delta.der");
+pub const crl_hs_idp = @embedFile("test_certs/crl_hs_idp.der");
+
 // AIA + certificate-policy fixtures (gen_aia.sh / gen_policy.sh).
 pub const aia_leaf = @embedFile("test_certs/aia_leaf.der");
 pub const policy_leaf = @embedFile("test_certs/policy_leaf.der");
