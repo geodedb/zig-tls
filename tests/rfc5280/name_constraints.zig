@@ -1,0 +1,237 @@
+//! RFC 5280 §4.2.1.10 / §6.1.4(g): name constraints on whole chains.
+
+const std = @import("std");
+const b = @import("chain_builder.zig");
+
+const violation = error.NameConstraintsViolation;
+
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+
+    fn init() Fixture {
+        return .{ .arena = .init(std.testing.allocator) };
+    }
+    fn deinit(self: *Fixture) void {
+        self.arena.deinit();
+    }
+
+    /// Leaf under one self-signed CA carrying `nc`.
+    fn check(self: *Fixture, nc: []const u8, subject: []const u8, san: []const []const u8, server_name: []const u8) !void {
+        const a = self.arena.allocator();
+        const ca = try b.cn(a, "CA");
+        return b.validate(&.{
+            try b.cert(a, .{ .subject = subject, .issuer = ca, .key = 1, .signer = 2, .san = san }),
+            try b.cert(a, .{ .subject = ca, .issuer = ca, .key = 2, .signer = 2, .ca = true, .name_constraints = nc }),
+        }, server_name);
+    }
+
+    /// Leaf for h.good.test under an intermediate under a root.
+    fn checkThree(self: *Fixture, inter_nc: ?[]const u8, root_nc: ?[]const u8, dns_name: []const u8) !void {
+        const a = self.arena.allocator();
+        const inter = try b.cn(a, "Intermediate");
+        const root = try b.cn(a, "Root");
+        return b.validate(&.{
+            try b.cert(a, .{ .subject = try b.cn(a, "leaf"), .issuer = inter, .key = 1, .signer = 2, .san = &.{try b.dns(a, dns_name)} }),
+            try b.cert(a, .{ .subject = inter, .issuer = root, .key = 2, .signer = 3, .ca = true, .name_constraints = inter_nc }),
+            try b.cert(a, .{ .subject = root, .issuer = root, .key = 3, .signer = 3, .ca = true, .name_constraints = root_nc }),
+        }, dns_name);
+    }
+};
+
+const net10 = [_]u8{ 10, 0, 0, 0, 255, 0, 0, 0 };
+const doc_v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ [_]u8{0} ** 12 ++ [_]u8{0xff} ** 4 ++ [_]u8{0} ** 12;
+const doc_v6_host = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ [_]u8{0} ** 11 ++ [_]u8{1};
+const other_v6_host = [_]u8{ 0x20, 0x02 } ++ [_]u8{0} ** 13 ++ [_]u8{1};
+
+test "RFC 5280 §4.2.1.10: iPAddress constraints apply to iPAddress SANs" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const in_v4 = [_][]const u8{try b.ip(a, &.{ 10, 1, 2, 3 })};
+    const out_v4 = [_][]const u8{try b.ip(a, &.{ 192, 0, 2, 1 })};
+    const in_v6 = [_][]const u8{try b.ip(a, &doc_v6_host)};
+    const out_v6 = [_][]const u8{try b.ip(a, &other_v6_host)};
+
+    const permit_v4 = try b.constraints(a, &.{try b.ip(a, &net10)}, &.{});
+    try f.check(permit_v4, leaf, &in_v4, "10.1.2.3");
+    try std.testing.expectError(violation, f.check(permit_v4, leaf, &out_v4, "192.0.2.1"));
+    // Only IPv4 is permitted, so no IPv6 address is.
+    try std.testing.expectError(violation, f.check(permit_v4, leaf, &in_v6, "2001:db8::1"));
+
+    const exclude_v4 = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(exclude_v4, leaf, &in_v4, "10.1.2.3"));
+    try f.check(exclude_v4, leaf, &out_v4, "192.0.2.1");
+    try f.check(exclude_v4, leaf, &in_v6, "2001:db8::1");
+
+    const permit_v6 = try b.constraints(a, &.{try b.ip(a, &doc_v6)}, &.{});
+    try f.check(permit_v6, leaf, &in_v6, "2001:db8::1");
+    try std.testing.expectError(violation, f.check(permit_v6, leaf, &out_v6, "2002::1"));
+    const exclude_v6 = try b.constraints(a, &.{}, &.{try b.ip(a, &doc_v6)});
+    try std.testing.expectError(violation, f.check(exclude_v6, leaf, &in_v6, "2001:db8::1"));
+}
+
+test "RFC 5280 §4.2.1.10: excluding all addresses leaves DNS-only certificates valid" {
+    // The usual shape of a technically constrained WebPKI sub-CA.
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(
+        a,
+        &.{try b.dns(a, "good.test")},
+        &.{ try b.ip(a, &([_]u8{0} ** 8)), try b.ip(a, &([_]u8{0} ** 32)) },
+    );
+    const leaf = try b.cn(a, "leaf");
+    try f.check(nc, leaf, &.{try b.dns(a, "h.good.test")}, "h.good.test");
+    try std.testing.expectError(violation, f.check(nc, leaf, &.{ try b.dns(a, "h.good.test"), try b.ip(a, &.{ 192, 0, 2, 1 }) }, "h.good.test"));
+}
+
+test "RFC 5280 §4.2.1.10: an address given as a DNS name or CN is still constrained" {
+    // matchDnsName accepts an IP literal in either place.
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "10.1.2.3"), &.{}, "10.1.2.3"));
+    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "leaf"), &.{try b.dns(a, "10.1.2.3")}, "10.1.2.3"));
+}
+
+test "RFC 5280 §4.2.1.10: constraints past the 32nd subtree are enforced" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var trees: [40][]const u8 = undefined;
+    for (&trees, 0..) |*t, i| t.* = try b.dns(a, try std.fmt.allocPrint(a, "d{d}.test", .{i}));
+    const leaf = try b.cn(a, "leaf");
+    const san = [_][]const u8{try b.dns(a, "h.d39.test")};
+    try std.testing.expectError(violation, f.check(try b.constraints(a, &.{}, &trees), leaf, &san, "h.d39.test"));
+    try f.check(try b.constraints(a, &trees, &.{}), leaf, &san, "h.d39.test");
+}
+
+test "RFC 5280 §4.2.1.10: names past the 32nd SAN entry are constrained" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var san: [40][]const u8 = undefined;
+    for (&san, 0..) |*n, i| n.* = try b.dns(a, try std.fmt.allocPrint(a, "h{d}.good.test", .{i}));
+    const nc = try b.constraints(a, &.{try b.dns(a, "good.test")}, &.{});
+    const leaf = try b.cn(a, "leaf");
+    try f.check(nc, leaf, &san, "h0.good.test");
+    san[39] = try b.dns(a, "h.bad.test");
+    try std.testing.expectError(violation, f.check(nc, leaf, &san, "h0.good.test"));
+}
+
+test "RFC 5280 §6.1.4(g): an intermediate cannot widen its issuer's permitted names" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const root_nc = try b.constraints(a, &.{try b.dns(a, "good.test")}, &.{});
+    const inter_nc = try b.constraints(a, &.{try b.dns(a, "bad.test")}, &.{});
+    try std.testing.expectError(violation, f.checkThree(inter_nc, root_nc, "h.bad.test"));
+    // Narrowing within the issuer's names is fine.
+    try f.checkThree(try b.constraints(a, &.{try b.dns(a, "h.good.test")}, &.{}), root_nc, "h.good.test");
+}
+
+test "RFC 5280 §4.2.1.10: a CA's common name is not a DNS name" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(a, &.{try b.dns(a, "good.test")}, &.{});
+    try f.checkThree(null, nc, "h.good.test");
+}
+
+test "RFC 5280 §4.2.1.10: directoryName constraints apply to the subject" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const org = try b.name(a, &.{try b.orgAttr(a, b.utf8, "Org")});
+    const cn_attr = try b.cnAttr(a, b.utf8, "leaf");
+    const inside = try b.name(a, &.{ try b.orgAttr(a, b.printable, "ORG"), cn_attr });
+    const outside = try b.name(a, &.{ try b.orgAttr(a, b.utf8, "Other"), cn_attr });
+    const empty = try b.name(a, &.{});
+    const san = [_][]const u8{try b.dns(a, "h.test")};
+
+    const permit = try b.constraints(a, &.{try b.dirName(a, org)}, &.{});
+    try f.check(permit, inside, &san, "h.test");
+    try f.check(permit, empty, &san, "h.test");
+    try std.testing.expectError(violation, f.check(permit, outside, &san, "h.test"));
+    try std.testing.expectError(violation, f.check(permit, inside, &.{ san[0], try b.dirName(a, outside) }, "h.test"));
+
+    const exclude = try b.constraints(a, &.{}, &.{try b.dirName(a, org)});
+    try std.testing.expectError(violation, f.check(exclude, inside, &san, "h.test"));
+    try f.check(exclude, outside, &san, "h.test");
+}
+
+test "RFC 5280 §6.1.3(b): a self-issued intermediate is exempt, its leaf is not" {
+    // CA key rollover: the new key's certificate carries the CA's own name.
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const org = try b.name(a, &.{try b.orgAttr(a, b.utf8, "Org")});
+    const nc = try b.constraints(a, &.{try b.dirName(a, org)}, &.{});
+    const ca = try b.cn(a, "CA");
+    const san = [_][]const u8{try b.dns(a, "h.test")};
+    const new_key = try b.cert(a, .{ .subject = ca, .issuer = ca, .key = 2, .signer = 3, .ca = true });
+    const root = try b.cert(a, .{ .subject = ca, .issuer = ca, .key = 3, .signer = 3, .ca = true, .name_constraints = nc });
+    const good = try b.cert(a, .{ .subject = org, .issuer = ca, .key = 1, .signer = 2, .san = &san });
+    const bad = try b.cert(a, .{ .subject = try b.cn(a, "leaf"), .issuer = ca, .key = 1, .signer = 2, .san = &san });
+    try b.validate(&.{ good, new_key, root }, "h.test");
+    try std.testing.expectError(violation, b.validate(&.{ bad, new_key, root }, "h.test"));
+}
+
+test "RFC 5280 §4.2.1.10: a name of a constrained but unsupported form is rejected" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const nc = try b.constraints(a, &.{try b.email(a, "good.test")}, &.{});
+    const leaf = try b.cn(a, "leaf");
+    const host = try b.dns(a, "h.test");
+    // The constraint does not touch certificates without such a name.
+    try f.check(nc, leaf, &.{host}, "h.test");
+    try std.testing.expectError(error.UnsupportedNameConstraint, f.check(nc, leaf, &.{ host, try b.email(a, "x@good.test") }, "h.test"));
+    // emailAddress in the subject counts when the SAN has no rfc822Name.
+    const subject = try b.name(a, &.{try b.attr(a, "\x2A\x86\x48\x86\xF7\x0D\x01\x09\x01", 0x16, "x@bad.test")});
+    try std.testing.expectError(error.UnsupportedNameConstraint, f.check(nc, subject, &.{host}, "h.test"));
+}
+
+test "RFC 5280 §4.2.1.10: malformed constraints are rejected" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const san = [_][]const u8{try b.dns(a, "h.test")};
+    const host = try b.dns(a, "h.test");
+    const bad = [_][]const u8{
+        // iPAddress without a mask.
+        try b.constraints(a, &.{}, &.{try b.ip(a, &.{ 10, 0, 0, 0 })}),
+        // minimum = 1.
+        try b.tlv(a, 0x30, &.{try b.tlv(a, 0xA0, &.{try b.tlv(a, 0x30, &.{ host, "\x80\x01\x01" })})}),
+        // maximum present.
+        try b.tlv(a, 0x30, &.{try b.tlv(a, 0xA0, &.{try b.tlv(a, 0x30, &.{ host, "\x81\x01\x05" })})}),
+        // GeneralSubtree is not a SEQUENCE.
+        try b.tlv(a, 0x30, &.{try b.tlv(a, 0xA0, &.{host})}),
+        // Truncated subtree list.
+        "\x30\x04\xA0\x05\x30\x03",
+        // Not a SEQUENCE.
+        "\x04\x00",
+    };
+    for (bad) |nc| {
+        try std.testing.expectError(error.InvalidNameConstraints, f.check(nc, leaf, &san, "h.test"));
+    }
+    // An explicit minimum of 0 is the default value.
+    try f.check(try b.tlv(a, 0x30, &.{try b.tlv(a, 0xA0, &.{try b.tlv(a, 0x30, &.{ host, "\x80\x01\x00" })})}), leaf, &san, "h.test");
+}
+
+test "RFC 5280 §4.2.1.10: the work of checking many names is bounded" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var names: [600][]const u8 = undefined;
+    for (&names, 0..) |*n, i| n.* = try b.dns(a, try std.fmt.allocPrint(a, "h{d}.good.test", .{i}));
+    var trees: [600][]const u8 = undefined;
+    for (&trees, 0..) |*t, i| t.* = try b.dns(a, try std.fmt.allocPrint(a, "d{d}.test", .{i}));
+    try std.testing.expectError(
+        error.NameConstraintsTooComplex,
+        f.check(try b.constraints(a, &.{}, &trees), try b.cn(a, "leaf"), &names, "h0.good.test"),
+    );
+}
