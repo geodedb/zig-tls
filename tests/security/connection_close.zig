@@ -413,6 +413,65 @@ test "close F3b: a server accepts a buffered KeyUpdate from on_handshake_complet
     try testing.expectEqual(@as(u32, 2), server.getKeyGeneration(.Application, .recv));
 }
 
+/// Feeds from the second Application secret, the earliest point at which both
+/// keys of that level are known.
+const ApplicationKeys = struct {
+    var installs: usize = 0;
+
+    fn onSecret(ctx: *Context, level: Level, _: []const u8) anyerror!void {
+        if (level != .Application) return;
+        installs += 1;
+        if (installs == 2) try Feeder.feed(ctx);
+    }
+};
+
+// RFC 8446 §4.4.1: the transcript behind Finished and CertificateVerify holds
+// handshake messages only. The client computes both after these callbacks, and
+// only a real server notices when they cover something else.
+test "close F3f: Application data passed on before the client Finished is sent does not corrupt it" {
+    for ([_][]const u8{ &new_session_ticket, &key_update }) |data| {
+        for ([_]tls13.Callbacks{
+            .{ .on_peer_finished = Feeder.feed },
+            .{ .on_secret_available = ApplicationKeys.onSecret },
+        }) |callbacks| {
+            for ([_]bool{ false, true }) |mtls| {
+                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                defer arena_state.deinit();
+                Feeder.arm(data);
+                ApplicationKeys.installs = 0;
+                var config = clientConfig();
+                if (mtls) {
+                    config.client_cert_der = certs.client_chain_leaf;
+                    config.client_key_der = certs.client_chain_leaf_key;
+                }
+                var client = try Context.init(config, callbacks);
+                defer client.deinit();
+                var server = try Context.init(if (mtls) fixtures.mtlsServerConfig() else serverConfig(), .{});
+                defer server.deinit();
+                try relay(arena_state.allocator(), &client, &server);
+                try testing.expect(Feeder.fed);
+                try testing.expect(client.handshakeComplete());
+                try testing.expect(server.handshakeComplete());
+            }
+        }
+    }
+}
+
+test "close F3g: a server accepts a buffered KeyUpdate once it has both Application keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    Feeder.arm(&key_update);
+    ApplicationKeys.installs = 0;
+    var server = try Context.init(serverConfig(), .{ .on_secret_available = ApplicationKeys.onSecret });
+    defer server.deinit();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try relay(arena_state.allocator(), &client, &server);
+    try testing.expect(Feeder.fed);
+    try testing.expect(server.handshakeComplete());
+    try testing.expectEqual(@as(u32, 2), server.getKeyGeneration(.Application, .recv));
+}
+
 /// Hands the server's flight to processCrypto as soon as the client has both
 /// Handshake keys, as a QUIC stack with buffered Handshake packets may.
 const EarlyFlight = struct {
