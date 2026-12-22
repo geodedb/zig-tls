@@ -230,3 +230,14 @@ test "parseRsaSpki - malformed exponent does not leak the modulus copy" {
         [_]u8{ 0x02, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
     try testing.expectError(error.IntegerOverflow, sigmod.parseRsaSpki(&spki, testing.allocator));
 }
+
+test "CertificateVerify - input that is not digest-sized is refused" {
+    // The signed content is assembled in a 512-byte stack buffer.
+    var spki: [44]u8 = undefined;
+    hexToBytes("302a300506032b657003210031f99a615d25bf4303b30463f4cbfff4f0213b4c661a69b86cbbce52aa792db8", &spki);
+    const signature = [_]u8{0} ** 64;
+    const label = "TLS 1.3, server CertificateVerify";
+    const long = [_]u8{0} ** 256;
+    try testing.expectError(error.InvalidLength, sigmod.verifyCertificateVerify(.ed25519, &spki, &signature, label, long[0..65], testing.allocator));
+    try testing.expectError(error.InvalidLength, sigmod.verifyCertificateVerify(.ed25519, &spki, &signature, &long, long[0..32], testing.allocator));
+}
