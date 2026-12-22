@@ -14,15 +14,25 @@ const tls13_full = @import("tls13_full");
 const build_options = @import("build_options");
 const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
+const fixtures = @import("auth_fixtures.zig");
 
 const Context = tls13.Context;
 const Level = tls13.EncryptionLevel;
+const psk = fixtures.psk;
+const ticket = fixtures.ticket;
+const lookupTicket = fixtures.lookupTicket;
+const clientConfig = fixtures.clientConfig;
+const serverConfig = fixtures.serverConfig;
+const mtlsServerConfig = fixtures.mtlsServerConfig;
+const poll = fixtures.poll;
+const relay = fixtures.relay;
+const ServerScript = fixtures.ServerScript;
+const runClient = fixtures.runClient;
+const clientAfterServerFlight = fixtures.clientAfterServerFlight;
 
 /// RFC 8446 §6 descriptions these tests expect.
 const Alert = enum(u8) { unexpected_message = 10, internal_error = 80, certificate_required = 116 };
 
-const psk = [_]u8{0x42} ** 32;
-const ticket = "known-ticket";
 const unknown_ticket = "nobody-issued-this";
 
 // ---------------------------------------------------------------------------
@@ -50,72 +60,8 @@ const Trace = struct {
     }
 };
 
-fn lookupTicket(_: *Context, identity: []const u8) ?[]const u8 {
-    return if (std.mem.eql(u8, identity, ticket)) &psk else null;
-}
-
 fn failCallback(_: *Context) anyerror!void {
     return error.EmbedderRefused;
-}
-
-fn clientConfig() tls13.Config {
-    return .{
-        .allocator = testing.allocator,
-        .role = .Client,
-        .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{hostile.group},
-        .supported_signature_schemes = &.{.ed25519},
-        .server_name = "ed25519.example.com",
-        .trusted_ca_der = &.{certs.ed25519},
-        .quic_transport_parameters = &.{},
-    };
-}
-
-fn serverConfig() tls13.Config {
-    return .{
-        .allocator = testing.allocator,
-        .role = .Server,
-        .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{hostile.group},
-        .supported_signature_schemes = &.{.ed25519},
-        .server_cert_der = certs.ed25519,
-        .server_key_der = certs.ed25519_key,
-        .quic_transport_parameters = &.{},
-    };
-}
-
-fn mtlsServerConfig() tls13.Config {
-    var config = serverConfig();
-    config.request_client_cert = true;
-    config.trusted_ca_der = &.{certs.client_chain_ca};
-    return config;
-}
-
-fn poll(arena: std.mem.Allocator, ctx: *Context, level: Level) ![]const u8 {
-    // pollCrypto hands over the context's own buffer, so it must be given the
-    // context's allocator.
-    const out = ctx.pollCrypto(testing.allocator, level) catch |err| switch (err) {
-        error.NothingToRead => return &.{},
-        else => return err,
-    };
-    defer testing.allocator.free(out);
-    return arena.dupe(u8, out);
-}
-
-/// Relay between two real endpoints until neither has anything to send.
-fn relay(arena: std.mem.Allocator, client: *Context, server: *Context) !void {
-    try client.startClientHandshake();
-    var progressed = true;
-    while (progressed) {
-        progressed = false;
-        for ([_]Level{ .Initial, .Handshake, .Application }) |level| {
-            const from_client = try poll(arena, client, level);
-            if (from_client.len != 0) try server.processCrypto(level, from_client);
-            const from_server = try poll(arena, server, level);
-            if (from_server.len != 0) try client.processCrypto(level, from_server);
-            if (from_client.len + from_server.len != 0) progressed = true;
-        }
-    }
 }
 
 /// The context refused the handshake: terminal, no Application keys, never
@@ -138,36 +84,9 @@ fn expectTerminated(arena: std.mem.Allocator, ctx: *Context, alert: Alert) !void
 
     // A later call fails without queueing a second alert.
     try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Handshake, &.{ 20, 0, 0, 0 }));
-    const queued = try std.mem.concat(arena, u8, &.{ try poll(arena, ctx, .Handshake), try poll(arena, ctx, .Application) });
+    const queued = try std.mem.concat(arena, u8, &.{ try poll(arena, ctx, .Initial), try poll(arena, ctx, .Handshake), try poll(arena, ctx, .Application) });
     const expected = [_]u8{ 2, @intFromEnum(alert) };
     try testing.expectEqualSlices(u8, &expected, queued);
-}
-
-const ServerScript = enum { no_authentication, no_certificate_verify, no_encrypted_extensions, complete, complete_with_request };
-
-/// Drive a real client against a scripted server flight.
-fn runClient(arena: std.mem.Allocator, client: *Context, script: ServerScript) !void {
-    try client.startClientHandshake();
-    var server = hostile.Server.init(arena);
-    try client.processCrypto(.Initial, try server.serverHello(try poll(arena, client, .Initial), null));
-    if (script != .no_encrypted_extensions) try server.encryptedExtensions();
-    if (script == .complete_with_request) try server.certificateRequest();
-    if (script != .no_authentication) try server.flight.certificate(certs.ed25519);
-    switch (script) {
-        .no_authentication, .no_certificate_verify => {},
-        else => try server.certificateVerify(certs.ed25519_key),
-    }
-    try server.flight.finished();
-    return client.processCrypto(.Handshake, try server.flight.take());
-}
-
-/// A scripted client that has absorbed a real server's flight.
-fn clientAfterServerFlight(arena: std.mem.Allocator, server: *Context) !hostile.Client {
-    var client = try hostile.Client.init(arena);
-    errdefer client.deinit();
-    try server.processCrypto(.Initial, try client.clientHello(.{}));
-    try client.absorbServerFlight(try poll(arena, server, .Initial), try poll(arena, server, .Handshake));
-    return client;
 }
 
 // ---------------------------------------------------------------------------
@@ -602,12 +521,10 @@ test "auth j4 (control): the client completes after a HelloRetryRequest" {
     defer client.deinit();
     try client.startClientHandshake();
     var server = hostile.Server.init(arena);
-    // The client hashes ClientHello1 from its outbound buffer, so the retry
-    // is answered before that buffer is drained.
-    const first = try arena.dupe(u8, client.streams.buffers[0].outbound.items);
-    try client.processCrypto(.Initial, try server.helloRetryRequest(first));
-    const both = try poll(arena, &client, .Initial);
-    try client.processCrypto(.Initial, try server.serverHello(both[first.len..], null));
+    // ClientHello1 is hashed from the running transcript, so it makes no
+    // difference that it has already been sent.
+    try client.processCrypto(.Initial, try server.helloRetryRequest(try poll(arena, &client, .Initial)));
+    try client.processCrypto(.Initial, try server.serverHello(try poll(arena, &client, .Initial), null));
     try server.encryptedExtensions();
     try server.flight.certificate(certs.ed25519);
     try server.certificateVerify(certs.ed25519_key);
