@@ -163,7 +163,8 @@ discard the connection after it fails.
 
 - **Return an error.** `processCrypto` fails with it, queues a fatal alert
   (`internal_error`, unless it is one of the library's own errors) and wipes the
-  secrets. Errors from `on_handshake_metadata` are ignored.
+  secrets. Errors from `on_handshake_metadata` are ignored, and any error from
+  `on_sct_list` becomes `SctCallbackRejected`.
 - **Close the connection** with `sendCloseNotify`, `sendFatalAlert` or a fatal
   `deliverAlert`. No other callback runs, the secrets are wiped, and
   `processCrypto` returns `HandshakeError.ConnectionClosed` (or the callback's
