@@ -422,3 +422,128 @@ test "parseList - preserves reference to original buffer" {
     try testing.expect(log_id_ptr >= list_start);
     try testing.expect(log_id_ptr < list_end);
 }
+
+// ============================================================================
+// Signature verification (RFC 6962 §3.2)
+// ============================================================================
+//
+// sct_ct_*:  test-cert.pem, test-cert.proof and LogPublicKeyPEM from
+//            github.com/google/certificate-transparency-go v1.3.1 testdata
+//            (Apache-2.0): an x509_entry SCT signed by Google's CT log code.
+// sct_rsa_*: an RSA log with SCT extensions over the same certificate, signed
+//            with pyca/cryptography.
+
+const ct_cert = @embedFile("test_certs/sct_ct_cert.der");
+const ct_sct = @embedFile("test_certs/sct_ct_cert.sct");
+const ct_spki = @embedFile("test_certs/sct_ct_log_spki.der");
+const rsa_sct = @embedFile("test_certs/sct_rsa_cert.sct");
+const rsa_spki = @embedFile("test_certs/sct_rsa_log_spki.der");
+
+/// Timestamp of both SCTs, in milliseconds.
+const sct_time: u64 = 1365181456089;
+
+fn logKey(spki: []const u8) sct.LogKey {
+    var id: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(spki, &id, .{});
+    return .{ .log_id = id, .spki_der = spki };
+}
+
+/// Stands in for x509.verifySignatureWithSpki, which this module cannot import.
+fn stdVerify(spki: []const u8, signed: []const u8, oid: []const u8, sig: []const u8, _: std.mem.Allocator) bool {
+    return stdVerifyInner(spki, signed, oid, sig) catch false;
+}
+
+fn stdVerifyInner(spki: []const u8, signed: []const u8, oid: []const u8, sig: []const u8) !bool {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    if (std.mem.eql(u8, oid, &.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 })) {
+        const Scheme = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+        const key = try Scheme.PublicKey.fromSec1(spki[spki.len - 65 ..]);
+        try (try Scheme.Signature.fromDer(sig)).verify(signed, key);
+        return true;
+    }
+    if (std.mem.eql(u8, oid, &.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B })) {
+        const rsa = std.crypto.Certificate.rsa;
+        // RSA-2048 SPKI: a 24-byte header, then the RSAPublicKey.
+        const parts = try rsa.PublicKey.parseDer(spki[24..]);
+        const key = try rsa.PublicKey.fromBytes(parts.exponent, parts.modulus);
+        try rsa.PKCS1v1_5Signature.verify(256, sig[0..256].*, signed, key, Sha256);
+        return true;
+    }
+    return false;
+}
+
+fn parseOne(raw: []const u8) !sct.SignedCertificateTimestamp {
+    const a = testing.allocator;
+    const list = try buildSctList(a, &.{raw});
+    defer a.free(list);
+    const parsed = try sct.parseList(a, list);
+    defer a.free(parsed);
+    // Point the views at `raw`, which outlives the list.
+    var out = parsed[0];
+    out.log_id = raw[1..33];
+    out.extensions = raw[43..][0..out.extensions.len];
+    out.signature = raw[raw.len - out.signature.len ..];
+    return out;
+}
+
+fn verifyCt(entry: sct.SignedEntry, logs: []const sct.LogKey, now_ms: u64) !void {
+    return sct.verify(testing.allocator, try parseOne(ct_sct), entry, logs, now_ms, stdVerify);
+}
+
+test "verify - ECDSA SCT from Google's CT test data" {
+    try verifyCt(.{ .x509_entry = ct_cert }, &.{ logKey(rsa_spki), logKey(ct_spki) }, sct_time);
+}
+
+test "verify - RSA SCT with extensions" {
+    const one = try parseOne(rsa_sct);
+    try testing.expectEqual(@as(usize, 3), one.extensions.len);
+    try sct.verify(testing.allocator, one, .{ .x509_entry = ct_cert }, &.{logKey(rsa_spki)}, sct_time, stdVerify);
+}
+
+test "verify - every signed field is covered by the signature" {
+    const a = testing.allocator;
+    const logs = [_]sct.LogKey{logKey(rsa_spki)};
+    const good = try parseOne(rsa_sct);
+
+    var other_cert = ct_cert.*;
+    other_cert[other_cert.len - 1] ^= 1;
+    try testing.expectError(error.SctSignatureInvalid, sct.verify(a, good, .{ .x509_entry = &other_cert }, &logs, sct_time, stdVerify));
+
+    var changed = good;
+    changed.timestamp -= 1;
+    try testing.expectError(error.SctSignatureInvalid, sct.verify(a, changed, .{ .x509_entry = ct_cert }, &logs, sct_time, stdVerify));
+
+    changed = good;
+    changed.extensions = "";
+    try testing.expectError(error.SctSignatureInvalid, sct.verify(a, changed, .{ .x509_entry = ct_cert }, &logs, sct_time, stdVerify));
+}
+
+test "verify - only the caller's logs are trusted" {
+    try testing.expectError(error.UnknownLog, verifyCt(.{ .x509_entry = ct_cert }, &.{}, sct_time));
+    try testing.expectError(error.UnknownLog, verifyCt(.{ .x509_entry = ct_cert }, &.{logKey(rsa_spki)}, sct_time));
+    // The right log ID with another log's key.
+    const wrong_key = sct.LogKey{ .log_id = logKey(ct_spki).log_id, .spki_der = rsa_spki };
+    try testing.expectError(error.SctSignatureInvalid, verifyCt(.{ .x509_entry = ct_cert }, &.{wrong_key}, sct_time));
+}
+
+test "verify - timestamp in the future is rejected (RFC 6962 §5.2)" {
+    try testing.expectError(error.SctTimestampInFuture, verifyCt(.{ .x509_entry = ct_cert }, &.{logKey(ct_spki)}, sct_time - 1));
+}
+
+test "verify - precertificate entries have their own error" {
+    try testing.expectError(error.PrecertEntryUnsupported, verifyCt(.precert_entry, &.{logKey(ct_spki)}, sct_time));
+}
+
+test "verify - only v1 with SHA-256 and RSA or ECDSA (RFC 6962 §2.1.4)" {
+    const a = testing.allocator;
+    const logs = [_]sct.LogKey{logKey(ct_spki)};
+    var changed = try parseOne(ct_sct);
+    changed.hash_algorithm = 2; // sha1
+    try testing.expectError(error.UnsupportedSctAlgorithm, sct.verify(a, changed, .{ .x509_entry = ct_cert }, &logs, sct_time, stdVerify));
+    changed = try parseOne(ct_sct);
+    changed.signature_algorithm = 2; // dsa
+    try testing.expectError(error.UnsupportedSctAlgorithm, sct.verify(a, changed, .{ .x509_entry = ct_cert }, &logs, sct_time, stdVerify));
+    changed = try parseOne(ct_sct);
+    changed.version = 1;
+    try testing.expectError(error.UnsupportedSctVersion, sct.verify(a, changed, .{ .x509_entry = ct_cert }, &logs, sct_time, stdVerify));
+}
