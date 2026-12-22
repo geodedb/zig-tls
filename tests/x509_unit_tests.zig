@@ -1050,3 +1050,33 @@ test "NEWGAP-01: RSA PKCS#1 v1.5 verify rejects wrong issuer key" {
     const ok = x509.verifyCertificateSignedBy(&rsa_cert, rsa_der, &ed_cert, testing.allocator);
     try testing.expect(!ok);
 }
+
+// A certificate signature covers the raw TBSCertificate (RFC 5280 §4.1.1.3).
+// The RSA-PSS arm used to route the TBS through the TLS 1.3 CertificateVerify
+// helper, which frames its input and copies it into a 512-byte stack buffer:
+// out of bounds for any realistic TBS, before trust was evaluated.
+test "RSA-PSS certificate: genuine signature over a TBS larger than 512 bytes verifies" {
+    const alloc = std.testing.allocator;
+    const der = @embedFile("test_certs/rsa_pss_cert.der");
+    var cert = try x509.parseCert(alloc, der);
+    defer cert.deinit(alloc);
+    try std.testing.expect(cert.tbs.len > 512);
+    try std.testing.expect(x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, cert.sig_value, alloc));
+}
+
+test "RSA-PSS certificate: tampered TBS and tampered signature are rejected" {
+    const alloc = std.testing.allocator;
+    const der = @embedFile("test_certs/rsa_pss_cert.der");
+    var cert = try x509.parseCert(alloc, der);
+    defer cert.deinit(alloc);
+
+    const bad_tbs = try alloc.dupe(u8, cert.tbs);
+    defer alloc.free(bad_tbs);
+    bad_tbs[bad_tbs.len - 1] ^= 1;
+    try std.testing.expect(!x509.verifyCertSig(cert.spki, bad_tbs, cert.sig_algo_oid, cert.sig_value, alloc));
+
+    const bad_sig = try alloc.dupe(u8, cert.sig_value);
+    defer alloc.free(bad_sig);
+    bad_sig[bad_sig.len - 1] ^= 1;
+    try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, bad_sig, alloc));
+}
