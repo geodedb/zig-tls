@@ -153,6 +153,12 @@ const callbacks = ztls.Callbacks{
 | `on_handshake_metadata` | ALPN and transport params available |
 | `fetch_certificate_chain` | Dynamic certificate retrieval (server) |
 
+Every error is terminal, at the Initial level too. Initial packets are not
+authenticated (RFC 9001 §7), so whoever can forge one for a connection can end
+its handshake. Drop packets that fail packet protection, carry a wrong
+connection ID or repeat received offsets before calling `processCrypto`, and
+discard the connection after it fails.
+
 #### What a callback may do
 
 - **Return an error.** `processCrypto` fails with it, queues a fatal alert
