@@ -612,6 +612,19 @@ pub fn build(b: *std.Build) void {
             },
         },
         .{
+            // Handshake message order and peer authentication (RFC 8446
+            // App. A, §4.4): hostile peers that omit, repeat or reorder
+            // authentication messages under a correct Finished MAC.
+            .name = "auth_ordering",
+            .source = "tests/security/auth_ordering.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+            },
+        },
+        .{
             // GAP-0139: CertificateRequest level + post-handshake-auth gate.
             .name = "gap0139_certreq_level_gate",
             .source = "tests/security/gap0139_certreq_level_gate.zig",

@@ -42,3 +42,12 @@ pub const crl_leaf = @embedFile("test_certs/crl_leaf.der");
 // AIA + certificate-policy fixtures (gen_aia.sh / gen_policy.sh).
 pub const aia_leaf = @embedFile("test_certs/aia_leaf.der");
 pub const policy_leaf = @embedFile("test_certs/policy_leaf.der");
+
+// Handshake credentials: the key of the `ed25519` server certificate
+// (DNS:ed25519.example.com) and the CA-issued client chain
+// (gen_client_chain.sh). Public test keys; never use them elsewhere.
+pub const ed25519_key = @embedFile("test_certs/ed25519_key.der");
+pub const client_chain_ca = @embedFile("test_certs/client_chain_ca.der");
+pub const client_chain_other_ca = @embedFile("test_certs/client_chain_other_ca.der");
+pub const client_chain_leaf = @embedFile("test_certs/client_chain_leaf.der");
+pub const client_chain_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
