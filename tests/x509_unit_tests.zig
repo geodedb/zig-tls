@@ -1080,3 +1080,21 @@ test "RSA-PSS certificate: tampered TBS and tampered signature are rejected" {
     bad_sig[bad_sig.len - 1] ^= 1;
     try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, bad_sig, alloc));
 }
+
+// std's EMSA-PSS verifier asserts that the encoded message is as long as the
+// modulus, which is false when the modulus has 8k+1 bits. The key comes from a
+// certificate that is not trusted yet, so this must be a rejection.
+test "RSA-PSS certificate: issuer key with an 8k+1 bit modulus is rejected" {
+    const alloc = std.testing.allocator;
+    const der = try alloc.dupe(u8, @embedFile("test_certs/rsa_pss_cert.der"));
+    defer alloc.free(der);
+    const integer_header = [_]u8{ 0x02, 0x82, 0x01, 0x01, 0x00 };
+    const modulus = std.mem.indexOf(u8, der, &integer_header).? + integer_header.len;
+    der[modulus] = 0x01; // 2041 bits, still 256 bytes
+
+    var cert = try x509.parseCert(alloc, der);
+    defer cert.deinit(alloc);
+    var signature = [_]u8{0} ** 256; // numerically below the modulus
+    signature[255] = 2;
+    try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, &signature, alloc));
+}
