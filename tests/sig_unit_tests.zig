@@ -220,3 +220,13 @@ test "parseRsaSpki - malformed DER rejection" {
 // test "verifyCertificateVerify - ECDSA P-256 valid signature" { }
 // test "verifyCertificateVerify - ECDSA P-384 valid signature" { }
 // test "verifyCertificateVerify - RSA-PSS SHA-256 valid signature" { }
+
+test "parseRsaSpki - malformed exponent does not leak the modulus copy" {
+    // SPKI { rsaEncryption, NULL } whose RSAPublicKey has a valid modulus and
+    // a 9-byte exponent, which readInteger rejects after the modulus is duped.
+    const spki = [_]u8{ 0x30, 0x23, 0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00 } ++
+        [_]u8{ 0x03, 0x12, 0x00, 0x30, 0x0F } ++
+        [_]u8{ 0x02, 0x02, 0x40, 0x01 } ++
+        [_]u8{ 0x02, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+    try testing.expectError(error.IntegerOverflow, sigmod.parseRsaSpki(&spki, testing.allocator));
+}
