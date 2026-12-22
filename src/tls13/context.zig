@@ -1097,7 +1097,9 @@ pub const Context = struct {
             //     breaking every RFC-compliant server-authenticated handshake.
             // HRR transforms the CH1 transcript inside its handler. Folding
             // HRR first would incorrectly hash CH1 || HRR as message_hash.
-            if (parsed.typ != .finished and parsed.typ != .certificate_verify and !is_hrr) {
+            // Post-handshake messages are never part of the transcript (§4.4.1):
+            // a callback may pass one on before our own Finished is computed.
+            if (level != .Application and parsed.typ != .finished and parsed.typ != .certificate_verify and !is_hrr) {
                 self.transcripts.handshake.update(message_bytes);
             }
 

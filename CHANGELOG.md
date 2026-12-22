@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client accepted a server Finished without Certificate or CertificateVerify,
   and an mTLS server accepted a client Certificate without CertificateVerify
   or a second Certificate after it, so a peer could complete without proving
-  its identity. Finished now also requires an authenticated peer.
+  its identity. Separately, a client, and a server that requested a
+  certificate, refuse a Finished from a peer that skipped authentication.
 - A server installs the 0-RTT key only when it selected the first offered PSK
   and sent no HelloRetryRequest. Before, an unknown ticket installed a key
   derived from public values.
@@ -43,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- NewSessionTicket and KeyUpdate are no longer added to the handshake
+  transcript. A client that passed one on from `on_secret_available` or
+  `on_peer_finished` sent a Finished that the server rejected.
 - `sig.parseRsaSpki` no longer leaks the modulus when the exponent is malformed.
 - `lib.version` matches the package version; it was still 0.1.7.
 
