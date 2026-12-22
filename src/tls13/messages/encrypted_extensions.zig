@@ -184,7 +184,8 @@ pub const EncryptedExtensions = struct {
 /// ## Errors
 ///
 /// - `error.TooShort`: Message too short to contain valid EncryptedExtensions
-/// - `error.MalformedExtensions`: Extension data is corrupted
+/// - `error.MalformedExtensions`: Extension data is corrupted, or the ALPN
+///   extension does not hold exactly one protocol name (RFC 7301 §3.1)
 ///
 /// ## RFC Compliance
 ///
@@ -267,18 +268,13 @@ pub fn parseEncryptedExtensions(body: []const u8) !EncryptedExtensions {
         switch (ext_type) {
             // ALPN (0x0010) - RFC 7301
             0x0010 => {
-                // ALPN format: ProtocolNameList with 2-byte length prefix
-                if (ext_data.len < 2) continue;
+                // RFC 7301 §3.1: the server's ProtocolNameList MUST contain
+                // exactly one name, and names are never empty.
+                if (ext_data.len < 4) return error.MalformedExtensions;
                 const list_len = helpers.readU16(ext_data[0..2]);
-                if (ext_data.len < 2 + list_len) continue;
-
-                // Parse first protocol in the list (server selects one)
-                if (list_len > 0) {
-                    const proto_len = ext_data[2];
-                    if (2 + 1 + proto_len <= ext_data.len) {
-                        result.alpn = ext_data[3 .. 3 + proto_len];
-                    }
-                }
+                const name = ext_data[3..];
+                if (list_len != ext_data.len - 2 or ext_data[2] != name.len) return error.MalformedExtensions;
+                result.alpn = name;
             },
             // QUIC transport parameters (0x0039) - RFC 9001 §8.2
             0x0039 => {
