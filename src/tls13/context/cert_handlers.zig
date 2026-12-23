@@ -595,12 +595,17 @@ pub const SctCheck = struct {
     now_unix: i64,
 };
 
+/// SCT signatures checked in one handshake, over both lists. Servers send two to
+/// five SCTs; an SCT list has room for hundreds (SEC-161).
+const max_sct_checks = 16;
+
 /// The SCT check when Config.trusted_ct_logs is set (RFC 6962 §3.3, §5.2).
 ///
 /// Only SCTs that verify against a trusted log count or reach the callback.
 /// Others are ignored one by one, because a list normally names several logs
 /// and not all of them need to be trusted. SCTs embedded in the certificate
-/// are not looked at.
+/// are not looked at. Only the first `max_sct_checks` SCTs from trusted logs are
+/// verified; any after them do not count.
 ///
 /// With `require_scts`: no list at all -> MissingSctList; no SCT that verifies
 /// -> SctVerificationFailed. A malformed list -> SctParsingFailed always.
@@ -618,6 +623,7 @@ pub fn verifyScts(alloc: std.mem.Allocator, check: SctCheck) !void {
     const now_ms = (std.math.cast(u64, check.now_unix) orelse 0) *| 1000 +| 999;
     var verified: std.ArrayList(sct.SignedCertificateTimestamp) = .empty;
     defer verified.deinit(alloc);
+    var checks_left: usize = max_sct_checks;
     for ([_]?[]const u8{ check.tls_list, ocsp_list }) |maybe_list| {
         const parsed = sct.parseList(alloc, maybe_list orelse continue) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -625,10 +631,16 @@ pub fn verifyScts(alloc: std.mem.Allocator, check: SctCheck) !void {
         };
         defer alloc.free(parsed);
         for (parsed) |item| {
+            if (checks_left == 0) break;
             sct.verify(alloc, item, .{ .x509_entry = check.leaf_der }, check.trusted_logs, now_ms, x509.verifySignatureWithSpki) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
+                error.SctSignatureInvalid => {
+                    checks_left -= 1;
+                    continue;
+                },
+                else => continue, // refused before the signature
             };
+            checks_left -= 1;
             try verified.append(alloc, item);
         }
     }

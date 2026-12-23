@@ -76,6 +76,11 @@ Each of these can refuse a peer that was accepted before:
   name over 253 bytes is refused.
 - Two certificate names over 4096 bytes match only if they are byte for byte the
   same.
+- At most 16 SCT signatures are checked in a handshake; more SCTs from trusted
+  logs do not count.
+- The peer's CertificateVerify is checked before its OCSP response, its SCTs and
+  the CRLs. If several are wrong, the error is now `InvalidSignature`, and
+  `on_sct_list` is called only for a server that has the certificate's key.
 - An intermediate's extended key usage limits what it can issue, and the root's
   path length is enforced. Self-issued CAs do not count toward a path length.
 - `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
