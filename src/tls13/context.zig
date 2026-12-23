@@ -222,13 +222,17 @@ const cipherSuiteHash = types.cipherSuiteHash;
 ///
 /// # Callback Invocation Order (Typical Client)
 ///
-/// 1. `on_secret_available(.Handshake, .recv, server_hs_secret)` - After ServerHello
-/// 2. `on_secret_available(.Handshake, .send, client_hs_secret)` - After ServerHello
+/// 1. `on_secret_available(.Handshake, client_hs_secret)` - After ServerHello, to send
+/// 2. `on_secret_available(.Handshake, server_hs_secret)` - After ServerHello, to receive
 /// 3. `on_handshake_metadata(meta)` - After EncryptedExtensions parsed
-/// 4. `on_secret_available(.Application, .recv, server_app_secret)` - After Finished verified
-/// 5. `on_secret_available(.Application, .send, client_app_secret)` - After Finished verified
+/// 4. `on_secret_available(.Application, client_app_secret)` - After Finished verified, to send
+/// 5. `on_secret_available(.Application, server_app_secret)` - After Finished verified, to receive
 /// 6. `on_peer_finished()` - After server Finished verified
-/// 7. `on_handshake_complete()` - After both Finished messages exchanged
+/// 7. `on_handshake_complete()` - After our Finished is queued
+///
+/// Both roles get the secret to send with before the one to receive with. The
+/// callback is not told the direction; `ctx.secrets.slot(level, dir)` holds the
+/// secrets installed so far.
 ///
 /// # RFC 9001 Integration
 ///
@@ -713,6 +717,10 @@ pub const Context = struct {
     // context is a server with enable_early_data=true.  Saves ~2KB inline for
     // clients and servers that do not use 0-RTT.
     anti_replay: ?*zero_rtt_mod.AntiReplayWindow = null,
+
+    /// The peer asked for a KeyUpdate before our Finished was sent. The answer
+    /// follows it.
+    key_update_owed: bool = false,
 
     /// Client: the last ClientHello offered a PSK.
     psk_offered: bool = false,
@@ -1242,6 +1250,10 @@ pub const Context = struct {
     }
 
     /// Produce outbound CRYPTO payload for the given encryption level when available.
+    /// The caller owns the result and frees it with `allocator`.
+    ///
+    /// `allocator` must be `Config.allocator`: the buffer that holds the payload
+    /// is handed over without a copy.
     pub fn pollCrypto(self: *Context, allocator: std.mem.Allocator, level: EncryptionLevel) ![]u8 {
         var stream = self.streams.buffer(level);
         if (stream.outbound.items.len == 0) return ApiError.NothingToRead;
@@ -1473,6 +1485,11 @@ pub const Context = struct {
                 self.obs_span_ended = true;
             }
 
+            if (self.key_update_owed) {
+                self.key_update_owed = false;
+                try self.sendKeyUpdate(false);
+            }
+
             if (self.callbacks.on_handshake_complete) |cb| {
                 try cb(self);
                 try self.ensureOpen();
@@ -1557,12 +1574,11 @@ pub const Context = struct {
         // CH state so interop logs distinguish "client offered X25519"
         // from "client offered group X classified as Y". Includes the
         // RAW codepoint (preserved by parseKeyShare/QUAL-369) so
-        // PQ-hybrid (0x6399) shows up verbatim. Logged at err level so
-        // it lands in the same stream as the existing HRR / cookie-
-        // verify diagnostics.
+        // PQ-hybrid (0x6399) shows up verbatim. At debug level: every
+        // hello gets here, before anything is authenticated.
         if (self.state.clientHello()) |ch_snap| {
             const ch_index: u8 = if (self.hrr_sent) 2 else 1;
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] ClientHello#{d} parsed at level={s}: " ++
                     "key_share.group={s}, raw_group_code=0x{x:0>4}, " ++
                     "key_len={d}, cipher_suites={d}, has_cookie={}",
@@ -1589,6 +1605,10 @@ pub const Context = struct {
     /// Phase 36 / RFC 9001 §8.2: pull the QUIC transport_parameters
     /// extension out of the parsed ClientHello, run the GAP-0081
     /// client-role validation, and stash the bytes on the Context.
+    ///
+    /// `InvalidTransportParameters` queues an illegal_parameter alert, but a QUIC
+    /// stack must close with TRANSPORT_PARAMETER_ERROR (0x08) instead of the
+    /// alert's CRYPTO_ERROR (RFC 9000 §7.4).
     fn absorbClientTransportParameters(self: *Context) !void {
         const ch = self.state.clientHello() orelse return;
         // NEWGAP-11: RFC 9001 §8.2 — an endpoint that receives a ClientHello
@@ -1913,6 +1933,10 @@ pub const Context = struct {
         if (!self.secrets.exporter_master.valid) {
             self.secrets.exporter_master.store(.Application, self.hash_kind, apps.exporter_master);
         }
+
+        // Everything it leads to is derived: later secrets come from these.
+        if (self.handshake_secret) |*secret| secureZero(u8, &secret.bytes);
+        self.handshake_secret = null;
     }
 
     fn appendOutbound(self: *Context, level: EncryptionLevel, msg: []const u8, update_transcript: bool) !void {
@@ -3362,16 +3386,17 @@ pub const Context = struct {
     /// ```
     ///
     /// # Notes
-    /// - Can only be called after handshake complete (Application secrets installed)
+    /// - Can only be called once `handshakeComplete` is true: not from
+    ///   `on_secret_available` during the handshake, but from `on_handshake_complete`
     /// - New keys take effect immediately for outgoing packets
     pub fn sendKeyUpdate(self: *Context, request_peer_update: bool) !void {
         defer secrets_mod.clearUsedStack();
         // RFC 9001 §6: the peer would have to close the connection.
         if (self.config.transport_mode == .quic) return HandshakeError.UnexpectedMessage;
-        // RFC 8446 §4.6.3: KeyUpdate only valid at Application encryption level
-        // Handshake must be complete and application secrets must be installed
+        // RFC 8446 §4.6.3: a KeyUpdate may only follow our Finished. The secret
+        // callbacks run before that, with the application secret installed.
         const send_slot = self.secrets.slot(.Application, .send);
-        if (self.phase == .terminated or !send_slot.valid) return HandshakeError.UnexpectedMessage;
+        if (!self.handshakeComplete() or !send_slot.valid) return HandshakeError.UnexpectedMessage;
 
         // QUAL-317: delegate HKDF-Expand-Label derivation + wire-message
         // framing to the pure key_update module. The shell retains:
@@ -3953,6 +3978,12 @@ pub const Context = struct {
         // RFC 8446 §4.6.3: If peer requested update, send our own KeyUpdate
         // Send with update_not_requested to avoid infinite ping-pong
         if (request == .update_requested) {
+            // From a callback that runs before our Finished is sent, which has
+            // to come first. One answer is enough for several requests.
+            if (!self.handshakeComplete()) {
+                self.key_update_owed = true;
+                return;
+            }
             try self.sendKeyUpdate(false); // Don't request peer to update again
         }
     }
