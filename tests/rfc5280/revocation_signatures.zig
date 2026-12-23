@@ -9,7 +9,6 @@ const crl = @import("crl");
 const ocsp = @import("ocsp");
 const x509 = @import("x509");
 const certs = @import("test_certs");
-const fips = @import("build_options").fips;
 
 const testing = std.testing;
 const mid_2027: i64 = 1812585600; // inside every fixture's validity
@@ -48,8 +47,6 @@ test "OCSP response signed with RSA-PSS: the digest comes from the parameters" {
 }
 
 test "CRL and OCSP response signed with RSA-PSS: a salt shorter than the digest" {
-    // The provider's verifyRsa accepts only a salt as long as the digest.
-    if (fips) return error.SkipZigTest;
     try checkCrl(certs.rvp_crl_sha256_salt20);
     try checkOcsp(certs.rvp_ocsp_sha256_salt20);
 }
