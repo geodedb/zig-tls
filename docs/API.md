@@ -247,7 +247,8 @@ pub const EncryptionLevel = enum {
 `Config.transport_mode = .tls` runs the same handshake over TLS records
 (RFC 8446 §5). The differences from `.quic`:
 
-- No `quic_transport_parameters` are sent or needed.
+- No `quic_transport_parameters` are sent, and a peer that sends them is refused
+  with `UnsolicitedExtension` (RFC 9001 §8.2). Both sides must use the same mode.
 - The application builds and opens the records, for example with
   [`ztls.record`](#record-layer-module). `processCrypto` takes the content of
   handshake records, `deliverAlert` that of alert records.
