@@ -356,6 +356,10 @@ pub const ExtKeyUsage = struct {
     /// True if id-kp-OCSPSigning (1.3.6.1.5.5.7.3.9) is present.
     /// RFC 6960 §4.2.2.2 - Delegated OCSP responder signing
     ocsp_signing: bool = false,
+
+    /// True if anyExtendedKeyUsage (2.5.29.37.0) is present. Lifts the
+    /// restriction on an issuing CA; a leaf must name its purpose.
+    any: bool = false,
 };
 
 /// SEC-031: EKU purpose for certificate validation.
@@ -896,13 +900,16 @@ fn parseExtExtKeyUsage(inner: []const u8) !ExtKeyUsage {
     const id_kp_server_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }; // 1.3.6.1.5.5.7.3.1
     const id_kp_client_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }; // 1.3.6.1.5.5.7.3.2 (SEC-031)
     const id_kp_ocsp_signing = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }; // 1.3.6.1.5.5.7.3.9
+    const any_eku = [_]u8{ 0x55, 0x1D, 0x25, 0x00 }; // 2.5.29.37.0
+    var any = false;
     while (e2.off < e2.buf.len) {
         const oid2 = try e2.readOID();
+        if (asn1.oidEqual(oid2, &any_eku)) any = true;
         if (asn1.oidEqual(oid2, &id_kp_server_auth)) server_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_client_auth)) client_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_ocsp_signing)) ocsp_signing = true;
     }
-    return .{ .server_auth = server_auth, .client_auth = client_auth, .ocsp_signing = ocsp_signing };
+    return .{ .server_auth = server_auth, .client_auth = client_auth, .ocsp_signing = ocsp_signing, .any = any };
 }
 
 /// Parse Name Constraints extension (OID 2.5.29.30), RFC 5280 §4.2.1.10.
@@ -2296,7 +2303,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `EmptyChain`: chain_der has no certificates
 /// - `NotYetValid`/`Expired`: Certificate validity period violation
 /// - `NameMismatch`: Server name doesn't match leaf certificate identity
-/// - `EkuNotAllowed`: Leaf certificate missing id-kp-serverAuth
+/// - `EkuNotAllowed`: The leaf's or an intermediate's EKU lacks the purpose
 /// - `KuNotAllowed`: Leaf certificate missing digitalSignature bit in KeyUsage
 /// - `BasicConstraints`: CA certificate missing required basicConstraints
 /// - `PathLenExceeded`: Intermediate cert violates path length constraint
@@ -2415,6 +2422,14 @@ fn validateEku(certs: []Certificate, server_name: []const u8, eku_purpose: EkuPu
     if (server_name.len != 0 and !matchDnsName(&certs[0], server_name)) return error.NameMismatch;
     if (certs[0].eku) |eku| {
         if (!checkEkuPurpose(eku, eku_purpose)) return error.EkuNotAllowed;
+    }
+    // An intermediate with an extKeyUsage may only issue for those purposes.
+    // The last certificate is the trust anchor: RFC 5280 §6.1.1(d) takes a
+    // name and a key from it, not its extKeyUsage.
+    if (certs.len < 3) return;
+    for (certs[1 .. certs.len - 1]) |ca| {
+        const eku = ca.eku orelse continue;
+        if (!eku.any and !checkEkuPurpose(eku, eku_purpose)) return error.EkuNotAllowed;
     }
 }
 
