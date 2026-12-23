@@ -905,6 +905,9 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, test_info.name, "record")) {
             b.step("test-record", "Run the inline tests of the record module").dependOn(&run_test.step);
         }
+        if (std.mem.eql(u8, test_info.name, "sig")) {
+            b.step("test-sig", "Run the inline tests of the sig module").dependOn(&run_test.step);
+        }
         if (std.mem.eql(u8, test_info.name, "quic_transport_params")) {
             b.step("test-transport-params", "Run the inline tests of the quic_transport_params module").dependOn(&run_test.step);
         }

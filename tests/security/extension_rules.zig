@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const tls13_full = @import("tls13_full");
 const certs = @import("test_certs");
 const x509 = @import("x509");
 const hostile = @import("hostile_peer.zig");
@@ -251,6 +252,98 @@ test "server: a certificate without its key is named as the cause" {
         try testing.expectError(error.MismatchedCertificateAndKey, server.processCrypto(.Initial, hello));
         // The client is not to blame.
         try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 80 });
+    }
+}
+
+/// `config` with its certificate and key replaced.
+fn withIdentity(config: tls13.Config, cert: []const u8, key: []const u8) tls13.Config {
+    var out = config;
+    out.supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 };
+    if (config.role == .Server) {
+        out.server_cert_der = cert;
+        out.server_key_der = key;
+    } else {
+        out.client_cert_der = cert;
+        out.client_key_der = key;
+    }
+    return out;
+}
+
+test "an endpoint's own unusable key is not the peer's fault" {
+    const Case = struct { cert: []const u8, key: []const u8 };
+    const cases = [_]Case{
+        .{ .cert = certs.ed25519, .key = certs.ed25519_key[0 .. certs.ed25519_key.len - 1] },
+        .{ .cert = certs.ed25519, .key = "" },
+        .{ .cert = certs.ed25519, .key = certs.p256_key },
+        .{ .cert = certs.p256, .key = certs.p256_key[0 .. certs.p256_key.len - 1] },
+        .{ .cert = certs.p256, .key = certs.p256_key[0..5] },
+        .{ .cert = certs.p256, .key = certs.ed25519_key },
+        // A scalar of zero.
+        .{ .cert = certs.p256, .key = "\x30\x25\x02\x01\x01\x04\x20" ++ [_]u8{0} ** 32 },
+    };
+    for ([_]tls13.Role{ .Server, .Client }) |role| for (cases, 0..) |case, i| {
+        errdefer std.debug.print("{t}, case {d}\n", .{ role, i });
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var client_config = fixtures.clientConfig();
+        var server_config = fixtures.mtlsServerConfig();
+        server_config.supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 };
+        if (role == .Server) {
+            client_config.supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 };
+            server_config = withIdentity(server_config, case.cert, case.key);
+        } else {
+            client_config = withIdentity(client_config, case.cert, case.key);
+        }
+        var client = try Context.init(client_config, .{});
+        defer client.deinit();
+        var server = try Context.init(server_config, .{});
+        defer server.deinit();
+        try testing.expectError(error.BadKey, fixtures.relay(arena_state.allocator(), &client, &server));
+        const ours = if (role == .Server) &server else &client;
+        try testing.expectEqual(80, @intFromEnum(ours.sentAlert() orelse return error.TestNoAlert)); // internal_error
+    };
+}
+
+// ---------------------------------------------------------------------------
+// A peer whose key does not fit the scheme it signs with
+// ---------------------------------------------------------------------------
+
+test "CertificateVerify: a scheme that does not fit the certificate's key is a bad signature" {
+    const Scheme = std.meta.Child(@FieldType(tls13.Config, "supported_signature_schemes"));
+    const Case = struct { cert: []const u8, scheme: Scheme };
+    for ([_]Case{
+        .{ .cert = certs.p256, .scheme = .ed25519 },
+        .{ .cert = certs.rsa2048, .scheme = .ed25519 },
+        .{ .cert = certs.ed25519, .scheme = .ecdsa_secp256r1_sha256 },
+        .{ .cert = certs.p384, .scheme = .ecdsa_secp256r1_sha256 },
+        .{ .cert = certs.ed25519, .scheme = .rsa_pss_rsae_sha256 },
+        .{ .cert = certs.p256, .scheme = .rsa_pss_rsae_sha256 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = fixtures.clientConfig();
+        config.supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .rsa_pss_rsae_sha256 };
+        config.trusted_ca_der = &.{case.cert};
+        config.server_name = if (case.cert.ptr == certs.p256.ptr)
+            "p256.example.com"
+        else if (case.cert.ptr == certs.p384.ptr)
+            "p384.example.com"
+        else if (case.cert.ptr == certs.rsa2048.ptr)
+            "rsa2048.example.com"
+        else
+            "ed25519.example.com";
+        var client = try Context.init(config, .{});
+        defer client.deinit();
+        try client.startClientHandshake();
+        var server = hostile.Server.init(arena);
+        try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
+        try server.encryptedExtensions();
+        try server.flight.certificate(case.cert);
+        try server.flight.send(.certificate_verify, try tls13_full.buildCertificateVerify(arena, case.scheme, &([_]u8{0x30} ** 64)));
+        try testing.expectError(error.InvalidSignature, client.processCrypto(.Handshake, try server.flight.take()));
+        try testing.expectEqual(51, @intFromEnum(client.sentAlert() orelse return error.TestNoAlert)); // decrypt_error
     }
 }
 

@@ -57,6 +57,7 @@ pub const path_restrictions = @import("path_restrictions.zig");
 pub const revocation_signatures = @import("revocation_signatures.zig");
 pub const rsa_issuer_sizes = @import("rsa_issuer_sizes.zig");
 pub const subject_alt_name = @import("subject_alt_name.zig");
+pub const tls_feature = @import("tls_feature.zig");
 
 test {
     std.testing.refAllDecls(@This());
