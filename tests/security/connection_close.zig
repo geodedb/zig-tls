@@ -279,7 +279,9 @@ test "close F2c: close_notify stays deliverable but ends the use of secrets" {
 test "close F2d (control): close_notify from the peer closes only its direction" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var client = try Context.init(clientConfig(), .{});
+    var config = clientConfig();
+    config.transport_mode = .tls;
+    var client = try Context.init(config, .{});
     defer client.deinit();
     try runClient(arena_state.allocator(), &client, .complete);
     try client.deliverAlert(.Application, &close_notify);
@@ -331,9 +333,13 @@ test "close F6c (control): an error after completion does not drop our Finished 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server = try Context.init(serverConfig(), .{});
+    var server_config = serverConfig();
+    server_config.transport_mode = .tls;
+    var server = try Context.init(server_config, .{});
     defer server.deinit();
-    var client = try Context.init(clientConfig(), .{});
+    var client_config = clientConfig();
+    client_config.transport_mode = .tls;
+    var client = try Context.init(client_config, .{});
     defer client.deinit();
     try client.startClientHandshake();
     try server.processCrypto(.Initial, try poll(arena, &client, .Initial));
