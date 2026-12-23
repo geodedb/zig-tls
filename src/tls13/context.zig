@@ -1070,9 +1070,9 @@ pub const Context = struct {
     /// - Transcript hash critical: messages added in exact receive order
     /// - State transitions happen in afterHandshakeMessage()
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
-        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
-        self.processInbound(level, data) catch |err| {
+        const handled = self.processInbound(level, data) catch |err| {
+            defer secrets_mod.clearUsedStack();
             // The phase is already terminal if a callback closed the connection
             // or received a fatal alert; never queue another alert then.
             // Queuing is best effort: the caller sees the abort regardless.
@@ -1080,6 +1080,8 @@ pub const Context = struct {
             self.abortHandshake();
             return err;
         };
+        // A fragment touches no secret, and a peer can send many.
+        if (handled) secrets_mod.clearUsedStack();
     }
 
     /// Call after every embedder callback: if it closed the connection, the
@@ -1102,7 +1104,8 @@ pub const Context = struct {
         }) orelse return HandshakeError.InternalError;
     }
 
-    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
+    /// Returns whether a message was complete and handled.
+    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !bool {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
 
@@ -1136,9 +1139,13 @@ pub const Context = struct {
         try stream.inbound.ensureTotalCapacity(self.allocator, needed_capacity);
         try stream.inbound.appendSlice(self.allocator, data);
 
-        if (self.awaiting_end_of_early_data) return self.receiveEndOfEarlyData(level, stream);
+        if (self.awaiting_end_of_early_data) {
+            try self.receiveEndOfEarlyData(level, stream);
+            return !self.awaiting_end_of_early_data;
+        }
 
         // Process all complete messages in buffer
+        var handled = false;
         while (true) {
             const buffer = stream.data();
             if (self.config.role == .Client and level == .Handshake) {
@@ -1146,7 +1153,8 @@ pub const Context = struct {
                 logger.debugPrint("[TLS-HS-CLIENT] buffer len={} head={any}\n", .{ buffer.len, buffer[0..head_len] });
             }
             const parsed_opt = try parseHandshakeOne(buffer);
-            if (parsed_opt == null) break; // Need more data for complete message
+            if (parsed_opt == null) return handled; // Need more data for complete message
+            handled = true;
 
             // SAFETY: null case handled by the break above; parsed_opt is guaranteed non-null here.
             const parsed = parsed_opt.?;
