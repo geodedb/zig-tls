@@ -405,10 +405,11 @@ RFC 8446 Section 5.5 limits enforced:
 
 ### Anti-Replay (0-RTT)
 
-- Sliding window for ticket deduplication
-- FIFO eviction for bounded memory
-- 64 entries, in memory, one window per Context
-- `Config.persistent_anti_replay_store` adds a store shared between connections
+- `Config.persistent_anti_replay_store` is a store shared between connections;
+  without one the server refuses 0-RTT
+- `zero_rtt.AntiReplayStore` is such a store for a single process: bounded, keeps
+  each ClientHello for 30 seconds, refuses 0-RTT when full or just started
+- Each Context also has a window of 64 entries, which alone stops no replay
 
 ## Testing Strategy
 

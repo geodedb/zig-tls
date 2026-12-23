@@ -92,6 +92,9 @@ pub const ClientHello = struct {
     signature_algorithms: ?[]core_types.SignatureScheme = null, // RFC 8446 §4.2.3: Signature algorithms
     supported_versions: ?[]const u8 = null, // RFC 8446 §4.2.1: TLS version list (REQUIRED)
     key_share: ?KeyShareEntry = null, // RFC 8446 §4.2.8: ECDHE public key
+    /// The key_share extension is there but lists no share: the client asks for
+    /// a HelloRetryRequest (RFC 8446 §4.2.8). `key_share` is null then.
+    key_share_empty: bool = false,
     alpn_list: ?[][]const u8 = null, // RFC 7301: Application protocols
     quic_transport_parameters: ?[]const u8 = null, // RFC 9001 §8.2: QUIC parameters
     psk_key_exchange_modes: ?[]const u8 = null, // RFC 8446 §4.2.9: PSK modes (psk_ke, psk_dhe_ke)

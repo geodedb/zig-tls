@@ -655,6 +655,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },
                 .{ .name = "sct", .module = sct_mod },
                 .{ .name = "quic_tls", .module = key_schedule_mod },
+                .{ .name = "zero_rtt", .module = zero_rtt_mod },
             },
         },
         .{

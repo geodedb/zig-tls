@@ -134,7 +134,7 @@ fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, trunc
 ///   - `offered_identities` is empty (no PSK offered)
 ///   - both `external_psk` is unset AND `ticket_lookup` is null (nothing to match)
 ///   - no offered identity matches either the external PSK or a resumption
-///     ticket
+///     ticket of the hash `hash_kind`
 ///
 /// Returns an error when:
 ///   - `psk_key_exchange_modes` is null → MissingPskKeyExchangeModes
@@ -203,6 +203,11 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         else
             null;
         if (psk_bytes_opt) |psk_bytes| {
+            // Derive early secret (RFC 8446 §7.1), HKDF-Extract(0, psk), now: the
+            // embedder may reuse the memory of the PSK in its next callback.
+            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            defer secureZero(u8, &early_secret.bytes);
+
             // RFC 8446 §4.2.11.1: the wire age only means something together
             // with the ticket's age_add; §4.2.11: it is ignored for external PSKs.
             const ticket: ?early_data.TicketInfo = if (is_external_psk)
@@ -211,16 +216,18 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
                 info(input.ticket_lookup_ctx.?, ident.identity)
             else
                 null;
-            if (ticket) |info| if (info.expired(ident.obfuscated_ticket_age)) continue;
+            if (ticket) |info| {
+                if (info.expired(ident.obfuscated_ticket_age)) continue;
+                // RFC 8446 §4.2.11: a PSK goes with one hash only. This one is
+                // not for the chosen suite; the handshake can do without it.
+                if (types.cipherSuiteHash(info.cipher_suite) != input.hash_kind) continue;
+            }
 
             // Found a matching PSK. Now verify the binder.
             // RFC 8446 §4.2.11: Binder validation
             // NOTE: Without ticket_info, the lookup callback MUST have validated the ticket lifetime itself
 
-            // 1. Derive early secret and binder key (RFC 8446 §7.1)
-            // early_secret = HKDF-Extract(0, psk)
-            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
-            defer secureZero(u8, &early_secret.bytes);
+            // 1. Derive binder key (RFC 8446 §7.1)
             // binder_key = Derive-Secret(early_secret, "ext binder" | "res binder", "")
             // RFC 8446 §7.1: Use "ext binder" for external PSKs, "res binder" for resumption PSKs.
             var binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
@@ -243,6 +250,10 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             // Check if we have a binder for this identity
             if (idx >= input.offered_binders.len) return HandshakeError.UnexpectedMessage;
             const received_binder = input.offered_binders[idx];
+
+            // A binder is as long as the hash of its PSK. Another length: the
+            // client uses this PSK with the other hash, so pass over it.
+            if (received_binder.len != ks.digestLength(input.hash_kind)) continue;
 
             // 3. Compute transcript hash for binder (RFC 8446 §4.2.11.2)
             // The transcript includes the handshake header (Type + Length) + truncated body.

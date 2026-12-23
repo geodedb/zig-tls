@@ -391,12 +391,9 @@ pub const alert = @import("alert");
 ///
 /// Provides:
 /// - `TicketState`: Session ticket management
-/// - `AntiReplayWindow`: Sliding window for 0-RTT deduplication
-/// - FIFO eviction for bounded memory usage
-/// - Ticket encryption/decryption with session keys
-///
-/// Prevents replay attacks on 0-RTT data while allowing legitimate
-/// resumption. Window size configurable based on deployment scale.
+/// - `AntiReplayStore`: anti-replay store for a server that is one process
+/// - `PersistentAntiReplayStore`: interface for a store shared by several servers
+/// - `AntiReplayWindow`: the window inside one connection
 pub const zero_rtt = @import("zero_rtt");
 
 /// Full TLS 1.3 message parsing and extension handling (RFC 8446 §4).
