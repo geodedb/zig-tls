@@ -718,8 +718,8 @@ test "requireNotRevoked: another issuer's CRL is skipped before its entries are 
     try requireNotRevoked(a, &leaf, &ca, &.{ &foreign, test_certs.crl_hs_good }, hs_now);
     try testing.expectError(error.CrlMalformed, requireNotRevoked(a, &leaf, &ca, &.{&own}, hs_now));
 
-    // No list of entries is built: only the signature check needs memory.
+    // No list of entries is built, so nothing needs memory.
     const none = testing.failing_allocator;
-    try testing.expectError(error.NoApplicableCrl, requireNotRevoked(none, &leaf, &ca, &.{test_certs.crl_with_revoked}, hs_now));
-    try testing.expectError(error.CrlBadSignature, requireNotRevoked(none, &leaf, &ca, &.{test_certs.crl_hs_revoked}, hs_now));
+    try requireNotRevoked(none, &leaf, &ca, &.{ test_certs.crl_with_revoked, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CertificateRevoked, requireNotRevoked(none, &leaf, &ca, &.{test_certs.crl_hs_revoked}, hs_now));
 }

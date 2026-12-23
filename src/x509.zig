@@ -2187,9 +2187,16 @@ fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
 /// `algo_oid`. Dispatches across RSA-PKCS#1/RSA-PSS, ECDSA (incl. the P-384 vs
 /// SHA-256 independent curve/hash CONF-01 fix) and Ed25519. Returns false on any
 /// parse or verification failure.
-pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) bool {
+///
+/// The caller's allocator is not used: the parsed key goes into a buffer on the
+/// stack, so running out of memory cannot pass for a bad signature. This holds
+/// for all functions here that verify a signature.
+pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []const u8, sig_der: []const u8, _: std.mem.Allocator) bool {
     // Without its parameters, RSA-PSS can only mean the TLS 1.3 profile.
-    if (oidIsRsaPss(algo_oid)) return verifyPss(.{ .digest = .sha256, .salt_len = 32 }, issuer_spki_der, tbs, sig_der, alloc);
+    if (oidIsRsaPss(algo_oid)) return verifyPss(.{ .digest = .sha256, .salt_len = 32 }, issuer_spki_der, tbs, sig_der);
+    var key_buffer: [max_parsed_key_len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&key_buffer);
+    const alloc = fixed.allocator();
     // FIPS: under -Dfips=true the classical certificate-CHAIN signature
     // verification (ECDSA / RSA-PKCS#1 / RSA-PSS / Ed25519) MUST route through
     // the OpenSSL FIPS provider via the crypto_backend seam, NOT bare
@@ -2287,10 +2294,14 @@ pub fn verifySignedData(issuer_spki_der: []const u8, signed: []const u8, algorit
     const oid = d.readOID() catch return false;
     if (!oidIsRsaPss(oid)) return verifyCertSig(issuer_spki_der, signed, oid, signature, alloc);
     const params = pss.parseParams(algorithm) catch return false;
-    return verifyPss(params, issuer_spki_der, signed, signature, alloc);
+    return verifyPss(params, issuer_spki_der, signed, signature);
 }
 
-fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8, signature: []const u8, alloc: std.mem.Allocator) bool {
+/// Room for the public key that the parsers in sig.zig copy: a P-384 point, or
+/// the modulus of the longest RSA key accepted, 512 bytes and a sign byte.
+const max_parsed_key_len = 1024;
+
+fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8, signature: []const u8) bool {
     if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
     if (comptime fips_cb.fips_enabled) {
         const digest: fips_cb.policy.Hash = switch (params.digest) {
@@ -2305,7 +2316,9 @@ fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8
         fips_cb.Sig.verifyRsa(.pss, digest, &kp, signed, signature) catch return false;
         return true;
     }
-    var spki = sigmod.parseRsaSpki(issuer_spki_der, alloc) catch return false;
+    var key_buffer: [max_parsed_key_len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&key_buffer);
+    var spki = sigmod.parseRsaSpki(issuer_spki_der, fixed.allocator()) catch return false;
     defer spki.deinit();
     return pss.verify(params, spki.modulus, spki.exponent, signed, signature);
 }
@@ -3058,6 +3071,10 @@ pub const LeafAndIssuer = struct {
 
 /// Index of the trust anchor in `anchors` that issued `child`, or null when no
 /// anchor has the issuer's name.
+///
+/// Internal: public only for the handshake (`context/cert_handlers.zig`) and the
+/// tests, and may change in any release. Applications set
+/// `Config.trusted_ca_der`.
 ///
 /// Several anchors can share a name, for example after a CA renewed its key or
 /// its certificate. Then the one that is valid at `now_unix` and whose key

@@ -228,6 +228,9 @@ Each of these can refuse a peer that was accepted before:
 - Calling `sendKeyUpdate` from `on_secret_available` corrupted the outer call.
 - The phase becomes `post_handshake` when the peer sends a message after the
   handshake.
+- Running out of memory while a signature on a certificate, CRL, OCSP response or
+  SCT is checked no longer counts as a bad signature: the check needs no memory
+  from the allocator.
 - `expandLabelHash` returns an error for more than 65535 bytes of output. It
   panicked, or used a wrong length in ReleaseFast.
 
