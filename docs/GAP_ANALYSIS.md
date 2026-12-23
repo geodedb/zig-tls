@@ -1,6 +1,6 @@
 # GAP Analysis
 
-> **Last updated:** 2026-04-27 (Cycle 9 / Phase 4 gap-issue-tracker sync — moved GAP-0106 (Low, bench 0.16 API drift) and GAP-0110 (Medium, EE 10-level nesting) to RESOLVED; refreshed evidence on GAP-0132/0135/0136; scope-reduced GAP-0137 with sub-of pointer to GAP-0141; filed 5 new opens: GAP-0140 (#304), GAP-0141 (#305), GAP-0142 (#342), GAP-0143 (#339), GAP-0144 (#336). Per-domain conflict resolution: dup-ext family canonical = GAP-*with SEC-* cross-ref pointers. Previous: 2026-04-27 (Cycle 8 / Phase 22 gap-close — 3 GAP closures: GAP-0131 (#267) via `src/parallel.zig` deletion + 0.2.0 bump, GAP-0138 (#302) RFC 8446 §6.2 fatal-alert-on-handshake-error wired, GAP-0139 (#303) CertificateRequest level + post-handshake-auth gate. See `GAP_ANALYSIS_RESOLVED.md` "Cycle 8 / Phase 22" for evidence. Previous: 2026-04-21 (Cycle 7 / Phase 20 gap-detector sync — 5 substantive GAPs filed (GAP-0131..GAP-0135), 1 wishlist GAP-0136, 1 ledger-only GAP-0137; two stale Open ledger rows (Row 63 GAP-0097, Row 65 GAP-0098) superseded by GAP-0131 / GAP-0137 after evidence drift audit. GitLab issues: [#267](https://gitlab.com/devnw/zig/tls/-/work_items/267) GAP-0131, [#268](https://gitlab.com/devnw/zig/tls/-/work_items/268) GAP-0132, [#269](https://gitlab.com/devnw/zig/tls/-/work_items/269) GAP-0133, [#270](https://gitlab.com/devnw/zig/tls/-/work_items/270) GAP-0134, [#273](https://gitlab.com/devnw/zig/tls/-/work_items/273) GAP-0135, [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274) GAP-0136.) Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — 17 QUAL/SEC/PERF items closed + 1 QUAL Won't-Do across other ledgers; NO GAP-* items touched that cycle. See `docs/QUALITY_GAP_ANALYSIS.md`, `docs/SECURITY_GAP_ANALYSIS.md`, and `docs/PERF_GAP_ANALYSIS.md` Cycle 6 / Phase 19 sections for detail. Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion + QUAL-317 decomposition; QUAL-116 filed as [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open.)
+> **Last updated:** 2026-12-22 (code check at c4ccc20, see below). Previously: 2026-04-27 (Cycle 9 / Phase 4 gap-issue-tracker sync — moved GAP-0106 (Low, bench 0.16 API drift) and GAP-0110 (Medium, EE 10-level nesting) to RESOLVED; refreshed evidence on GAP-0132/0135/0136; scope-reduced GAP-0137 with sub-of pointer to GAP-0141; filed 5 new opens: GAP-0140 (#304), GAP-0141 (#305), GAP-0142 (#342), GAP-0143 (#339), GAP-0144 (#336). Per-domain conflict resolution: dup-ext family canonical = GAP-*with SEC-* cross-ref pointers. Previous: 2026-04-27 (Cycle 8 / Phase 22 gap-close — 3 GAP closures: GAP-0131 (#267) via `src/parallel.zig` deletion + 0.2.0 bump, GAP-0138 (#302) RFC 8446 §6.2 fatal-alert-on-handshake-error wired, GAP-0139 (#303) CertificateRequest level + post-handshake-auth gate. See `GAP_ANALYSIS_RESOLVED.md` "Cycle 8 / Phase 22" for evidence. Previous: 2026-04-21 (Cycle 7 / Phase 20 gap-detector sync — 5 substantive GAPs filed (GAP-0131..GAP-0135), 1 wishlist GAP-0136, 1 ledger-only GAP-0137; two stale Open ledger rows (Row 63 GAP-0097, Row 65 GAP-0098) superseded by GAP-0131 / GAP-0137 after evidence drift audit. GitLab issues: [#267](https://gitlab.com/devnw/zig/tls/-/work_items/267) GAP-0131, [#268](https://gitlab.com/devnw/zig/tls/-/work_items/268) GAP-0132, [#269](https://gitlab.com/devnw/zig/tls/-/work_items/269) GAP-0133, [#270](https://gitlab.com/devnw/zig/tls/-/work_items/270) GAP-0134, [#273](https://gitlab.com/devnw/zig/tls/-/work_items/273) GAP-0135, [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274) GAP-0136.) Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — 17 QUAL/SEC/PERF items closed + 1 QUAL Won't-Do across other ledgers; NO GAP-* items touched that cycle. See `docs/QUALITY_GAP_ANALYSIS.md`, `docs/SECURITY_GAP_ANALYSIS.md`, and `docs/PERF_GAP_ANALYSIS.md` Cycle 6 / Phase 19 sections for detail. Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion + QUAL-317 decomposition; QUAL-116 filed as [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open.)
 > **Reviewer:** Codex (Adversarial Security Review) + Claude Code (Audit + Implementation)
 > **Scope:** TLS 1.3/QUIC Implementation in Zig
 >
@@ -19,9 +19,25 @@
 |----------|----------|--------|----------|------------|------|
 | Critical | 8        | 8      | 0        | 0          | 0    |
 | High     | 24       | 24     | 0        | 0          | 0    |
-| Medium   | 52       | 50     | 1        | 1          | 3    |
-| Low      | 58       | 51     | 6        | 1          | 5    |
-| **Total**| **142**  | **134**| **7**    | **2**      | **7** |
+| Medium   | 52       | 50     | 1        | 1          | 0    |
+| Low      | 58       | 51     | 6        | 1          | 3    |
+| **Total**| **142**  | **134**| **7**    | **2**      | **3** |
+
+The Open column was recounted on 2026-12-22. The other columns date from
+2026-04-27 and were not recounted; they do not add up with it.
+
+### Code check at c4ccc20 (2026-12-22)
+
+This covers the entries listed as open in this ledger.
+
+| ID | Status | Evidence |
+|----|--------|----------|
+| GAP-0132 | Fixed; was still listed as open | `buildNewSessionTicket` `src/tls13/messages.zig:426`, `parseNewSessionTicket` `:460`, `on_session_ticket` `src/tls13/context.zig:350`. The application sends the ticket; `Context` does not |
+| GAP-0136, GAP-0142 | Resolved as out of scope | Moved to `docs/GAP_ANALYSIS_RESOLVED.md` |
+| GAP-0140 | Open | Declared `src/tls13/handshake_state.zig:62`; read at `src/tls13/context.zig:1538`, `:1546`, `:2581`; never assigned |
+| GAP-0141 | Open | `src/quic_transport_params.zig:111-112`; no caller |
+| GAP-0137 | Open only through GAP-0141 | |
+| HIGH-006 (#37) | Closed, but not by the 2026-01-30 change | See the correction in that section |
 
 ### Cycle 9 / Phase 4 Net Delta (2026-04-27 gap-issue-tracker sync)
 
@@ -47,7 +63,7 @@ Per-domain tracker conflict resolution: dup-ext family follows the SEC-082/GAP-0
 
 **Closed: 136 findings** - Cycle 9 / Phase 4 gap-issue-tracker sync (2026-04-27) moved GAP-0106 (bench 0.16 API drift — bench harness rebuilt; CI exercise delegated to PERF-236), GAP-0110 (10-level EE nesting — subsumed by engine deletion + flat per-ext dispatch in `src/tls13/messages/encrypted_extensions.zig`), and GAP-0135 (KeyUpdate budget limit — rate-limit budget confirmed present and enforced; `context.zig:3304-3308` increments `peer_key_updates_seen` and returns `HandshakeError.TooManyKeyUpdates` past `config.max_peer_key_updates`, landed in commit `b2e58ac`) to the resolved ledger. Cycle 8 / Phase 22 (2026-04-27) closed GAP-0131 (commit 14b73a6), GAP-0138 (commit aa9254b + 8a7f394), GAP-0139 (commit aabbb74). Cycle 3 / Phase 15 (2026-04-20) closed GAP-0104 (delivered via PERF-209 allocator swap, commit 24a275c). Cycle 2 / Phase 14 (2026-04-20) closed 9 additional GAPs: GAP-0098 (subsumed by GAP-0122, ledger aligned 46a3419), GAP-0102 (delivered via PERF-207), GAP-0103 (delivered via PERF-208), GAP-0105 (delivered via PERF-035 + PERF-211 Won't-Do), GAP-0109 (scoped-down intra-file RSA-PSS dedup, commit 92f8f96), and the four new ledger-only doc-hygiene items GAP-0127/0128/0129/0130 (commits 4bef6d4, 118c3a1, 54ebf35, 301729d). Phase 13 (2026-04-19) previously closed 16 GAPs; Engine deletion (commit 4ae8ac7) remains the keystone change (-2283 LOC net).
 **Won't Do: 7 findings** - GAP-0072 (forbidden by RFC 9001), GAP-0075 (blocked by Zig stdlib), GAP-0076 (by design; OCSP stapling is the chosen alternative), GAP-0077 (will resolve via Engine deprecation), GAP-0092 (issue tracker maintenance, tracked by Issue #133), GAP-0099 (issue tracker maintenance, separate from code), GAP-0093 (2 skipped tests require stdlib features not yet available)
-**Open: 5 findings** - GAP-0132 (Medium, server NewSessionTicket build path + on_session_ticket callback), GAP-0136 (Low Wishlist, RFC 9001 §5.5 Retry integrity scope decision), GAP-0140 (Low, `HandshakePhase.post_handshake` declared+read but never assigned — #304), GAP-0141 (Low, dead `encodeVarint`/`decodeVarint` re-exports — #305, sub-of GAP-0137), GAP-0142 (Low Wishlist, RFC 9001 §5.4 Header Protection scope decision — #342), plus ledger-only GAP-0137 (scope-reduced; tracked via cross-ref::GAP-0141). GAP-0109 cross-file RSA-PSS canonicalization fully closed in Cycle 4 (2026-04-20) via `sig.rsaPssVerifyGeneric` shared core + differential fuzz harness.
+**Open: 3 findings** - GAP-0137 (Low, open only through GAP-0141), GAP-0140 (Low, `HandshakePhase.post_handshake` declared+read but never assigned — #304), GAP-0141 (Low, dead `encodeVarint`/`decodeVarint` re-exports — #305)
 
 ### Cycle 3 / Phase 15 Gap Closure Run (2026-04-20)
 
@@ -493,7 +509,7 @@ All 11 remaining open issues from the third review have been implemented:
 
 | Rank | Severity | RiskScore | Finding | Component | CWE/OWASP | Evidence (file:line) | GitLab Issue | Fix Summary | Owner | SLA/Due | Status |
 |------|----------|-----------|---------|-----------|-----------|----------------------|--------------|------------|-------|---------|--------|
-| 1 | High | 48 | Unauthenticated server accepted when Certificate/CertificateVerify omitted | src/tls13/context.zig | CWE-287 | src/tls13/context.zig:2250 | [#37](https://gitlab.com/devnw/zig/tls/-/issues/37) | Tracks PSK selection; enforces cert/CV unless PSK-only; returns MissingCertificate error | Claude | 2026-01-30 | Closed |
+| 1 | High | 48 | Unauthenticated server accepted when Certificate/CertificateVerify omitted | src/tls13/context.zig | CWE-287 | src/tls13/context.zig:2250 | [#37](https://gitlab.com/devnw/zig/tls/-/issues/37) | Tracks PSK selection; enforces cert/CV unless PSK-only; returns MissingCertificate error. Server side only; the client side was fixed in 0.1.32 | Claude | 2026-12-22 | Closed |
 | 2 | High | 48 | Context ignores require_ocsp / OCSP stapling | src/tls13/context.zig | CWE-295 | src/tls13/context.zig:3000 | [#38](https://gitlab.com/devnw/zig/tls/-/issues/38) | Enforces require_ocsp; validates stapled OCSP responses; added error types | Claude | 2026-01-30 | Closed |
 | 3 | Medium | 36 | CertificateVerify algorithm policy not enforced | src/tls13/context.zig | CWE-327 | src/tls13/context.zig:2978 | [#41](https://gitlab.com/devnw/zig/tls/-/issues/41) | Validates algorithm against config.supported_signature_schemes before verification | Claude | 2026-01-30 | Closed |
 | 4 | Medium | 36 | PSK ticket age ignored (no obfuscated_ticket_age validation) | src/tls13/context.zig | CWE-294 | src/tls13/context.zig:2065 | [#43](https://gitlab.com/devnw/zig/tls/-/issues/43) | Added basic sanity check; documented callback responsibility for full validation | Claude | 2026-01-30 | Closed |
@@ -1109,23 +1125,6 @@ All 11 remaining open issues from the third review have been implemented:
 - **Labels:** `gap`, `rfc::8446`, `type::security`, `priority::medium`, `component::key-update`, `cwe::400`, `cross-ref::SEC-082`
 - **Created:** 2026-04-21
 
-### GAP-0136: Retry integrity (RFC 9001 §5.5) — document scope decision [OPEN / WISHLIST]
-
-- **Issue:** [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274)
-- **Category:** Feature
-- **Severity:** Low (Wishlist)
-- **Status:** Open (2026-04-21; evidence reconfirmed 2026-04-27 — Phase 4 gap-issue-tracker sync) — `status::wishlist`
-- **Requirement source:** RFC 9001 §5.5; `tests/rfc9001/section_5_5_retry_integrity.zig:17-20`; `docs/RFC_COVERAGE.md:53`.
-- **Current state (evidence — reconfirmed 2026-04-27):**
-  - `tests/rfc9001/section_5_5_retry_integrity.zig:17-20` — stub with "not implemented" comment still in place.
-  - `grep -rn 'retry_aead\|retry_integrity\|computeRetryTag' src/` → 0 matches; no helper in `src/`.
-- **Why this is a gap:** Scope ambiguity — Retry tag derivation uses TLS primitives (AEAD_AES_128_GCM + fixed key) but is typically the transport layer's responsibility.
-- **Impact/Risk:** Users expecting complete RFC 9001 coverage may be surprised; downstream QUIC transport must implement externally.
-- **Recommended fix:** Either (A) implement `src/record/retry.zig` with compute/verify helpers + test, or (B) formally mark out-of-scope in RFC_COVERAGE.md and ARCHITECTURE.md.
-- **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark out-of-scope with rationale. Either closes this issue.
-- **Labels:** `gap`, `rfc::9001`, `type::feature`, `priority::low`, `status::wishlist`, `component::record`
-- **Created:** 2026-04-21
-
 ### GAP-0138: Handshake errors do not queue fatal alerts [CLOSED]
 
 - **Issue:** [#302](https://gitlab.com/devnw/zig/tls/-/issues/302)
@@ -1218,26 +1217,6 @@ All 11 remaining open issues from the third review have been implemented:
 - **Created:** 2026-05-02
 - **Resolved:** 2026-05-02
 
-### GAP-0142: RFC 9001 §5.4 Header Protection — formal scope decision missing [OPEN / WISHLIST]
-
-- **Issue:** [#342](https://gitlab.com/devnw/zig/tls/-/work_items/342)
-- **Category:** Docs
-- **Severity:** Low
-- **Risk Score:** 4
-- **Status:** Open (2026-04-27) — `status::wishlist`
-- **Requirement source:** RFC 9001 §5.4; `docs/RFC_COVERAGE.md:52` (`[ ]` Impl with no rationale); `tests/rfc9001/section_5_4_header_protection.zig:5-15` (file-header rationale only — TLS-crypto vs QUIC-transport boundary).
-- **Current state (evidence):**
-  - `docs/RFC_COVERAGE.md:52` — `[ ]` Impl flag with no rationale row.
-  - `src/key_schedule.zig:725-744` — only the HP key derivation (`deriveKeyIvHp` / `deriveKeyIvHpV2`) is implemented; no wire-application code.
-  - `grep -rn 'applyHeaderProtection\|unprotectHeader' src/` → 0 hits (the test stub itself names these as gated APIs).
-  - `tests/rfc9001/section_5_4_header_protection.zig:5-15` — explicit out-of-scope rationale: "Header protection is NOT implemented in this crate — the project scope is the TLS 1.3 key-schedule layer that feeds a separate QUIC implementation".
-- **Why this is a gap:** Same shape as GAP-0136 (Retry integrity, §5.5) — a §5.4 row that is `[ ]` with no formally-recorded scope decision, despite the in-file comment already stating the boundary. The matrix and ARCHITECTURE.md should make this explicit.
-- **Impact/Risk:** Docs/scope clarity; downstream readers are surprised. No security impact.
-- **Recommended fix:** Either (A) implement HP wire-application (`record/header_protection.zig`) + tests, or (B) add an explicit out-of-scope row to `docs/RFC_COVERAGE.md` and a corresponding subsystem-boundary note to `docs/ARCHITECTURE.md` (HP belongs to the QUIC layer per the file-header comment in `tests/rfc9001/section_5_4_header_protection.zig:5-15`).
-- **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark §5.4 out-of-scope with rationale. Either closes this issue.
-- **Labels:** `gap`, `rfc::9001`, `severity::low`, `priority::low`, `type::docs`, `status::wishlist`
-- **Created:** 2026-04-27
-
 ### GAP-0140: HandshakePhase.post_handshake declared and read but never assigned [OPEN]
 
 - **Issue:** [#304](https://gitlab.com/devnw/zig/tls/-/work_items/304)
@@ -1248,7 +1227,7 @@ All 11 remaining open issues from the third review have been implemented:
 - **Requirement source:** Internal state-machine consistency: declared-and-read-but-never-written is an invariant violation. Cross-ref QUAL-303 (dead-code policy).
 - **Current state (evidence):**
   - `src/tls13/handshake_state.zig:62` — `pub const HandshakePhase = enum { ..., post_handshake };` (variant declared).
-  - `src/tls13/context.zig:1268`, `:1276`, `:2305` — three readers branching on `.post_handshake`.
+  - `src/tls13/context.zig:1538`, `:1546`, `:2581` — three readers branching on `.post_handshake`.
   - `grep -rn '= \.post_handshake' src/ tests/` → 0 hits (zero writers).
 - **Why this is a gap:** `post_handshake` is unreachable as a phase value; the readers are dead code or rely on a transition that has never been wired.
 - **Impact/Risk:** Low — invariant defect, not a wire-observable correctness defect. Risks future confusion or subtle logic divergence.
@@ -1906,6 +1885,12 @@ if (self.config.server_cert_der) |cert_der| {
 ```
 
 **Impact:** Prevents unauthenticated server connections per RFC 8446.
+
+**Correction (2026-12-22):** The change above only stops our own server from
+sending a flight without a certificate or PSK. It did not make a client reject
+such a flight, so the finding was marked closed too early. The client-side check
+landed in 0.1.32 (`src/tls13/context/peer_flight.zig`); see "Security" under
+0.1.32 in `CHANGELOG.md`.
 
 ---
 
