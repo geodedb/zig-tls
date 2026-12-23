@@ -38,6 +38,8 @@ fn expectValuesRejected(id: u8, values: []const []const u8) !void {
 
 test "RFC 5280 §4.2.1.3: malformed keyUsage rejects the certificate" {
     try expectValuesRejected(0x0F, &.{ "\x04\x01\x80", "\x03\x00", "\x03\x05\x00", "\x03\x02\x08\x80", "\x03\x02\x07\x80\x00" });
+    // Bits set in the padding (X.690 §11.2.1); 84 would read as keyCertSign.
+    try expectValuesRejected(0x0F, &.{ "\x03\x02\x07\x84", "\x03\x02\x01\x07", "\x03\x01\x07" });
 }
 
 test "RFC 5280 §4.2.1.3: a CA with malformed keyUsage cannot issue" {

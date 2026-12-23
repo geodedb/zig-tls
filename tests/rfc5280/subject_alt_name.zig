@@ -73,3 +73,27 @@ test "RFC 6125 §6.4.4: the CN is ignored when the certificate has a SAN" {
     try std.testing.expectError(error.NameMismatch, checkLeaf(a, "h.test", &.{uri}, "h.test"));
     try checkLeaf(a, "h.test", &.{}, "h.test");
 }
+
+test "RFC 6066 §3: a trailing dot of the server name is ignored" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "x.example.com", "*.example.com" }) |san| {
+        try checkLeaf(a, "leaf", &.{try b.dns(a, san)}, "x.example.com.");
+        try std.testing.expectError(error.NameMismatch, checkLeaf(a, "leaf", &.{try b.dns(a, san)}, "x.example.com.."));
+    }
+    try checkLeaf(a, "x.example.com", &.{}, "x.example.com.");
+    try checkLeaf(a, "leaf", &.{try b.ip(a, &.{ 192, 0, 2, 1 })}, "192.0.2.1.");
+    try std.testing.expectError(error.NameMismatch, checkLeaf(a, "leaf", &.{try b.dns(a, ".")}, "."));
+}
+
+test "RFC 5280 §4.2.1.6: a dNSName with a trailing dot identifies no server" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "x.example.com.", "*.example.com." }) |san| {
+        for ([_][]const u8{ "x.example.com", "x.example.com.", "x.example.com.." }) |host| {
+            try std.testing.expectError(error.NameMismatch, checkLeaf(a, "leaf", &.{try b.dns(a, san)}, host));
+        }
+    }
+}
