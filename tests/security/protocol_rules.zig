@@ -153,6 +153,40 @@ test "alert: only TLS records carry it, never a CRYPTO stream" {
     };
 }
 
+test "alert: the first one is final" {
+    const Ending = enum { failure, close_notify, peer };
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| for ([_]Ending{ .failure, .close_notify, .peer }) |ending| {
+        errdefer std.debug.print("{t} {t}\n", .{ mode, ending });
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = clientConfig();
+        config.transport_mode = mode;
+        var client = try Context.init(config, .{});
+        defer client.deinit();
+        try runClient(arena, &client, .complete);
+        _ = try poll(arena, &client, .Handshake);
+        const first: ?Description, const bytes: []const u8 = switch (ending) {
+            .failure => .{ .unexpected_message, &.{ 2, 10 } },
+            .close_notify => .{ .close_notify, &.{ 1, 0 } },
+            .peer => .{ null, &.{} },
+        };
+        switch (ending) {
+            .failure => try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Application, &.{ 1, 0, 0, 0 })),
+            .close_notify => try client.sendCloseNotify(),
+            .peer => try testing.expectError(error.PeerFatalAlert, client.deliverAlert(.Application, &.{ 2, 40 })),
+        }
+        // What an application may do on its way out.
+        try client.sendCloseNotify();
+        try client.sendFatalAlert(.internal_error);
+        try client.sendCloseNotify();
+        try testing.expectEqual(first, client.sentAlert());
+        try testing.expectEqualSlices(u8, if (mode == .quic) &.{} else bytes, try poll(arena, &client, .Application));
+        // A fatal alert wipes the secrets, also after an orderly close.
+        try testing.expect(!client.secrets.slot(.Application, .send).valid);
+    };
+}
+
 test "alert: one from the peer is not ours" {
     var client = try Context.init(clientConfig(), .{});
     defer client.deinit();
@@ -221,6 +255,7 @@ test "alert: a server that refuses the second ClientHello answers at Initial" {
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
+    client.quic_transport_parameters = null;
     try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true }));
     _ = try client.absorbRetry(try poll(arena, &server, .Initial));
     try testing.expectError(error.InvalidCookie, server.processCrypto(.Initial, try client.clientHello(.{ .cookie = "forged" })));
@@ -565,6 +600,7 @@ test "key share: a server never uses a P-256 share, compressed or not" {
         defer server.deinit();
         var client = try hostile.Client.init(arena);
         defer client.deinit();
+        client.quic_transport_parameters = null;
         try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true, .wrong_share = share }));
         try testing.expect(server.hrr_sent);
         try testing.expect(!server.secrets.slot(.Handshake, .send).valid);
