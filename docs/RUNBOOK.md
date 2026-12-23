@@ -138,15 +138,26 @@ insufficient because:
 
 The backend must keep each entry for at least 30 seconds
 (`zero_rtt.replay_period_ms`; more if the servers' clocks differ), and report an
-error instead of evicting one earlier or after losing its data.
+error instead of evicting one earlier.
+
+0-RTT must be refused on **all** servers for another 30 seconds
+
+- after the backend was started, lost its data or failed over to a replica, and
+- after any server got an error from it or no answer. That server cannot know
+  whether the ClientHello was recorded, and its client sends the data again in
+  1-RTT.
+
+A plain `SET NX` does neither. The Redis example in `src/zero_rtt.zig`
+(`PersistentAntiReplayStore`) does both with a script. It needs
+`maxmemory-policy noeviction` and one primary for all servers. A server that
+starts also causes such a pause, so 0-RTT pauses during a rolling restart.
 
 A server that is one process can use `zero_rtt.AntiReplayStore(N)`. It refuses
 0-RTT for the first 30 seconds after a start, and whenever N hellos have arrived
 within 30 seconds, so clients then see 1-RTT handshakes. That is not a fault. Do
 not use `AntiReplayWindow` for this: it forgets by count, not by age.
 
-Reference implementations sketched in `src/zero_rtt.zig` doc comments
-(Redis example). The library treats backend errors fail-closed: on any
+The library treats backend errors fail-closed: on any
 backend failure 0-RTT is rejected and the handshake falls back to
 1-RTT.
 
