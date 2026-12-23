@@ -575,3 +575,23 @@ test "findSctList - corrupt responses give an error or a list, never a crash" {
     short[std.mem.indexOf(u8, &short, list).? - 1] -= 1;
     try testing.expectError(error.MalformedResponse, ocsp.findSctList(&short, &leaf, now));
 }
+
+// ============================================================================
+// Unusual contents (gen_revocation_cases.py)
+// ============================================================================
+
+/// Validate rv_<name> for the certificate rv_<leaf_name>.
+fn validateCase(comptime name: []const u8, comptime leaf_name: []const u8) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/rv_" ++ leaf_name ++ ".der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, @embedFile("test_certs/rv_ca.der"));
+    defer ca.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    return ocsp.validateStapledResponse(a, @embedFile("test_certs/rv_" ++ name ++ ".der"), &leaf, leaf_der, .{ .cert = &ca }, now);
+}
+
+test "validateStapledResponse - responder certificate must name the issuer" {
+    try testing.expectError(error.ResponderSignatureInvalid, validateCase("wrongname", "leaf"));
+}
