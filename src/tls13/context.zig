@@ -1784,10 +1784,10 @@ pub const Context = struct {
             try self.allocator.dupe(u8, cr_parsed.context)
         else
             null;
-        errdefer if (new_ctx) |ctx_buf| self.allocator.free(ctx_buf);
         if (self.client_cert_request_context) |old| {
             self.allocator.free(old);
         }
+        // From here on deinit frees it, also if a later step fails.
         self.client_cert_request_context = new_ctx;
 
         self.client_cert_requested = true;
