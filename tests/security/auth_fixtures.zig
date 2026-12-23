@@ -18,7 +18,14 @@ pub fn lookupTicket(_: *Context, identity: []const u8) ?[]const u8 {
     return if (std.mem.eql(u8, identity, ticket)) &psk else null;
 }
 
-pub const early_data_callbacks: tls13.Callbacks = .{ .on_ticket_lookup = lookupTicket };
+/// A fresh ticket from a connection like the ones the fixtures set up.
+pub const fresh_ticket: tls13.TicketInfo = .{ .cipher_suite = .TLS_AES_128_GCM_SHA256, .age_add = 0, .age_ms = 0 };
+
+pub fn describeTicket(_: *Context, _: []const u8) ?tls13.TicketInfo {
+    return fresh_ticket;
+}
+
+pub const early_data_callbacks: tls13.Callbacks = .{ .on_ticket_lookup = lookupTicket, .on_ticket_info = describeTicket };
 
 const StoreInterface = @typeInfo(@FieldType(tls13.Config, "persistent_anti_replay_store")).optional.child;
 

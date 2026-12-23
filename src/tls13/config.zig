@@ -171,7 +171,8 @@ pub const Config = struct {
     ///
     /// **Requires:**
     /// - PSK resumption with compatible cipher suite (resumption_psk on client)
-    /// - Anti-replay protection (zero_rtt.zig)
+    /// - `persistent_anti_replay_store` and `Callbacks.on_ticket_info`;
+    ///   without either, 0-RTT is refused in favour of 1-RTT
     /// - Application-level replay safety
     /// - `zero_rtt_limits` should be configured to bound early data volume
     ///
@@ -205,11 +206,11 @@ pub const Config = struct {
     /// error (BackendUnavailable / BackendError) is treated fail-closed —
     /// the 0-RTT attempt is rejected and the handshake falls back to 1-RTT.
     ///
-    /// When null, 0-RTT replay protection is limited to the per-Context
-    /// in-memory `AntiReplayWindow` (default 64 entries), which does NOT
-    /// defend against cross-connection replay or server restart. Single-
-    /// server deployments may accept this trade-off; multi-server / load-
-    /// balanced deployments MUST configure a persistent backend.
+    /// When null, 0-RTT is refused and every handshake is 1-RTT: the per-
+    /// Context `AntiReplayWindow` does not outlive the connection, so it would
+    /// accept every replay (RFC 8446 §8). A single-process server may back the
+    /// store with one shared `AntiReplayWindowSized`; servers that share
+    /// tickets MUST share the store.
     ///
     /// See `src/zero_rtt.zig:PersistentAntiReplayStore` for the interface
     /// and an example Redis implementation in the doc comments.
@@ -546,6 +547,15 @@ pub const Config = struct {
     ///
     /// **Default:** 0 (no obfuscated ticket age).
     resumption_ticket_age_add: u32 = 0,
+
+    /// Milliseconds since the NewSessionTicket was received (RFC 8446 §4.2.11.1).
+    /// A server compares it with its own clock and refuses 0-RTT if they
+    /// disagree, so set it when `enable_early_data` is on.
+    ///
+    /// **Role:** Client only.
+    ///
+    /// **Default:** 0.
+    resumption_ticket_age_ms: u32 = 0,
 
     /// Maximum number of inbound KeyUpdate messages accepted per connection.
     /// Defends against CPU exhaustion (CWE-400) from rapid key rotation (GAP-0135).
