@@ -18,6 +18,8 @@ pub const client_cert = @embedFile("test_certs/client_cert.der");
 // Self-signed single-cert fixtures.
 pub const ed25519 = @embedFile("test_certs/ed25519_cert.der");
 pub const p256 = @embedFile("test_certs/p256_cert.der");
+/// The key of `p256`, as ECPrivateKey (SEC1).
+pub const p256_key = @embedFile("test_certs/p256_key.der");
 pub const p384 = @embedFile("test_certs/p384_cert.der");
 pub const rsa2048 = @embedFile("test_certs/rsa2048_cert.der");
 pub const expired = @embedFile("test_certs/expired_cert.der");

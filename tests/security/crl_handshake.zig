@@ -88,19 +88,19 @@ test "crls_der: no usable CRL ends the handshake" {
 }
 
 test "SEC-161: CRLs are checked only for a peer that has the certificate's key" {
-    // The scalar of the leaf's key with one bit changed.
-    var other_key = certs.crl_hs_leaf_key.*;
-    const scalar = std.mem.indexOf(u8, &other_key, &.{ 0x04, 0x20 }).? + 2;
-    other_key[scalar + 31] ^= 1;
+    // A valid P-256 key, but not of this certificate. A changed copy of the leaf's
+    // would not do: the FIPS provider refuses to sign with a key whose halves
+    // do not match.
+    const other_key = certs.p256_key;
 
     var client = clientConfig();
     client.crls_der = &.{certs.crl_hs_revoked};
     var server = serverConfig();
-    server.server_key_der = &other_key;
+    server.server_key_der = other_key;
     try testing.expectError(error.InvalidSignature, handshake(client, server));
 
     client = clientConfig();
-    client.client_key_der = &other_key;
+    client.client_key_der = other_key;
     server = serverConfig();
     server.request_client_cert = true;
     server.trusted_ca_der = &.{certs.crl_hs_ca};
