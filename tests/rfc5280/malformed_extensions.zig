@@ -130,7 +130,7 @@ test "RFC 5280 §4.2: valid but unusual extension encodings are accepted" {
     defer cert.deinit(alloc);
     try std.testing.expect(!cert.basic.?.ca);
     try std.testing.expectEqual(@as(u16, 0x8000), cert.ku.?.bits);
-    try std.testing.expect(cert.san == null);
+    try std.testing.expectEqual(@as(usize, 0), cert.san.?.dns.len + cert.san.?.ip.len);
 }
 
 test "RFC 5280 §4.1: malformed Extension entries reject the certificate" {

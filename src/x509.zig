@@ -815,8 +815,10 @@ fn countFromInteger(content: []const u8) !u32 {
 /// Extracts dNSName entries (GeneralName choice [2]) from the SAN extension.
 /// RFC 5280 §4.2.1.6
 /// Keeps every entry: public CAs issue certificates with a hundred names and
-/// more, so a cap would refuse valid servers (SEC-101).
-fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
+/// more, so a cap would refuse valid servers (SEC-101). A SAN with neither DNS
+/// names nor addresses yields empty lists, not null: its presence alone rules
+/// out the CN fallback (RFC 6125 §6.4.4).
+fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !SubjectAltName {
     var outer = asn1.Decoder.init(inner);
     var names = asn1.Decoder.init(try outer.readSequence());
     var dns = std.ArrayList([]const u8).empty;
@@ -837,7 +839,6 @@ fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
             else => {},
         }
     }
-    if (dns.items.len == 0 and ip.items.len == 0) return null;
     const dns_owned = try dns.toOwnedSlice(alloc);
     errdefer alloc.free(dns_owned);
     return .{ .dns = dns_owned, .ip = try ip.toOwnedSlice(alloc) };
