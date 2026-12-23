@@ -13,6 +13,7 @@ Legend:
 - `[x]` -- implemented and covered by at least one `tests/rfc*/` case
 - `[p]` -- partially implemented or partially tested (see notes)
 - `[ ]` -- gap: either unimplemented or untested
+- `n/a` -- out of scope for this library (rationale below)
 
 ## RFC 8446 -- TLS 1.3
 
@@ -25,15 +26,15 @@ Legend:
 | 4.2.4   | CertificateAuthorities extension         | [x]  | [p]  |
 | 4.2.7   | SupportedGroups extension                | [x]  | [x]  |
 | 4.2.8   | KeyShare extension                       | [x]  | [x]  |
-| 4.2.9   | PreSharedKey extension                   | [x]  | [p]  |
+| 4.2.9   | PSK exchange modes                       | [x]  | [p]  |
 | 4.2.10  | EarlyData extension                      | [x]  | [x]  |
-| 4.2.11  | PSK exchange modes                       | [x]  | [p]  |
+| 4.2.11  | PreSharedKey extension                   | [x]  | [p]  |
 | 4.3.1   | EncryptedExtensions                      | [x]  | [x]  |
 | 4.3.2   | CertificateRequest (mTLS)                | [x]  | [x]  |
 | 4.4.2   | Certificate                              | [x]  | [x]  |
 | 4.4.3   | CertificateVerify                        | [x]  | [x]  |
 | 4.4.4   | Finished                                 | [x]  | [x]  |
-| 4.6.1   | NewSessionTicket                         | [ ]  | [p]  |
+| 4.6.1   | NewSessionTicket                         | [p]  | [p]  |
 | 4.6.3   | KeyUpdate                                | [x]  | [x]  |
 | 5       | Record layer                             | [x]  | [x]  |
 | 6       | Alert protocol                           | [x]  | [x]  |
@@ -49,8 +50,8 @@ Legend:
 | 5.1     | Packet protection keys                   | [x]  | [x]  |
 | 5.2     | Initial secrets                          | [x]  | [x]  |
 | 5.3     | AEAD usage                               | [x]  | [x]  |
-| 5.4     | Header protection                        | [ ]  | [p]  |
-| 5.5     | Retry integrity                          | [ ]  | [p]  |
+| 5.4     | Header protection                        | n/a  | n/a  |
+| 5.5     | Retry integrity                          | n/a  | n/a  |
 | 6       | Key updates                              | [x]  | [x]  |
 | 9       | Version negotiation                      | [x]  | [x]  |
 
@@ -64,8 +65,16 @@ Legend:
 | 4.2.1.9 | BasicConstraints extension               | [x]  | [x]  |
 | 4.2.1.10| NameConstraints extension                | [x]  | [x]  |
 | 4.2.1.12| ExtKeyUsage extension                    | [x]  | [x]  |
-| 5       | CRL processing                           | [ ]  | [p]  |
+| 5       | CRL processing                           | [p]  | [p]  |
 | 6       | Certification path validation            | [x]  | [x]  |
+
+Notes on `[p]` rows:
+
+- **RFC 8446 §4.6.1:** `src/tls13/messages.zig` builds and parses the message,
+  and a client delivers it through `on_session_ticket`. A server `Context` does
+  not send tickets itself; the application builds and sends them.
+- **RFC 5280 §5:** `src/crl.zig` is a standalone module to parse a CRL, verify
+  its signature and look up a serial number.
 
 ## Follow-up
 
@@ -117,11 +126,17 @@ for:
 | RSA PKCS#1 v1.5 SHA-256/384/512 | [x] (NEWGAP-01) | [ ] by design | Cert sigs only; RFC 8446 §4.2.3 bans PKCS#1 v1.5 for the CertificateVerify handshake message, which is still rejected. |
 | ECDSA P-521 / SHA-512 | [ ] out-of-scope | [ ] out-of-scope | NEWGAP-02: no constant-time P-521 primitive in the Zig 0.16 stdlib (`std.crypto` ships P-256/P-384 only). The enum value exists to parse legacy advertisements; it is not advertised by default (`Config.supported_signature_schemes` defaults to `[ed25519]`) and is rejected fail-closed (`error.UnsupportedSignatureScheme` in `sig.zig`; `verifyCertSig` returns `false`). |
 
-Open scope-decision items for `[ ]` rows:
+## Out of scope: RFC 9001 §5.4 and §5.5
 
-- **RFC 9001 §5.4 (Header protection)** — GAP-0142 (#342): formal
-  scope decision missing. Either implement HP wire-application or
-  mark out-of-scope in this matrix and `docs/ARCHITECTURE.md` per the
-  rationale already in `tests/rfc9001/section_5_4_header_protection.zig:5-15`.
-- **RFC 9001 §5.5 (Retry integrity)** — GAP-0136 (#274): same shape;
-  wishlist.
+Decided 2026-12-22 (GAP-0142, GAP-0136). Both belong to the QUIC transport.
+
+- **§5.4 (Header protection):** the library derives the header protection key
+  (`key_schedule.deriveKeyIvHp`). The mask is computed from a sample of the
+  protected packet and applied to its first byte and packet number, which only
+  the transport has.
+- **§5.5 (Retry integrity):** the tag is AES-128-GCM over a Retry
+  pseudo-packet, with a key and nonce fixed by the RFC. It uses no TLS state.
+
+The files `tests/rfc9001/section_5_4_header_protection.zig` and
+`tests/rfc9001/section_5_5_retry_integrity.zig` are placeholders that say so;
+they test nothing. See also "Scope" in `docs/ARCHITECTURE.md`.
