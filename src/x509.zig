@@ -2864,12 +2864,12 @@ fn validateSignatureChain(
         i -= 1;
         const cert = &certs[i];
         const issuer = if (i + 1 < certs.len) &certs[i + 1] else cert; // root self-signed
+        if (!verifySignedData(issuer.spki, cert.tbs, cert.sig_algo, cert.sig_value, alloc)) return error.BadSignature;
         // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
         // last certificate is the trust anchor and has no issuer in the path.
         if (issuer != cert and !namesMatch(cert.issuer_der, issuer.subject_der)) {
             return error.IssuerNameMismatch;
         }
-        if (!verifySignedData(issuer.spki, cert.tbs, cert.sig_algo, cert.sig_value, alloc)) return error.BadSignature;
     }
 }
 
