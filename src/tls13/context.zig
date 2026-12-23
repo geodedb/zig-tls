@@ -2813,6 +2813,17 @@ pub const Context = struct {
         try self.emitClientHello(rnd, &client_share, null, false);
     }
 
+    /// Whether the client asks for a staple. `trusted_ct_logs` also reads the
+    /// SCTs inside the OCSP response.
+    fn requestsOcsp(self: *const Context) bool {
+        return self.config.require_ocsp or self.config.trusted_ct_logs != null;
+    }
+
+    /// Whether the client asks for SCTs in the TLS extension.
+    fn requestsScts(self: *const Context) bool {
+        return self.config.require_scts or self.config.trusted_ct_logs != null or self.config.on_sct_list != null;
+    }
+
     fn emitClientHello(self: *Context, rnd: [32]u8, client_share: []const u8, cookie: ?[]const u8, retry: bool) !void {
         // Determine PSK parameters
         const has_resumption_psk = self.config.resumption_psk != null;
@@ -2854,6 +2865,8 @@ pub const Context = struct {
             // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
             .server_name = self.config.server_name,
             .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
+            .request_ocsp = self.requestsOcsp(),
+            .request_scts = self.requestsScts(),
             .cookie = cookie,
             .include_early_data = offers_early_data,
             .include_psk = has_any_psk,
@@ -3436,6 +3449,17 @@ pub const Context = struct {
         return true; // Key update was triggered
     }
 
+    /// RFC 8446 §4.2: refuse a staple or SCT list, on any certificate of a
+    /// Certificate message, that this endpoint did not ask for.
+    fn refuseUnsolicited(self: *Context, body: []const u8, asked: struct { ocsp: bool, scts: bool }) !void {
+        const parsed = try tls13_full.parseCertificate(self.allocator, body);
+        defer self.allocator.free(parsed.entries);
+        for (parsed.entries) |entry| {
+            if (entry.ocsp_response != null and !asked.ocsp) return HandshakeError.UnsolicitedExtension;
+            if (entry.sct_list != null and !asked.scts) return HandshakeError.UnsolicitedExtension;
+        }
+    }
+
     /// RFC 8446 §4.4.2: Parse and store server Certificate message.
     /// The certificate chain will be validated when CertificateVerify is processed.
     fn handleCertificate(self: *Context, body: []const u8) !void {
@@ -3445,6 +3469,7 @@ pub const Context = struct {
         if (try cert_handlers.certificateRequestContextLen(body) != 0) {
             return HandshakeError.IllegalCertificateRequestContext;
         }
+        try self.refuseUnsolicited(body, .{ .ocsp = self.requestsOcsp(), .scts = self.requestsScts() });
         // QUAL-317: delegate parsing to cert_handlers (pure module). Empty chain
         // is NOT allowed on the server-cert path (RFC 8446 §4.4.2) — the module
         // returns HandshakeError.EmptyCertificateChain for us.
@@ -3559,6 +3584,11 @@ pub const Context = struct {
             if (chain_parsed.issuer) |*iss| iss else null,
         );
 
+        // Must-staple (RFC 7633) binds a server only if we asked for a staple.
+        if (self.requestsOcsp() and self.peer_ocsp_response == null and ocsp.mustStaple(leaf_parsed)) {
+            return HandshakeError.MissingOcspResponse;
+        }
+
         // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
         try cert_handlers.checkCrls(
             self.allocator,
@@ -3618,6 +3648,8 @@ pub const Context = struct {
         if (try cert_handlers.certificateRequestContextLen(body) != 0) {
             return HandshakeError.IllegalCertificateRequestContext;
         }
+        // Our CertificateRequest never asks for a staple or SCTs.
+        try self.refuseUnsolicited(body, .{ .ocsp = false, .scts = false });
         // QUAL-317: delegate parsing to cert_handlers. Empty chain IS allowed
         // here per RFC 8446 §4.4.2 — the client signals "no cert" with an
         // empty Certificate, and handleClientCertificateVerify infers this
@@ -3640,9 +3672,7 @@ pub const Context = struct {
         self.freePeerCertChain();
         self.peer_cert_chain = storage.chain;
         self.peer_cert_chain_buf = storage.buf;
-        // Note: client-cert extensions (OCSP / SCT) are accepted but unused on
-        // server side — free the dupes here to mirror pre-refactor behaviour
-        // (the original inline code never stored them on the server path).
+        // Always null: a staple or SCT list was refused above.
         if (storage.ocsp_response) |o| self.allocator.free(o);
         if (storage.sct_list) |s| self.allocator.free(s);
         traceHandshake("Server: Received client Certificate with {} cert(s)\n", .{storage.chain.len});

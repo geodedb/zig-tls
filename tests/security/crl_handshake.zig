@@ -107,6 +107,8 @@ fn connect(case: Stapled) !void {
     config.server_name = case.host;
     config.trusted_ca_der = case.anchors;
     config.require_ocsp = case.require_ocsp;
+    // Asks for a staple without making it mandatory.
+    config.trusted_ct_logs = &.{};
     var client = try tls13.Context.init(config, .{});
     defer client.deinit();
     try client.startClientHandshake();

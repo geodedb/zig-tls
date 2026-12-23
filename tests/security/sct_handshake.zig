@@ -133,6 +133,7 @@ test "trusted_ct_logs: null leaves require_scts a presence check" {
     seen = null;
     try connect(config, .{ .tls = certs.sct_hs_forged });
     try testing.expectEqual(@as(?usize, 1), seen);
-    // SCTs in the OCSP response are not looked at.
+    // SCTs in the OCSP response are not looked at. require_ocsp asks for it.
+    config.require_ocsp = true;
     try testing.expectError(error.MissingSctList, connect(config, .{ .ocsp = certs.sct_hs_ocsp_good }));
 }
