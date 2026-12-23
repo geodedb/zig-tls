@@ -222,11 +222,10 @@ pub fn validateStapledResponse(
 
 /// Whether the certificate demands a staple (RFC 7633, "must-staple").
 ///
-/// Looks for the TLS feature extension without reading its contents, so any
-/// feature counts. That errs on the strict side.
+/// Any certificate with the TLS feature extension does, whichever features it
+/// lists. That errs on the strict side. `leaf` must come from `x509.parseCert`.
 pub fn mustStaple(leaf: *const x509.Certificate) bool {
-    const id_pe_tlsfeature = [_]u8{ 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
-    return std.mem.indexOf(u8, leaf.tbs, &id_pe_tlsfeature) != null;
+    return leaf.tls_feature;
 }
 
 /// The SCT list (RFC 6962 §3.3) that `response` carries for `leaf`, without
