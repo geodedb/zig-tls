@@ -90,6 +90,34 @@ test "ticket PSK: a client's covers the transcript up to its own Finished" {
     };
 }
 
+test "ticket: a malformed NewSessionTicket is a decoding error" {
+    // lifetime, age_add, nonce, ticket and extensions.
+    const good = [_]u8{ 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 0x55, 0, 0 };
+    const Case = struct { body: []const u8, err: ?anyerror };
+    for ([_]Case{
+        .{ .body = &good, .err = null },
+        .{ .body = &(good ++ [_]u8{0}), .err = error.TrailingBytes },
+        .{ .body = good[0..13], .err = error.TooShort },
+        .{ .body = good[0..4], .err = error.TooShort },
+        .{ .body = good[0..9] ++ &[_]u8{ 0, 0, 0, 0 }, .err = error.InvalidTicketLength },
+    }) |case| {
+        errdefer std.debug.print("{x}\n", .{case.body});
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var client = try Context.init(fixtures.clientConfig(), .{});
+        defer client.deinit();
+        try fixtures.runClient(arena, &client, .complete);
+        const result = client.processCrypto(.Application, try tls13.encodeHandshake(arena, .new_session_ticket, case.body));
+        const err = case.err orelse {
+            try result;
+            continue;
+        };
+        try testing.expectError(err, result);
+        try testing.expectEqual(50, @intFromEnum(client.sentAlert() orelse return error.TestNoAlert)); // decode_error
+    }
+}
+
 /// A server's ticket database and a client's session cache with one entry each,
 /// filled the way an application does it.
 const Session = struct {

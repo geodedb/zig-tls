@@ -1389,13 +1389,12 @@ fn verifyBinding(alg: SigAlg, spki: []const u8, signature: []const u8) !bool {
     return verifyCertificateVerify(alg, spki, signature, binding_context, &binding_hash, std.testing.allocator);
 }
 
-/// A mismatch may be reported as false or as an error, never as success.
+/// Both builds report a key that does not fit the scheme as a bad signature.
+/// Only a scheme that this build does not have at all is an error.
 fn expectRejected(alg: SigAlg, spki: []const u8, signature: []const u8) !void {
-    const ok = verifyBinding(alg, spki, signature) catch |err| {
-        try std.testing.expect(err != error.OutOfMemory);
-        return;
-    };
-    try std.testing.expect(!ok);
+    if (!cb.fips_enabled and isMlDsa(alg))
+        return std.testing.expectError(error.Unsupported, verifyBinding(alg, spki, signature));
+    try std.testing.expect(!try verifyBinding(alg, spki, signature));
 }
 
 fn EcFixture(comptime Curve: type, comptime Hash: type, comptime spki_prefix: []const u8) type {
@@ -1439,8 +1438,7 @@ test "CertificateVerify accepts a compressed EC key only in FIPS mode" {
     const point = p256.spki[p256_spki_prefix.len..];
     const prefix = hexFixture("3039301306072a8648ce3d020106082a8648ce3d030107032200");
     const spki = prefix ++ [_]u8{2 + (point[64] & 1)} ++ point[1..33].*;
-    const ok = verifyBinding(.ecdsa_secp256r1_sha256, &spki, p256.sig()) catch false;
-    try std.testing.expectEqual(cb.fips_enabled, ok);
+    try std.testing.expectEqual(cb.fips_enabled, try verifyBinding(.ecdsa_secp256r1_sha256, &spki, p256.sig()));
     // Issuer keys in a chain go through parseEcdsaSpki in both builds.
     try std.testing.expectError(error.InvalidEcPoint, parseEcdsaSpki(&spki, std.testing.allocator));
 }
@@ -1509,6 +1507,25 @@ test "CertificateVerify rejects an EC key nested in an ML-DSA public key" {
     try expectRejected(.ml_dsa_65, spki, p256.sig());
 }
 
+test "CertificateVerify rejects a malformed key and a curve it does not know" {
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    // P-521, and an algorithm identifier without a curve.
+    const p521 = hexFixture("3018301006072a8648ce3d020106052b810400230304000401ff");
+    const no_curve = hexFixture("3010300906072a8648ce3d020103030004ff");
+    for ([_]SigAlg{ .ed25519, .rsa_pss_sha256, .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 }) |alg| {
+        for ([_][]const u8{ "", "\x30", "\x30\x80", "\x04\x00", &p521, &no_curve, p256.spki[0..40], ed25519TestSpki()[0..43] }) |spki|
+            try expectRejected(alg, spki, p256.sig());
+    }
+}
+
+test "CertificateVerify reports a failed allocation as such" {
+    if (cb.fips_enabled) return error.SkipZigTest; // allocates nothing
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    const nothing = std.testing.failing_allocator;
+    try std.testing.expectError(error.OutOfMemory, verifyCertificateVerify(.ecdsa_secp256r1_sha256, &p256.spki, p256.sig(), binding_context, &binding_hash, nothing));
+    try std.testing.expectError(error.OutOfMemory, verifyCertificateVerify(.rsa_pss_sha256, &rsa_binding_spki, &rsa_binding_pss_sha256, binding_context, &binding_hash, nothing));
+}
+
 /// ML-DSA-65 SPKI whose key bytes start with `inner` and end in zeros.
 fn nestInMlDsa65Spki(inner: []const u8, out: []u8) ![]u8 {
     const key_len = 1952;
@@ -1573,7 +1590,62 @@ fn expectNoP256Key(der: []const u8) !void {
     if (P256Fixture.sign(der)) |signature| {
         std.testing.allocator.free(signature);
         return error.TestSignedWithAnotherKey;
-    } else |_| {}
+    } else |err| try std.testing.expectEqual(error.BadKey, err);
+}
+
+/// A DER value of up to 127 bytes.
+fn shortTlv(comptime tag: u8, comptime content: []const u8) []const u8 {
+    return &[_]u8{ tag, content.len } ++ content;
+}
+
+test "ECDSA P-256: a private key may carry what its format allows, in that order" {
+    const T = P256Fixture;
+    const head = "\x02\x01\x01\x04\x20" ++ T.scalar;
+    const params = "\xa0\x0a" ++ T.curve_oid;
+    const p384 = "\xa0\x07" ++ T.p384_oid;
+    const public = "\xa1\x05\x03\x03\x00\x04\x01";
+    const attributes = "\xa0\x02\x31\x00";
+
+    // ECPrivateKey ::= SEQUENCE { 1, scalar, [0] curve OPTIONAL, [1] public key OPTIONAL }
+    inline for (.{ public, params ++ public }) |rest|
+        try std.testing.expectEqualSlices(u8, &T.scalar, try ecPrivateScalar(curve_p256, shortTlv(0x30, head ++ rest)));
+    inline for (.{
+        public ++ params, // out of order
+        public ++ p384,
+        public ++ public,
+        params ++ params,
+        params ++ p384,
+        "\xa2\x02\x05\x00",
+        params ++ "\x05\x00",
+        params ++ public ++ "\x05\x00",
+        "\xa0\x0c" ++ T.curve_oid ++ "\x05\x00", // after the curve
+        "\xa0\x00",
+    }) |rest| {
+        try std.testing.expectError(error.BadKey, ecPrivateScalar(curve_p256, shortTlv(0x30, head ++ rest)));
+        try std.testing.expectError(error.BadKey, ecPrivateScalar(curve_p256, shortTlv(0x30, "\x02\x01\x00" ++ T.algorithm ++ shortTlv(0x04, shortTlv(0x30, head ++ rest)))));
+    }
+
+    // PrivateKeyInfo ::= SEQUENCE { version, algorithm, key, [0] attributes OPTIONAL,
+    // [1] public key OPTIONAL, which makes it version 1 }
+    const v0 = "\x02\x01\x00" ++ T.algorithm ++ "\x04\x27" ++ T.sec1;
+    const v1 = "\x02\x01\x01" ++ v0[3..];
+    inline for (.{ v0, v0 ++ attributes, v1, v1 ++ attributes, v1 ++ "\x81\x03\x00\x04\x01", v1 ++ attributes ++ public }) |info|
+        try std.testing.expectEqualSlices(u8, &T.scalar, try ecPrivateScalar(curve_p256, shortTlv(0x30, info)));
+    inline for (.{
+        v0 ++ public,
+        v0 ++ attributes ++ attributes,
+        v0 ++ "\x05\x00",
+        v0 ++ attributes ++ "\x05\x00",
+        v1 ++ public ++ attributes,
+        v1 ++ public ++ public,
+        v1 ++ public ++ "\x05\x00",
+    }) |info| try std.testing.expectError(error.BadKey, ecPrivateScalar(curve_p256, shortTlv(0x30, info)));
+}
+
+test "ECDSA P-256: a private key out of range is refused" {
+    const order = hexFixture("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    try expectNoP256Key("\x30\x25\x02\x01\x01\x04\x20" ++ [_]u8{0} ** 32);
+    try expectNoP256Key("\x30\x25\x02\x01\x01\x04\x20" ++ order);
 }
 
 test "ECDSA P-256: nothing else is taken for a private key" {
@@ -1604,13 +1676,13 @@ test "ECDSA P-384: a P-384 private key signs, a P-256 key does not" {
     const spki = ("\x30\x76" ++ algorithm ++ "\x03\x62\x00").* ++ pair.public_key.toUncompressedSec1();
 
     try std.testing.expectEqualSlices(u8, &scalar, try ecPrivateScalar(curve_p384, der));
-    try std.testing.expectError(error.UnexpectedAlgorithm, ecPrivateScalar(curve_p384, P256Fixture.pkcs8));
+    try std.testing.expectError(error.BadKey, ecPrivateScalar(curve_p384, P256Fixture.pkcs8));
     if (!cb.fips_enabled) return; // no P-384 signer
     const context = "TLS 1.3, client CertificateVerify";
     const signature = try signCertificateVerify(.ecdsa_secp384r1_sha384, der, context, &([_]u8{0xab} ** 32), std.testing.allocator);
     defer std.testing.allocator.free(signature);
     try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp384r1_sha384, &spki, signature, context, &([_]u8{0xab} ** 32), std.testing.allocator));
-    try std.testing.expectError(error.UnexpectedAlgorithm, signCertificateVerify(.ecdsa_secp384r1_sha384, P256Fixture.pkcs8, context, &([_]u8{0xab} ** 32), std.testing.allocator));
+    try std.testing.expectError(error.BadKey, signCertificateVerify(.ecdsa_secp384r1_sha384, P256Fixture.pkcs8, context, &([_]u8{0xab} ** 32), std.testing.allocator));
 }
 
 test "Ed25519: a PKCS#8 private key of version 0 or 1 is read, and nothing around it" {
@@ -1622,6 +1694,8 @@ test "Ed25519: a PKCS#8 private key of version 0 or 1 is read, and nothing aroun
 
     for ([_][]const u8{
         "\x30\x2e\x02\x01\x02" ++ ed25519_test_pkcs8[5..48], // version 2
+        "\x30\x30\x02\x01\x00" ++ ed25519_test_pkcs8[5..48] ++ "\x05\x00", // neither attributes nor a public key
+        "\x30\x51\x02\x01\x00" ++ v1[5..], // a public key needs version 1
         &(ed25519_test_pkcs8 ++ [_]u8{0}), // after the key
         "\x30\x2f\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x23\x04\x20" ++ seed ++ "\x00", // after the seed
         P256Fixture.pkcs8,
@@ -1631,5 +1705,5 @@ test "Ed25519: a PKCS#8 private key of version 0 or 1 is read, and nothing aroun
 }
 
 fn expectNoEd25519Key(der: []const u8) !void {
-    if (parsePkcs8Ed25519PrivateKey(der)) |_| return error.TestAcceptedAnotherKey else |_| {}
+    try std.testing.expectError(error.BadKey, parsePkcs8Ed25519PrivateKey(der));
 }
