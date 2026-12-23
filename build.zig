@@ -683,6 +683,19 @@ pub fn build(b: *std.Build) void {
             },
         },
         .{
+            // The client asks for staples and SCTs, and refuses them unasked.
+            .name = "status_request",
+            .source = "tests/security/status_request.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sct", .module = sct_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
             // Peer-chosen lengths near the limit of their wire type must not
             // overflow the arithmetic that checks or re-encodes them.
             .name = "wire_length_overflow",
