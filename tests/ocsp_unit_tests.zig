@@ -633,3 +633,7 @@ test "mustStaple - reads the TLS feature extension (RFC 7633)" {
         try testing.expectEqual(case[1], ocsp.mustStaple(&cert));
     }
 }
+
+test "validateStapledResponse - responder certificate may encode the issuer's name differently" {
+    try validateCase("recoded", "leaf");
+}

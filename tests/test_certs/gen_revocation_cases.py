@@ -12,6 +12,8 @@ change together. Everything is Ed25519.
 OCSP responses for the leaf, status good unless noted:
   rv_wrongname.der        by a responder whose certificate the CA signed but
                           under another issuer name
+  rv_recoded.der          by a responder whose certificate writes the CA's name
+                          with another string type, case and spacing
   rv_second.der           by a responder listed after the CA certificate
   rv_many.der             by a responder listed after 20 other valid responders
   rv_other_first.der      another certificate of the CA is listed first
@@ -22,6 +24,11 @@ OCSP responses for the leaf, status good unless noted:
   rv_sha1_serial.der      the same, for another certificate
   rv_sha1_forged.der      the same as rv_sha1, signed by an unknown key
   rv_ms_sha1.der          SHA-1, for the must-staple leaf
+
+CRLs that write the CA's name like rv_recoded.der:
+  rv_crl_good.der            lists another certificate; the name is unchanged
+  rv_crl_recoded_good.der    lists another certificate
+  rv_crl_recoded_revoked.der revokes the leaf
 
 CRLs that a relying party must not take for a statement that the leaf is good:
   rv_crl_delta.der        delta CRL, indicator not critical
@@ -37,6 +44,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509 import ocsp
+from cryptography.x509.name import _ASN1Type
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 OUT = pathlib.Path(__file__).resolve().parent
@@ -85,6 +93,16 @@ def named(common_name):
 
 
 CA_NAME = named("Revocation Cases CA")
+# The same name under RFC 5280 section 7.1. pyca writes UTF8String by default.
+RECODED_NAME = x509.Name(
+    [
+        x509.NameAttribute(
+            NameOID.COMMON_NAME,
+            "REVOCATION  Cases CA",
+            _type=_ASN1Type.PrintableString,
+        )
+    ]
+)
 ca_key = Ed25519PrivateKey.generate()
 serials = iter(range(100, 1000))
 
@@ -195,6 +213,8 @@ ms_leaf = issue_leaf("ms_leaf", x509.TLSFeature([x509.TLSFeatureType.status_requ
 other = issue(named("other.example.com"), Ed25519PrivateKey.generate())
 
 wrong, wrong_key = responder("Responder", issuer=named("Somebody Else"))
+recoded, recoded_key = responder("Responder", issuer=RECODED_NAME)
+respond("recoded", single(leaf), key=recoded_key, signer=recoded, certs=[recoded])
 right, right_key = responder("Responder")
 crowd = [responder("Responder")[0] for _ in range(20)]
 respond("wrongname", single(leaf), key=wrong_key, signer=wrong, certs=[wrong])
@@ -227,3 +247,7 @@ unrelated = children(children(make_crl(other.serial_number))[0])
 extensions = tlv(0xA0, tlv(0x30))
 write_crl("crl_ext_first", [*revoking[:5], extensions, revoking[5]])
 write_crl("crl_two_lists", [*unrelated, revoking[5]])
+write_crl("crl_good", unrelated)
+recoded_name = RECODED_NAME.public_bytes()
+write_crl("crl_recoded_good", [*unrelated[:2], recoded_name, *unrelated[3:]])
+write_crl("crl_recoded_revoked", [*revoking[:2], recoded_name, *revoking[3:]])

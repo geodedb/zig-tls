@@ -638,3 +638,17 @@ test "requireNotRevoked: fields out of order are an error (RFC 5280 §5.1)" {
     try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_ext_first));
     try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_two_lists));
 }
+
+test "requireNotRevoked: the issuer's name may be encoded differently (RFC 5280 §7.1)" {
+    try checkCase(test_certs.rv_crl_recoded_good);
+    try testing.expectError(error.CertificateRevoked, checkCase(test_certs.rv_crl_recoded_revoked));
+}
+
+test "requireNotRevoked: a revoking CRL is not skipped for its name encoding" {
+    try testing.expectError(error.CertificateRevoked, checkHsWith(
+        test_certs.rv_leaf,
+        test_certs.rv_ca,
+        &.{ test_certs.rv_crl_good, test_certs.rv_crl_recoded_revoked },
+        hs_now,
+    ));
+}
