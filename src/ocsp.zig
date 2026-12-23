@@ -67,6 +67,8 @@ pub const OcspError = error{
     ResponderCertInvalid,
     ResponderMissingEku,
     ResponderSignatureInvalid,
+    /// The crypto backend could not compute a CertID hash.
+    DigestFailed,
 };
 
 pub const HashAlg = enum { sha1, sha256, sha384, sha512 };
@@ -97,6 +99,8 @@ pub fn hashAlgFromOid(oid: []const u8) OcspError!HashAlg {
 /// SHA-1 is deprecated (CWE-328) and removed from std.crypto.
 pub const ComputeDigestError = error{
     Sha1NotSupported,
+    /// The crypto backend failed, which a FIPS provider can do.
+    DigestFailed,
 };
 
 pub fn computeDigest(alg: HashAlg, data: []const u8, out: *[64]u8) ComputeDigestError![]const u8 {
@@ -115,15 +119,15 @@ pub fn computeDigest(alg: HashAlg, data: []const u8, out: *[64]u8) ComputeDigest
         // validated provider under -Dfips=true. The seam's one-shot returns
         // the digest length, which equals the output-slice length we return.
         .sha256 => {
-            const n = backend.Hash.digest(.sha256, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha256, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
         .sha384 => {
-            const n = backend.Hash.digest(.sha384, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha384, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
         .sha512 => {
-            const n = backend.Hash.digest(.sha512, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha512, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
     }
@@ -387,16 +391,18 @@ fn matchSingleResponse(
         if (asn1.tagClass(serial_tlv.tag) != .universal or asn1.tagNumber(serial_tlv.tag) != 2) return OcspError.MalformedResponse;
 
         var name_digest_buf: [64]u8 = undefined;
-        const expected_name_hash = computeDigest(hash_alg, leaf.issuer_der, &name_digest_buf) catch {
+        const expected_name_hash = computeDigest(hash_alg, leaf.issuer_der, &name_digest_buf) catch |err| switch (err) {
             // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
-            continue;
+            error.Sha1NotSupported => continue,
+            error.DigestFailed => return OcspError.DigestFailed,
         };
         if (!compareSlices(expected_name_hash, issuer_name_hash)) continue;
 
         var key_digest_buf: [64]u8 = undefined;
-        const expected_key_hash = computeDigest(hash_alg, issuer_spk, &key_digest_buf) catch {
+        const expected_key_hash = computeDigest(hash_alg, issuer_spk, &key_digest_buf) catch |err| switch (err) {
             // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
-            continue;
+            error.Sha1NotSupported => continue,
+            error.DigestFailed => return OcspError.DigestFailed,
         };
         if (!compareSlices(expected_key_hash, issuer_key_hash)) continue;
 
