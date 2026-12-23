@@ -124,6 +124,7 @@ const server_flight_builders = @import("context/server_flight_builders.zig");
 const key_update_mod = @import("context/key_update.zig");
 // RFC 8446 App. A: legal order of the peer's handshake messages.
 const peer_flight_mod = @import("context/peer_flight.zig");
+const response_extensions = @import("context/response_extensions.zig");
 const early_data_mod = @import("context/early_data.zig");
 
 // Note: ApiError and HandshakeError are now imported from types.zig (canonical source).
@@ -2144,6 +2145,8 @@ pub const Context = struct {
         self.hrr_cipher_suite = hrr_suite;
 
         if (parsed.supported_version != 0x0304) return HandshakeError.UnsupportedVersion;
+        // The cookie is the one extension a server may send unasked (§4.2.2).
+        try response_extensions.checkServerHello(.hello_retry_request, body);
         if (parsed.selected_group) |group| {
             if (std.mem.indexOfScalar(tls13_full.NamedGroup, self.config.supported_groups, group) == null)
                 return HandshakeError.UnsupportedKeyShareGroup;
@@ -3313,6 +3316,7 @@ pub const Context = struct {
         // RFC 8446 §4.2.1: supported_versions is REQUIRED in ServerHello
         if (!found_supported_versions) return HandshakeError.UnsupportedVersion;
         if (pos != exts_end or exts_end != body.len) return HandshakeError.UnexpectedMessage;
+        try response_extensions.checkServerHello(.server_hello, body);
         const peer_share = server_share orelse return HandshakeError.MissingKeyShare;
 
         // RFC 8446 §4.2.11: Validate pre_shared_key extension from server
@@ -3670,17 +3674,6 @@ pub const Context = struct {
         return true; // Key update was triggered
     }
 
-    /// RFC 8446 §4.2: refuse a staple or SCT list, on any certificate of a
-    /// Certificate message, that this endpoint did not ask for.
-    fn refuseUnsolicited(self: *Context, body: []const u8, asked: struct { ocsp: bool, scts: bool }) !void {
-        const parsed = try tls13_full.parseCertificate(self.allocator, body);
-        defer self.allocator.free(parsed.entries);
-        for (parsed.entries) |entry| {
-            if (entry.ocsp_response != null and !asked.ocsp) return HandshakeError.UnsolicitedExtension;
-            if (entry.sct_list != null and !asked.scts) return HandshakeError.UnsolicitedExtension;
-        }
-    }
-
     /// RFC 8446 §4.4.2: Parse and store server Certificate message.
     /// The certificate chain will be validated when CertificateVerify is processed.
     fn handleCertificate(self: *Context, body: []const u8) !void {
@@ -3690,7 +3683,10 @@ pub const Context = struct {
         if (try cert_handlers.certificateRequestContextLen(body) != 0) {
             return HandshakeError.IllegalCertificateRequestContext;
         }
-        try self.refuseUnsolicited(body, .{ .ocsp = self.requestsOcsp(), .scts = self.requestsScts() });
+        try response_extensions.checkCertificate(body, .init(.{
+            .status_request = self.requestsOcsp(),
+            .signed_certificate_timestamp = self.requestsScts(),
+        }));
         // QUAL-317: delegate parsing to cert_handlers (pure module). Empty chain
         // is NOT allowed on the server-cert path (RFC 8446 §4.4.2) — the module
         // returns HandshakeError.EmptyCertificateChain for us.
@@ -3870,7 +3866,7 @@ pub const Context = struct {
             return HandshakeError.IllegalCertificateRequestContext;
         }
         // Our CertificateRequest never asks for a staple or SCTs.
-        try self.refuseUnsolicited(body, .{ .ocsp = false, .scts = false });
+        try response_extensions.checkCertificate(body, .initEmpty());
         // QUAL-317: delegate parsing to cert_handlers. Empty chain IS allowed
         // here per RFC 8446 §4.4.2 — the client signals "no cert" with an
         // empty Certificate, and handleClientCertificateVerify infers this
@@ -3992,6 +3988,14 @@ pub const Context = struct {
     fn handleEncryptedExtensions(self: *Context, body: []const u8) !void {
         // Parse EncryptedExtensions message
         const parsed = try tls13_full.parseEncryptedExtensions(body);
+        try response_extensions.check(.encrypted_extensions, body[2..], .init(.{
+            .server_name = tls13_full.sniHostName(self.config.server_name) != null,
+            .supported_groups = true,
+            // Whether we sent these is checked below.
+            .alpn = true,
+            .early_data = true,
+            .quic_transport_parameters = true,
+        }));
 
         if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| try self.storePeerTransportParameters(tp);
 
