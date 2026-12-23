@@ -143,7 +143,36 @@ test "trusted_ct_logs: null leaves require_scts a presence check" {
     try testing.expectError(error.MissingSctList, connect(config, .{ .ocsp = certs.sct_hs_ocsp_good }));
 }
 
+/// `response`, a DER OCSPResponse without certificates, with `certificates`.
+fn withCertificates(arena: std.mem.Allocator, response: []const u8, certificates: []const u8) ![]const u8 {
+    const added = certificates.len + 8;
+    const out = try std.mem.concat(arena, u8, &.{ response, "\xA0\x82\x00\x00\x30\x82\x00\x00", certificates });
+    std.mem.writeInt(u16, out[response.len + 2 ..][0..2], @intCast(certificates.len + 4), .big);
+    std.mem.writeInt(u16, out[response.len + 6 ..][0..2], @intCast(certificates.len), .big);
+    // OCSPResponse, [0], ResponseBytes, OCTET STRING, BasicOCSPResponse: each
+    // is the last element of the one before it.
+    var pos: usize = 0;
+    for (0..5) |depth| {
+        while (true) {
+            if (response[pos + 1] != 0x82) {
+                pos += 2 + @as(usize, response[pos + 1]); // a short element before the last
+                continue;
+            }
+            const length = std.mem.readInt(u16, response[pos + 2 ..][0..2], .big);
+            if (pos + 4 + length != response.len) return error.TestUnexpectedResponse;
+            std.mem.writeInt(u16, out[pos + 2 ..][0..2], @intCast(length + added), .big);
+            break;
+        }
+        if (depth < 4) pos += 4;
+    }
+    return out;
+}
+
 test "out of memory while checking a staple or an SCT list is reported as such" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    // Parsing the leaf, which may not sign, needs memory. The CA signed.
+    const staple = try withCertificates(arena_state.allocator(), certs.sct_hs_ocsp_good, certs.sct_hs_leaf ++ certs.sct_hs_ca);
     const logs = [_]sct.LogKey{trustedLog()};
     for ([_]?[]const sct.LogKey{ null, &logs }) |trusted| {
         var index: usize = 0;
@@ -153,7 +182,7 @@ test "out of memory while checking a staple or an SCT list is reported as such" 
             var config = clientConfig(trusted, true);
             config.require_ocsp = true;
             config.allocator = failing.allocator();
-            const result = connect(config, .{ .tls = certs.sct_hs_good, .ocsp = certs.sct_hs_ocsp_good });
+            const result = connect(config, .{ .tls = certs.sct_hs_good, .ocsp = staple });
             if (!failing.has_induced_failure) {
                 try result;
                 break;

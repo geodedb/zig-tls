@@ -399,17 +399,21 @@ pub fn validateClientChainLeafAndIssuer(
 
 /// SONNY-7881: the first non-leaf presented certificate that carries a
 /// configured anchor's subject and key, with that anchor's DER; null when
-/// none does. Unparseable certificates never match.
+/// none does. Unparseable certificates never match; running out of memory is
+/// an error, because the certificate may be fine.
 fn presentedAnchor(
     alloc: std.mem.Allocator,
     chain: []const []const u8,
     anchors: []const x509.Certificate,
     anchor_ders: []const []const u8,
     now_unix: i64,
-) ?struct { index: usize, der: []const u8 } {
+) error{OutOfMemory}!?struct { index: usize, der: []const u8 } {
     var i: usize = 1;
     while (i < chain.len) : (i += 1) {
-        var c = x509.parseCert(alloc, chain[i]) catch continue;
+        var c = x509.parseCert(alloc, chain[i]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer c.deinit(alloc);
         // A renewed certificate can repeat the name and key; prefer a valid one.
         var match: ?[]const u8 = null;
@@ -475,14 +479,17 @@ fn validateWithAnchors(
     try anchors.ensureTotalCapacity(alloc, trusted_ca_der.len);
     try anchor_ders.ensureTotalCapacity(alloc, trusted_ca_der.len);
     for (trusted_ca_der) |anchor_der| {
-        const parsed = x509.parseCert(alloc, anchor_der) catch continue;
+        const parsed = x509.parseCert(alloc, anchor_der) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         anchors.appendAssumeCapacity(parsed);
         anchor_ders.appendAssumeCapacity(anchor_der);
     }
 
     var effective = std.ArrayList([]const u8).empty;
     defer effective.deinit(alloc);
-    if (presentedAnchor(alloc, chain, anchors.items, anchor_ders.items, now_unix)) |hit| {
+    if (try presentedAnchor(alloc, chain, anchors.items, anchor_ders.items, now_unix)) |hit| {
         // (c): end the path at the anchor itself.
         try effective.appendSlice(alloc, chain[0..hit.index]);
         try effective.append(alloc, hit.der);
@@ -492,7 +499,10 @@ fn validateWithAnchors(
     var checks_left = anchors.items.len;
     var added: usize = 0;
     while (added < anchors.items.len) : (added += 1) {
-        var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch break;
+        var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
         defer last.deinit(alloc);
         if (x509.namesMatch(last.subject_der, last.issuer_der)) break; // path ends at a self-issued cert
         const next = x509.findIssuingAnchor(alloc, &last, anchors.items, now_unix, &checks_left) orelse break;
@@ -527,7 +537,8 @@ fn validateWithAnchors(
 ///   - `ocsp_bytes == null` + `require_ocsp == true`  → MissingOcspResponse
 ///   - `ocsp_bytes == null` + `require_ocsp == false` → ok (no-op)
 ///   - Only a SHA-1 CertID, staple optional           → ok, as if absent
-///   - Any other failure (for non-null bytes)         → OcspValidationFailed
+///   - Any other failure (for non-null bytes)         → OcspValidationFailed,
+///     but OutOfMemory stays OutOfMemory
 ///
 /// A staple is optional without `require_ocsp`, unless the certificate itself
 /// demands one (must-staple). Accepting the SHA-1 case gives an attacker
@@ -562,6 +573,7 @@ pub fn validateOcspStaple(
         issuer_info,
         now_unix,
     ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Sha1CertId and !require_ocsp and !ocsp.mustStaple(leaf_parsed)) return;
         return HandshakeError.OcspValidationFailed;
     };
@@ -592,7 +604,7 @@ pub fn checkCrls(
 /// Behavior matrix:
 ///   - `sct_bytes == null` + `require_scts == true`  → MissingSctList
 ///   - `sct_bytes == null` + `require_scts == false` → ok (no-op)
-///   - Parse failure            → SctParsingFailed
+///   - Parse failure            → SctParsingFailed (OutOfMemory stays OutOfMemory)
 ///   - Empty list + required    → EmptySctList
 ///   - Callback rejects         → SctCallbackRejected
 pub fn validateSctList(
@@ -606,7 +618,10 @@ pub fn validateSctList(
         return;
     }
 
-    const parsed_scts = sct.parseList(alloc, sct_bytes.?) catch return HandshakeError.SctParsingFailed;
+    const parsed_scts = sct.parseList(alloc, sct_bytes.?) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => HandshakeError.SctParsingFailed,
+    };
     defer alloc.free(parsed_scts);
 
     if (parsed_scts.len == 0 and require_scts) return HandshakeError.EmptySctList;

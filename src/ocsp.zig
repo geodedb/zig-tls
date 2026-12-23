@@ -78,6 +78,8 @@ pub const OcspError = error{
     /// CertID, which this module does not check. It says nothing about the
     /// certificate: treat it as if there were no response.
     Sha1CertId,
+    /// The allocator failed. This says nothing about the response.
+    OutOfMemory,
 };
 
 pub const HashAlg = enum { sha1, sha256, sha384, sha512 };
@@ -577,6 +579,7 @@ fn verifySignerChain(
         const cert_der = try extractCertFromSequence(certs[off..]) orelse return OcspError.MalformedResponse;
         off += cert_der.len;
         if (verifySignerCandidate(allocator, decoded, cert_der, issuer, now_unix, &candidates)) |_| return else |err| {
+            if (err == error.OutOfMemory) return err;
             if (failure == null) failure = err;
         }
         if (off == certs.len or candidates == max_signer_candidates) return failure.?;
@@ -593,7 +596,10 @@ fn verifySignerCandidate(
     now_unix: i64,
     candidates: *usize,
 ) OcspError!void {
-    const cert = x509.parseCert(allocator, cert_der) catch return OcspError.ResponderCertParse;
+    const cert = x509.parseCert(allocator, cert_der) catch |err| return switch (err) {
+        error.OutOfMemory => OcspError.OutOfMemory,
+        else => OcspError.ResponderCertParse,
+    };
     defer cert.deinit(allocator);
     // A CA that signs directly may include its own certificate. Its key decides
     // that, never its name.
