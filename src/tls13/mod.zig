@@ -267,6 +267,12 @@ const context = @import("context.zig");
 /// QUIC integration callback hooks.
 pub const Callbacks = context.Callbacks;
 
+/// What became of 0-RTT; see `Context.early_data`.
+pub const EarlyDataStatus = @import("context/early_data.zig").Status;
+
+/// What a server recorded about a ticket; returned by `Callbacks.on_ticket_info`.
+pub const TicketInfo = @import("context/early_data.zig").TicketInfo;
+
 /// Main TLS 1.3 driver for production use.
 pub const Context = context.Context;
 
@@ -296,4 +302,11 @@ test {
     // included) were never compiled into any test binary.
     _ = @import("context/cert_handlers.zig");
     _ = @import("context/peer_flight.zig");
+    _ = @import("context/server_hello_parsers.zig");
+    _ = @import("context/server_flight_builders.zig");
+    _ = @import("context/psk_selection.zig");
+    _ = @import("context/key_update.zig");
+    _ = @import("context/hello_retry.zig");
+    _ = @import("context/cipher_negotiation.zig");
+    _ = @import("context/alpn_selection.zig");
 }

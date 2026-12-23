@@ -175,7 +175,11 @@ pub const Server = struct {
     }
 
     pub fn certificateRequest(self: *Server) !void {
-        try self.flight.send(.certificate_request, try tls13_full.buildCertificateRequest(self.flight.arena, &.{.ed25519}, null));
+        try self.certificateRequestFor(&.{.ed25519});
+    }
+
+    pub fn certificateRequestFor(self: *Server, schemes: []const tls13_full.SignatureScheme) !void {
+        try self.flight.send(.certificate_request, try tls13_full.buildCertificateRequest(self.flight.arena, schemes, null));
     }
 
     pub fn certificateVerify(self: *Server, key: []const u8) !void {
@@ -200,6 +204,7 @@ pub const Client = struct {
         name: []const u8,
         /// Key for the binder. Unknown identities may use any key.
         key: []const u8,
+        obfuscated_age: u32 = 0,
     };
 
     pub const HelloOptions = struct {
@@ -262,7 +267,9 @@ pub const Client = struct {
             for (options.identities) |id| {
                 try appendU16(arena, &extra, id.name.len);
                 try extra.appendSlice(arena, id.name);
-                try extra.appendNTimes(arena, 0, 4); // obfuscated_ticket_age
+                var age: [4]u8 = undefined;
+                std.mem.writeInt(u32, &age, id.obfuscated_age, .big);
+                try extra.appendSlice(arena, &age);
             }
             try appendU16(arena, &extra, binders_len);
             for (options.identities) |_| {
@@ -362,6 +369,18 @@ fn withoutExtension(arena: Allocator, body: []const u8, kind: u16) ![]u8 {
     const at = serverExtensionsOffset(out);
     std.mem.writeInt(u16, out[at..][0..2], @intCast(out.len - at - 2), .big);
     return out;
+}
+
+/// Whether the EncryptedExtensions that starts `flight` confirms early data.
+pub fn offersEarlyData(flight: []const u8) !bool {
+    const msg = (try tls13.parseHandshakeOne(flight)).?;
+    std.debug.assert(msg.typ == .encrypted_extensions);
+    var pos: usize = 2;
+    while (pos + 4 <= msg.body.len) {
+        if (std.mem.readInt(u16, msg.body[pos..][0..2], .big) == 0x2a) return true;
+        pos += 4 + @as(usize, std.mem.readInt(u16, msg.body[pos + 2 ..][0..2], .big));
+    }
+    return false;
 }
 
 /// Handshake message types in `bytes`, in order.

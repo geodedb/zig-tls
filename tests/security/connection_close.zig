@@ -12,6 +12,15 @@ const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
 
+// build.zig lists test roots one by one; this file is one, these are not.
+test {
+    _ = @import("protocol_rules.zig");
+    _ = @import("early_data_rules.zig");
+    _ = @import("secret_wipe.zig");
+    _ = @import("client_hello_lists.zig");
+    _ = @import("signature_choice.zig");
+}
+
 const Context = tls13.Context;
 const Level = tls13.EncryptionLevel;
 const SessionTicket = tls13.ParsedNewSessionTicket;
@@ -20,6 +29,13 @@ const serverConfig = fixtures.serverConfig;
 const poll = fixtures.poll;
 const relay = fixtures.relay;
 const runClient = fixtures.runClient;
+
+/// KeyUpdate exists only over TLS records; QUIC forbids it (RFC 9001 §6).
+fn overRecords(config: tls13.Config) tls13.Config {
+    var out = config;
+    out.transport_mode = .tls;
+    return out;
+}
 
 const close_notify = [_]u8{ 1, 0 };
 const new_session_ticket = [_]u8{ 4, 0, 0, 14, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 0x55, 0, 0 };
@@ -404,9 +420,9 @@ test "close F3b: a server accepts a buffered KeyUpdate from on_handshake_complet
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     Feeder.arm(&key_update);
-    var server = try Context.init(serverConfig(), .{ .on_handshake_complete = Feeder.feed });
+    var server = try Context.init(overRecords(serverConfig()), .{ .on_handshake_complete = Feeder.feed });
     defer server.deinit();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try relay(arena_state.allocator(), &client, &server);
     try testing.expect(server.handshakeComplete());
@@ -444,9 +460,11 @@ test "close F3f: Application data passed on before the client Finished is sent d
                     config.client_cert_der = certs.client_chain_leaf;
                     config.client_key_der = certs.client_chain_leaf_key;
                 }
-                var client = try Context.init(config, callbacks);
+                const server_config = if (mtls) fixtures.mtlsServerConfig() else serverConfig();
+                const records = data.ptr == &key_update;
+                var client = try Context.init(if (records) overRecords(config) else config, callbacks);
                 defer client.deinit();
-                var server = try Context.init(if (mtls) fixtures.mtlsServerConfig() else serverConfig(), .{});
+                var server = try Context.init(if (records) overRecords(server_config) else server_config, .{});
                 defer server.deinit();
                 try relay(arena_state.allocator(), &client, &server);
                 try testing.expect(Feeder.fed);
@@ -462,9 +480,9 @@ test "close F3g: a server accepts a buffered KeyUpdate once it has both Applicat
     defer arena_state.deinit();
     Feeder.arm(&key_update);
     ApplicationKeys.installs = 0;
-    var server = try Context.init(serverConfig(), .{ .on_secret_available = ApplicationKeys.onSecret });
+    var server = try Context.init(overRecords(serverConfig()), .{ .on_secret_available = ApplicationKeys.onSecret });
     defer server.deinit();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try relay(arena_state.allocator(), &client, &server);
     try testing.expect(Feeder.fed);

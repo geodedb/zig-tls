@@ -32,26 +32,24 @@ fn serverSurvives(arena: std.mem.Allocator, body: []const u8) !void {
     server.processCrypto(.Initial, try tls13.encodeHandshake(arena, .client_hello, body)) catch {};
 }
 
-test "ClientHello: a host name length near 2^16 is not used" {
+test "ClientHello: a host name length near 2^16 is rejected" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_]u8{ 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff }) |low| {
         const body = try clientHelloWith(arena, 0x0000, &.{ 0, 3, 0, 0xff, low });
-        const parsed = try full.parseClientHello(arena, body);
-        try testing.expect(parsed.server_name == null);
+        try testing.expectError(error.MalformedExtensions, full.parseClientHello(arena, body));
         try serverSurvives(arena, body);
     }
 }
 
-test "ClientHello: an ALPN list length near 2^16 is not used" {
+test "ClientHello: an ALPN list length near 2^16 is rejected" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_]u8{ 0xfd, 0xfe, 0xff }) |low| {
         const body = try clientHelloWith(arena, 0x0010, &.{ 0xff, low, 2, 'h', '3' });
-        const parsed = try full.parseClientHello(arena, body);
-        try testing.expect(parsed.alpn_list == null);
+        try testing.expectError(error.MalformedExtensions, full.parseClientHello(arena, body));
         try serverSurvives(arena, body);
     }
 }
@@ -67,7 +65,7 @@ test "ClientHello: a PSK identities length near 2^16 is rejected" {
     }
 }
 
-test "ClientHello: a signature_algorithms length near 2^16 is not used" {
+test "ClientHello: a signature_algorithms length near 2^16 is rejected" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -87,8 +85,7 @@ test "ClientHello: a signature_algorithms length near 2^16 is not used" {
         const body = try arena.dupe(u8, built.body);
         body[at + 4] = 0xff;
         body[at + 5] = low;
-        const parsed = try full.parseClientHello(arena, body);
-        try testing.expect(parsed.signature_algorithms == null);
+        try testing.expectError(error.MalformedExtensions, full.parseClientHello(arena, body));
         try serverSurvives(arena, body);
     }
 }
@@ -96,10 +93,8 @@ test "ClientHello: a signature_algorithms length near 2^16 is not used" {
 test "EncryptedExtensions: lengths near the limit of their type" {
     for ([_]u8{ 0xfd, 0xfe, 0xff }) |low| {
         try testing.expectError(error.TooShort, full.parseEncryptedExtensions(&.{ 0xff, low }));
-        const list = try full.parseEncryptedExtensions(&.{ 0, 6, 0, 0x10, 0, 2, 0xff, low });
-        try testing.expect(list.alpn == null);
-        const name = try full.parseEncryptedExtensions(&.{ 0, 7, 0, 0x10, 0, 3, 0, 1, low });
-        try testing.expect(name.alpn == null);
+        try testing.expectError(error.MalformedExtensions, full.parseEncryptedExtensions(&.{ 0, 6, 0, 0x10, 0, 2, 0xff, low }));
+        try testing.expectError(error.MalformedExtensions, full.parseEncryptedExtensions(&.{ 0, 7, 0, 0x10, 0, 3, 0, 1, low }));
     }
 }
 
