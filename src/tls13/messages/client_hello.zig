@@ -203,7 +203,7 @@ pub const PreSharedKey = struct {
     /// Length of all binders the client sent, each with its length byte, also of
     /// those not kept. The signed part of the ClientHello ends before them and
     /// the two length bytes of their list (RFC 8446 §4.2.11.2).
-    binders_len: usize = 0,
+    binders_len: usize,
 };
 
 /// Parse a full TLS 1.3 ClientHello message (RFC 8446 §4.1.2).

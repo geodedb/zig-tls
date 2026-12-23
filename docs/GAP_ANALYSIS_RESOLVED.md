@@ -147,6 +147,7 @@ The rest of SEC-149 is closed by SEC-163 (signature checks) and SEC-170.
 |----|---------|----------|------------|-------|
 | SEC-170 | A failed allocation dropped a trust anchor, or counted as a bad OCSP response or SCT list. It failed closed | Bug, Low | `OutOfMemory` | `tests/client_chain_tests.zig`, `tests/security/sct_handshake.zig`, `tests/ocsp_unit_tests.zig` |
 | SEC-171 | Transport parameters could allow more than 2^60 streams | Bug, Low | `InvalidParameter`, in a handshake `InvalidTransportParameters` (RFC 9000 §18.2) | `src/quic_transport_params.zig`, `tests/security/extension_rules.zig` |
+| SEC-172 | Bytes after the binders inside `pre_shared_key` were accepted by the parser and failed only at the binder | Hardening, Info | `TooShort`, alert `decode_error` (RFC 8446 §4.2.11) | `tests/security/sec098_psk_cardinality.zig` |
 | PERF-265 | A server copied every PSK identity and binder of a ClientHello, up to 0.7 MB, though it uses 16 | Performance, P3 | Both lists are checked to the end, 16 entries are kept | `tests/security/sec098_psk_cardinality.zig`, `tests/security/protocol_rules.zig` |
 | PERF-266 | A name of a form without a constraint cost nothing in the budget for name constraints | Performance, P3 | 16 for every name | `tests/rfc5280/name_constraints.zig` |
 | QUAL-396 | Documentation said that the root may always be left out, though `x509.setTrustStore` needs it; also wrong statements about cipher suites, QUIC keys and the ClientHello builder | Documentation, Medium | Corrected | `tests/client_chain_tests.zig` |
