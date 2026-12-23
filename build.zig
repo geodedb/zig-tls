@@ -1110,7 +1110,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "build_options", .module = build_options_mod },
                 .{ .name = "crl", .module = crl_mod },
+                .{ .name = "ocsp", .module = ocsp_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "x509", .module = x509_mod },
                 .{ .name = "asn1", .module = asn1_mod },

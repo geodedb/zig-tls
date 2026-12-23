@@ -26,9 +26,9 @@
 //! ## Signature reuse (no duplication)
 //! A `CertificateList` shares the SAME outer DER shape as a `Certificate`:
 //! `SEQUENCE { tbs, signatureAlgorithm AlgorithmIdentifier, signatureValue BIT STRING }`.
-//! Therefore `x509.parseCertSignature(crl_der)` extracts `{algo_oid, sig_der}`
-//! unchanged, and `x509.verifyCertSig(issuer.spki, tbsCertList, ...)` verifies
-//! the CRL signature. We deliberately reuse the x509 signature path (which
+//! Therefore `x509.parseCertSignature(crl_der)` extracts the algorithm and the
+//! signature unchanged, and `x509.verifySignedData(issuer.spki, tbsCertList, ...)`
+//! verifies the CRL signature. We deliberately reuse the x509 signature path (which
 //! contains the CONF-01 P-384/SHA-256 independent curve/hash fix) rather than
 //! re-implementing signature verification here.
 //!
@@ -87,6 +87,8 @@ pub const CertificateList = struct {
     tbs: []const u8,
     /// signatureAlgorithm OID content bytes (from x509.parseCertSignature).
     algo_oid: []const u8,
+    /// Content of the whole signatureAlgorithm, parameters included.
+    algo: []const u8,
     /// signatureValue bytes, unused-bits byte already stripped.
     sig_der: []const u8,
     /// The whole CRL DER (caller-owned; must outlive this struct).
@@ -135,12 +137,9 @@ pub const CertificateList = struct {
             }
         }
 
-        // signature AlgorithmIdentifier (SEQUENCE) — skip; the authoritative
-        // algorithm comes from the outer signatureAlgorithm via parseCertSignature.
-        {
-            const sig_algid = try t.readTLV();
-            if (asn1.tagNumber(sig_algid.tag) != 16) return CrlError.UnexpectedTag;
-        }
+        // signature AlgorithmIdentifier (SEQUENCE)
+        const inner_algo = try t.readTLV();
+        if (asn1.tagNumber(inner_algo.tag) != 16) return CrlError.UnexpectedTag;
 
         // issuer Name (SEQUENCE) — capture full TLV (header + content) so it can
         // be compared / displayed. readTLV would drop the header, so span it.
@@ -186,6 +185,9 @@ pub const CertificateList = struct {
         if (next != null) return CrlError.UnexpectedTag;
 
         const sig = try x509.parseCertSignature(der); // same outer shape as a cert
+        // RFC 5280 §5.1.1.2: both must be the same, parameters included. Only
+        // the inner one is signed.
+        if (!std.mem.eql(u8, inner_algo.val, sig.algo)) return error.SignatureAlgorithmMismatch;
 
         return .{
             .issuer_der = issuer_der,
@@ -194,6 +196,7 @@ pub const CertificateList = struct {
             .revoked = try revoked.toOwnedSlice(alloc),
             .tbs = tbs,
             .algo_oid = sig.algo_oid,
+            .algo = sig.algo,
             .sig_der = sig.sig_der,
             .raw = der,
             .has_unhandled_critical_extension = unsupported,
@@ -300,10 +303,10 @@ fn isTimeTag(tag: u8) bool {
 
 /// Verify the CRL's signature over its tbsCertList using the issuer cert's SPKI.
 ///
-/// Reuses `x509.verifyCertSig` (RSA-PKCS#1 / RSA-PSS / ECDSA incl. P-384 /
+/// Reuses `x509.verifySignedData` (RSA-PKCS#1 / RSA-PSS / ECDSA incl. P-384 /
 /// Ed25519 dispatch). `alloc` is required because RSA verification allocates.
 pub fn verifySignedBy(alloc: std.mem.Allocator, cl: *const CertificateList, issuer: *const x509.Certificate) bool {
-    return x509.verifyCertSig(issuer.spki, cl.tbs, cl.algo_oid, cl.sig_der, alloc);
+    return x509.verifySignedData(issuer.spki, cl.tbs, cl.algo, cl.sig_der, alloc);
 }
 
 /// Revocation status of a certificate against a CRL.

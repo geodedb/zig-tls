@@ -288,8 +288,9 @@ const DecodedResponse = struct {
     /// Complete DER encoding of `tbsResponseData` (SEQUENCE TLV), used as
     /// the signature input by `verifySignerChain`.
     response_data_der: []const u8,
-    /// OID of the signature algorithm over `response_data_der`.
-    sig_algo_oid: []const u8,
+    /// Content of the AlgorithmIdentifier of the signature over
+    /// `response_data_der`, parameters included.
+    sig_algo: []const u8,
     /// Raw signature bit string value.
     signature_bits: []const u8,
     /// Content of the optional [0] `certs`: a SEQUENCE OF Certificate.
@@ -305,7 +306,7 @@ const ParsedResponseData = struct {
 
 /// QUAL-340 validator 1: decode the outer OCSPResponse/responseBytes wrapper
 /// and inner BasicOCSPResponse. Returns the `tbsResponseData` bytes, the
-/// signature algorithm OID, the signature bit string, and the optional
+/// signature algorithm, the signature bit string, and the optional
 /// embedded certificates. Preserves RFC 6960 §4.2.1 parsing
 /// order and the universal/context tag assertions from the pre-refactor body.
 fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
@@ -356,11 +357,9 @@ fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
     const header_len = val_ptr - base_ptr;
     const response_data_der = basic_seq[0 .. header_len + response_data_tlv.val.len];
 
-    const sig_algo_seq = basic_inner.readSequence() catch return OcspError.MalformedResponse;
-    var sig_algo_dec = asn1.Decoder.init(sig_algo_seq);
-    const sig_algo_oid = sig_algo_dec.readOID() catch return OcspError.MalformedResponse;
-    // Ignore parameters for now, RSA-PSS parameters handled in signature verifier
-    _ = sig_algo_dec.readTLV() catch null;
+    const sig_algo = basic_inner.readSequence() catch return OcspError.MalformedResponse;
+    var sig_algo_dec = asn1.Decoder.init(sig_algo);
+    _ = sig_algo_dec.readOID() catch return OcspError.MalformedResponse;
 
     const signature_bits = basic_inner.readBitString() catch return OcspError.MalformedResponse;
 
@@ -373,7 +372,7 @@ fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
 
     return .{
         .response_data_der = response_data_der,
-        .sig_algo_oid = sig_algo_oid,
+        .sig_algo = sig_algo,
         .signature_bits = signature_bits,
         .certs = certs,
     };
@@ -607,7 +606,7 @@ fn verifySignerCandidate(
 }
 
 fn checkResponseSignature(allocator: std.mem.Allocator, decoded: DecodedResponse, signer_spki: []const u8) OcspError!void {
-    if (!x509.verifySignatureWithSpki(signer_spki, decoded.response_data_der, decoded.sig_algo_oid, decoded.signature_bits, allocator)) {
+    if (!x509.verifySignedData(signer_spki, decoded.response_data_der, decoded.sig_algo, decoded.signature_bits, allocator)) {
         return OcspError.SignatureInvalid;
     }
 }
