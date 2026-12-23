@@ -107,7 +107,6 @@ These accept valid peers that were refused:
   Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
   which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a
   32-byte salt.
-||||||| f5dec72
 - `Config.crls_der`: check the peer's leaf certificate against CRLs you supply
   (`CertificateRevoked`, `CrlValidationFailed`).
 - `Config.trusted_ct_logs`: verify SCT signatures (`SctVerificationFailed`).
