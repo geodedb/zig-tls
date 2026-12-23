@@ -2853,8 +2853,11 @@ pub const Context = struct {
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
     /// ("close_notify"). In `.tls` mode its 2 bytes are queued, for a record of
-    /// type alert, at the same level as by `sendFatalAlert`. In `.quic` mode nothing is
-    /// queued: close with CONNECTION_CLOSE and NO_ERROR. The Context is
+    /// type alert, at the highest level this side can send at. Unlike
+    /// `sendFatalAlert`, a server uses Handshake also while its ServerHello is still
+    /// queued: that is not dropped, so the client has the keys when it reads the
+    /// alert. In `.quic` mode nothing is queued: close with CONNECTION_CLOSE and
+    /// NO_ERROR. The Context is
     /// transitioned to `.terminated`; no further handshake/application
     /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
     ///

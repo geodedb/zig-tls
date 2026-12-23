@@ -239,7 +239,7 @@ pub const PreSharedKey = struct {
 /// ## INTEROP FIRST Implementation
 ///
 /// - Supports all standard extension types from RFC 8446, RFC 6066, RFC 7301, RFC 9001
-/// - Filters cipher suites to TLS 1.3 suites only (0x1301-0x1305)
+/// - Keeps only the cipher suites it implements (0x1301 to 0x1303)
 /// - Recognizes but skips unsupported extensions (no handshake failure)
 /// - Currently focuses on X25519 for key_share parsing
 ///
@@ -537,8 +537,9 @@ pub const ClientHelloParams = struct {
 /// Result from `buildClientHello` containing the encoded body and optional
 /// PSK binder metadata needed by the caller to compute and patch the binder.
 pub const ClientHelloResult = struct {
-    /// The fully-encoded ClientHello body (NOT including the 4-byte handshake
-    /// header). Caller owns this memory and must free it via the same allocator.
+    /// The encoded ClientHello body, after the 4-byte handshake header if
+    /// `ClientHelloParams.prepend_handshake_header` was set. The caller owns
+    /// this memory and must free it with the same allocator.
     body: []u8,
 
     /// If a PSK extension was written, this is the byte offset (within `body`)
@@ -556,9 +557,9 @@ pub const ClientHelloResult = struct {
 
 /// Build a TLS 1.3 ClientHello message body (RFC 8446 §4.1.2).
 ///
-/// Encodes the ClientHello body bytes suitable for wrapping in a handshake
-/// message (type 0x01 + 3-byte length prefix). The caller is responsible for
-/// adding the handshake header and, when PSK is used, computing and patching
+/// Encodes the ClientHello body, with `prepend_handshake_header` as a complete
+/// handshake message (type 0x01 + 3-byte length prefix). The caller is responsible
+/// for adding the header otherwise and, when PSK is used, computing and patching
 /// the binder into the placeholder returned via `ClientHelloResult`.
 ///
 /// ## Parameters

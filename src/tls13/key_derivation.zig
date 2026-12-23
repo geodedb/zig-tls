@@ -266,7 +266,7 @@ pub fn deriveHandshakeTraffic(hash: Hash, ecdhe_secret: []const u8, transcript_h
 /// QUIC key material derived from a TLS traffic secret (RFC 9001 §5).
 ///
 /// Contains the AEAD key, IV (nonce base), and header protection key
-/// needed for QUIC packet protection.
+/// needed for QUIC packet protection with AES-128-GCM.
 pub const QuicKeys = struct {
     /// AEAD encryption key (16 bytes for AES-128-GCM)
     key: [16]u8,
@@ -281,6 +281,10 @@ pub const QuicKeys = struct {
 /// This function derives the packet protection keys used to encrypt/decrypt
 /// QUIC packets at the Handshake encryption level.
 ///
+/// For AES-128-GCM only. For another cipher suite call
+/// `key_schedule.expandLabelHash` with 32 bytes of output for the key and for the
+/// header protection key.
+///
 /// # Parameters
 /// - hash: Hash algorithm matching the cipher suite
 /// - client_or_server_hs_secret: Handshake traffic secret (from deriveHandshakeTraffic)
@@ -291,7 +295,7 @@ pub const QuicKeys = struct {
 ///
 /// # Usage
 /// ```zig
-/// const hs_secrets = deriveHandshakeTraffic(.sha256, ecdhe, transcript);
+/// const hs_secrets = deriveHandshakeTraffic(.sha256, &ecdhe, transcript, &early_secret);
 /// const client_keys = deriveQuicHandshakeKeys(.sha256, &hs_secrets.client_hs, false);
 /// // Install client_keys for encrypting outbound Handshake packets
 /// ```
@@ -303,7 +307,8 @@ pub fn deriveQuicHandshakeKeys(hash: Hash, client_or_server_hs_secret: *const Se
 /// Derive application traffic secrets (client and server) from handshake secret (RFC 8446 §7.1).
 ///
 /// This function computes the application-level secrets used to protect 1-RTT data.
-/// Called after both Finished messages are verified.
+/// Called once the server's Finished is in the transcript. The client's is not
+/// part of it.
 ///
 /// # Key Schedule Flow
 /// ```
@@ -327,8 +332,8 @@ pub fn deriveQuicHandshakeKeys(hash: Hash, client_or_server_hs_secret: *const Se
 ///
 /// # Usage
 /// ```zig
-/// // After both Finished messages verified
-/// const transcript = Hash(CH || SH || EE || ... || Finished);
+/// // After the server's Finished
+/// const transcript = Hash(CH || SH || EE || ... || server Finished);
 /// const apps = deriveApplicationTraffic(.sha256, &handshake_secret, transcript);
 /// try installTrafficSecret(.Application, .send, apps.client_app);
 /// try installTrafficSecret(.Application, .recv, apps.server_app);
@@ -404,6 +409,10 @@ pub fn deriveResumptionMaster(hash: Hash, handshake_secret: *const Secret, trans
 ///
 /// This function derives the packet protection keys used to encrypt/decrypt
 /// QUIC packets at the Application encryption level.
+///
+/// For AES-128-GCM only. For another cipher suite call
+/// `key_schedule.expandLabelHash` with 32 bytes of output for the key and for the
+/// header protection key.
 ///
 /// # Parameters
 /// - hash: Hash algorithm matching the cipher suite

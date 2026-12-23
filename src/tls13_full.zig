@@ -90,7 +90,7 @@
 //! - Uses Zig standard library primitives (no external dependencies)
 //! - Allocator-aware: all heap allocations explicit and caller-controlled
 //! - Zero-copy parsing where possible (slices reference input buffer)
-//! - Supports only TLS 1.3 cipher suites (0x1301-0x1305)
+//! - Supports only TLS 1.3 cipher suites; a parsed ClientHello keeps 0x1301 to 0x1303
 //! - QUIC transport parameters placed in EncryptedExtensions per RFC 9001 §8.2
 //! - Extension parsing is additive: unsupported extensions are silently skipped
 
