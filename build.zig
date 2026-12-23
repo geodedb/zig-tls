@@ -2231,16 +2231,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_observability_enabled_tests.step);
 
     // Compile-only: the examples need neither the network nor OpenSSL, but
-    // running them would only print.
-    const examples_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/compile_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(examples_test).step);
+    // running them would only print. The published package has no `examples`.
+    if (b.build_root.handle.access(b.graph.io, "examples/compile_test.zig", .{})) |_| {
+        const examples_test = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/compile_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(examples_test).step);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.debug.panic("examples/compile_test.zig: {t}", .{err}),
+    }
 
     // ========================================================================
     // Test reachability
@@ -2273,8 +2278,14 @@ pub fn build(b: *std.Build) void {
         if (std.mem.indexOfScalar(*std.Build.Step.Compile, default_tests, compile) != null) continue;
         run_reachability.addArgs(&.{ "--root", rootSourcePath(compile) });
     }
-    reachability_step.dependOn(&run_reachability.step);
-    test_step.dependOn(reachability_step);
+    if (optimize == .Debug) {
+        reachability_step.dependOn(&run_reachability.step);
+        test_step.dependOn(reachability_step);
+    } else {
+        // The other modes drop the names of tests from the binary. Which tests
+        // are collected does not depend on the mode.
+        reachability_step.dependOn(&b.addFail("check-test-reachability needs -Doptimize=Debug").step);
+    }
 }
 
 /// Every test binary that `step` runs, directly or through another step.
