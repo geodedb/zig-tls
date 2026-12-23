@@ -175,7 +175,11 @@ pub const Server = struct {
     }
 
     pub fn certificateRequest(self: *Server) !void {
-        try self.flight.send(.certificate_request, try tls13_full.buildCertificateRequest(self.flight.arena, &.{.ed25519}, null));
+        try self.certificateRequestFor(&.{.ed25519});
+    }
+
+    pub fn certificateRequestFor(self: *Server, schemes: []const tls13_full.SignatureScheme) !void {
+        try self.flight.send(.certificate_request, try tls13_full.buildCertificateRequest(self.flight.arena, schemes, null));
     }
 
     pub fn certificateVerify(self: *Server, key: []const u8) !void {

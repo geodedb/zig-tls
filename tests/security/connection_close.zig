@@ -18,6 +18,7 @@ test {
     _ = @import("early_data_rules.zig");
     _ = @import("secret_wipe.zig");
     _ = @import("client_hello_lists.zig");
+    _ = @import("signature_choice.zig");
 }
 
 const Context = tls13.Context;
