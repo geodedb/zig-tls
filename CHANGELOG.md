@@ -144,7 +144,10 @@ Each of these can refuse a peer that was accepted before:
 - A parsed ClientHello keeps the first 16 PSK identities and binders, the only
   ones a server uses. It copied all, up to 0.7 MB for one message. The rest are
   still checked. `binders_len` in `tls13_full.PreSharedKey` and
-  `ClientHelloPreSharedKeyView` counts the binders of all.
+  `ClientHelloPreSharedKeyView` counts the binders of all. It has no default, so
+  code that builds one of these structs itself must set it.
+- A ClientHello with bytes after the binders inside `pre_shared_key` is refused
+  with `TooShort` (alert `decode_error`). It failed later, at the binder.
 - `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.

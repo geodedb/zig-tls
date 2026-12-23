@@ -226,7 +226,7 @@ pub const ClientHelloPreSharedKeyView = struct {
     identities: []const ClientHelloPskIdentityView,
     binders: []const []const u8,
     /// Length of all binders the client sent, as in `tls13_full.PreSharedKey`.
-    binders_len: usize = 0,
+    binders_len: usize,
 };
 
 /// Immutable view returned by `Context.clientHello()` describing the parsed ClientHello.

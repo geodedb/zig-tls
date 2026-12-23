@@ -474,7 +474,8 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (id_pos + 2 > data.len) return error.TooShort;
     const binders_len: usize = helpers.readU16(data[id_pos .. id_pos + 2]);
     id_pos += 2;
-    if (id_pos + binders_len > data.len) return error.TooShort;
+    // Nothing may follow the binders (RFC 8446 §4.2.11): they do not cover it.
+    if (id_pos + binders_len != data.len) return error.TooShort;
 
     var binders: [max_kept][]const u8 = undefined;
     var binder_count: usize = 0;
