@@ -11,18 +11,34 @@ src/
 │   ├── mod.zig             # Module aggregation
 │   ├── config.zig          # Config struct
 │   ├── context.zig         # Context + Callbacks (main driver)
+│   ├── context/            # Helpers of context.zig (ADR-0004)
+│   │   ├── alpn_selection.zig
+│   │   ├── cert_handlers.zig
+│   │   ├── cipher_negotiation.zig
+│   │   ├── hello_retry.zig
+│   │   ├── key_update.zig
+│   │   ├── peer_flight.zig # Legal order of the peer's messages
+│   │   ├── psk_selection.zig
+│   │   ├── server_flight_builders.zig
+│   │   └── server_hello_parsers.zig
 │   ├── types.zig           # Core types (Role, errors, metadata)
 │   ├── transcript.zig      # Transcript hash management
 │   ├── handshake_state.zig # State machine, CRYPTO buffering
 │   ├── secrets.zig         # Traffic secret storage
 │   ├── finished.zig        # Finished message verification
 │   ├── key_derivation.zig  # Key schedule wrappers
+│   ├── messages.zig        # Handshake framing, NewSessionTicket
 │   └── messages/           # Message parsing/encoding
 │       ├── client_hello.zig
+│       ├── client_hello_handlers.zig
 │       ├── server_hello.zig
+│       ├── encrypted_extensions.zig
+│       ├── certificate_request.zig
 │       ├── certificate.zig
 │       ├── certificate_verify.zig
 │       ├── finished.zig
+│       ├── core_types.zig  # Wire-format enums
+│       ├── helpers.zig
 │       └── extensions/
 │           └── cookie.zig
 ├── key_schedule.zig        # HKDF-based key derivation
@@ -32,13 +48,21 @@ src/
 │   ├── plaintext.zig       # TLSPlaintext/TLSInnerPlaintext
 │   └── aead.zig            # AEAD cipher operations
 ├── x509.zig                # Certificate parsing and validation
-├── sig.zig                 # Signature verification
+├── sig.zig                 # CertificateVerify signing and verification
+├── crypto_backend.zig      # Crypto seam: std_shim or the fips package
+├── std_shim.zig            # std.crypto backend (default)
+├── policy.zig              # FIPS algorithm allow-list
+├── link.zig                # OpenSSL linking for -Dfips=true
 ├── asn1.zig                # ASN.1 DER decoder
 ├── alert.zig               # TLS alert protocol
 ├── entropy.zig             # Fail-closed RNG helper (SEC-074)
 ├── zero_rtt.zig            # 0-RTT anti-replay support (shipped)
 ├── ocsp.zig                # OCSP stapling
+├── crl.zig                 # CRL parsing and checking (standalone module)
 ├── sct.zig                 # Signed Certificate Timestamps
+├── observability.zig       # Span calls; permanent no-op
+├── observability_init.zig  # Unused while observability is off
+├── testing/                # Test-only allocator
 ├── varint.zig              # QUIC/TLS variable-length integer codec
 ├── byteorder.zig           # Endianness helpers (big-endian writers)
 ├── quic_logger.zig         # Structured logger for QUIC/TLS events
@@ -65,7 +89,8 @@ pub const Context = struct {
     pub fn init(config: Config, callbacks: Callbacks) !Context;
     pub fn deinit(self: *Context) void;
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void;
-    pub fn getOutgoingCrypto(self: *Context) ?CryptoFrame;
+    pub fn startClientHandshake(self: *Context) !void;
+    pub fn pollCrypto(self: *Context, allocator: Allocator, level: EncryptionLevel) ![]u8;
 };
 ```
 
@@ -75,15 +100,17 @@ The handshake progresses through defined phases:
 
 ```zig
 pub const HandshakePhase = enum {
-    Initial,           // Waiting for/sending ClientHello
-    ServerHello,       // Processing ServerHello
-    EncryptedExtensions,
-    Certificate,
-    CertificateVerify,
-    Finished,
-    Complete,          // Handshake done
+    initial,           // No handshake message yet
+    negotiating,       // ClientHello sent or received
+    keys_installed,    // Handshake keys installed
+    application_ready, // Both Finished verified
+    post_handshake,    // Peer sent a message after that
+    terminated,        // Closed or failed
 };
 ```
+
+`context/peer_flight.zig` separately tracks which message the peer may send
+next (RFC 8446 Appendix A).
 
 ### Encryption Levels (RFC 9001 Section 4.1)
 
@@ -145,11 +172,13 @@ Maintains incremental hash of handshake messages:
 
 ```zig
 pub const Transcript = struct {
-    sha256: std.crypto.hash.sha2.Sha256,
-    sha384: std.crypto.hash.sha2.Sha384,
+    sha256: backend.HashStream,
+    sha384: backend.HashStream,
+    locked_hash: ?Hash, // set once the cipher suite is known
 
-    pub fn update(self: *Transcript, data: []const u8) void;
-    pub fn currentHash(self: *const Transcript, hash: Hash) Secret;
+    pub fn lockHash(self: *Transcript, hash: Hash) void;
+    pub fn update(self: *Transcript, msg: []const u8) void;
+    pub fn finalize(self: *Transcript, hash: Hash) Secret;
 };
 ```
 
@@ -166,12 +195,12 @@ Implements authenticated encryption for TLS records:
 ```zig
 pub const AeadCipher = struct {
     suite: CipherSuite,
-    key: [32]u8,           // AES-128: 16 bytes, AES-256/ChaCha: 32 bytes
-    iv: [12]u8,            // 96-bit nonce base
-    usage: AeadUsageStats,
+    key_material: KeyMaterial, // union: aes128, aes256 or chacha20
+    base_iv: [12]u8,
+    usage: Usage,
 
-    pub fn seal(allocator, seq: u64, aad: []const u8, plaintext: []const u8) ![]u8;
-    pub fn open(allocator, seq: u64, aad: []const u8, ciphertext: []const u8) ![]u8;
+    pub fn seal(self: *AeadCipher, allocator: Allocator, seq: u64, aad: []const u8, plaintext: []const u8) ![]u8;
+    pub fn open(self: *AeadCipher, allocator: Allocator, seq: u64, aad: []const u8, ciphertext: []const u8) ![]u8;
     pub fn wipe(self: *AeadCipher) void;
 };
 ```
@@ -192,7 +221,8 @@ pub fn validateChain(
     chain_der: []const []const u8,
     now_unix: i64,
     server_name: []const u8,
-    allow_insecure: bool,
+    insecure: InsecureValidation,
+    eku_purpose: EkuPurpose,
 ) !void;
 ```
 
@@ -200,8 +230,8 @@ Validation steps:
 
 1. Parse all certificates in chain
 2. Check leaf validity period (notBefore/notAfter)
-3. Verify server_name matches SAN or CN
-4. Check ExtendedKeyUsage (serverAuth)
+3. Verify server_name matches the SAN, or the CN if there is no SAN
+4. Check ExtendedKeyUsage (serverAuth or clientAuth)
 5. Check KeyUsage (digitalSignature)
 6. Verify intermediate CAs have BasicConstraints CA=true
 7. Enforce path length constraints
@@ -221,8 +251,8 @@ Validation steps:
      │  1. Connection established                          │
      │────────────────────────────────────────────────────>│
      │                                                     │
-     │  2. generateClientHello()                           │
-     │<────────────────────────────────────────────────────│
+     │  2. startClientHandshake(), pollCrypto(.Initial)    │
+     │────────────────────────────────────────────────────>│
      │                                                     │
      │  3. Send CRYPTO frame (Initial)                     │
      │════════════════════════════════>                    │
@@ -296,9 +326,10 @@ pub fn deriveInitialSecretV1(dcid: []const u8) [32]u8 {
 }
 ```
 
-### 2. Zero External Dependencies
+### 2. Standard Library Crypto
 
-Uses only Zig standard library:
+The default build does all cryptography with the Zig standard library.
+`-Dfips=true` uses the OpenSSL FIPS provider instead ([FIPS.md](FIPS.md)).
 
 - `std.crypto.kdf.hkdf` - HKDF operations
 - `std.crypto.aead` - AEAD ciphers (AES-GCM, ChaCha20-Poly1305)
@@ -332,6 +363,17 @@ Compatible with real-world implementations:
 - Secret zeroization via `std.crypto.secureZero()`
 - No global state (except optional trust store)
 
+## Scope
+
+This library supplies the TLS handshake and the key schedule. Two parts of
+RFC 9001 §5 belong to the QUIC transport and are out of scope:
+
+- **Header protection (§5.4).** `key_schedule.deriveKeyIvHp` derives the header
+  protection key. Computing the mask and applying it needs the packet's sample
+  and its packet number field, which only the transport has.
+- **Retry integrity (§5.5).** The tag is computed over a Retry pseudo-packet
+  with a fixed, published key. It uses no TLS state or secret.
+
 ## Security Considerations
 
 ### Constant-Time Operations
@@ -344,11 +386,12 @@ Compatible with real-world implementations:
 RFC 8446 Section 5.5 limits enforced:
 
 - AES-GCM: 2^24 messages before key rotation
-- ChaCha20-Poly1305: 2^36 messages
+- ChaCha20-Poly1305: 2^32 messages
+- Both: 2^36 authentication failures
 
 ### Transcript Integrity
 
-- All handshake messages included in transcript hash
+- Every message of the handshake is included in the transcript hash; post-handshake messages are not
 - Finished message provides cryptographic binding
 - Tampering causes `FinishedVerifyFailed`
 
@@ -364,7 +407,8 @@ RFC 8446 Section 5.5 limits enforced:
 
 - Sliding window for ticket deduplication
 - FIFO eviction for bounded memory
-- Configurable window size
+- 64 entries, in memory, one window per Context
+- `Config.persistent_anti_replay_store` adds a store shared between connections
 
 ## Testing Strategy
 
@@ -398,18 +442,19 @@ make test-conformance
 
 ## Future Enhancements
 
-- [ ] HKDF-Expand-Label wrapper optimization
-- [ ] Full OCSP stapling validation
-- [ ] Complete certificate chain validation
-- [ ] Additional cipher suites (AES-256-GCM-SHA384)
+- [ ] P-256 and P-384 key exchange (QUAL-351)
+- [ ] P-384 and RSA-PSS signing in the default build
+- [ ] AES-CCM cipher suites
 - [ ] Migration to stdlib X.509 when stable
-- [ ] Post-quantum algorithm readiness
 
 ## Dependencies
 
-External Zig libraries: **None**
+Declared in `build.zig.zon`:
 
-All cryptographic operations use `std.crypto`:
+- `thread_pool` - used only by the `bench-threadpool` diagnostic
+- `fips` - lazy, fetched only with `-Dfips=true`; links OpenSSL
+
+In the default build all cryptographic operations use `std.crypto`:
 
 - `std.crypto.kdf.hkdf` - Key derivation
 - `std.crypto.aead.aes_gcm` - AES-GCM

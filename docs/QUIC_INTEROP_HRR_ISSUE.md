@@ -5,7 +5,8 @@
 > (`gitlab.com/devnw/zig/quic`, commit `811420e`)
 > **Severity:** High — breaks server-side QUIC interop with two of the most
 > widely deployed implementations (quic-go, Facebook mvfst).
-> **Status:** Open. Verified to predate the zig-quic 2026-04-27 perf-unblock
+> **Status:** Resolved 2026-04-27 on the zig-quic side (commit `4033fe3`; see the
+> last sections). Verified to predate the zig-quic 2026-04-27 perf-unblock
 > pass (bisect against zig-quic commits `f7f4ec4`, `04fd9f5`, `18d49c8`
 > reproduces identical failure).
 
