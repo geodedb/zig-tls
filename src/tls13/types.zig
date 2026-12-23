@@ -149,6 +149,11 @@ pub const HandshakeError = error{
     /// Example: Received secp384r1 when only x25519 configured.
     UnsupportedKeyShareGroup,
 
+    /// The client does not list the group this server uses in supported_groups.
+    /// RFC 8446 §4.1.1: handshake_failure; §4.1.4: it would refuse a
+    /// HelloRetryRequest for that group.
+    NoSharedGroup,
+
     /// No mutually supported cipher suite found.
     /// RFC 8446 §4.1.3: Server must select from client's offered suites.
     /// Example: Client offers only TLS_AES_256_GCM_SHA384 but server supports only TLS_AES_128_GCM_SHA256.

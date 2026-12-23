@@ -103,6 +103,22 @@ pub fn poll(arena: std.mem.Allocator, ctx: *Context, level: Level) ![]const u8 {
     return arena.dupe(u8, out);
 }
 
+/// `ctx` closed with this alert (level, description), and nothing else is left
+/// at `level`. Over records the alert is queued there, over QUIC nowhere.
+pub fn expectAlert(arena: std.mem.Allocator, ctx: *Context, level: Level, alert: [2]u8) !void {
+    const sent = ctx.sentAlert() orelse return error.TestNoAlert;
+    try testing.expectEqual(alert[1], @intFromEnum(sent));
+    const queued: []const u8 = if (ctx.config.transport_mode == .quic) &.{} else &alert;
+    try testing.expectEqualSlices(u8, queued, try poll(arena, ctx, level));
+}
+
+/// KeyUpdate and alerts exist only over TLS records, not in CRYPTO streams.
+pub fn overRecords(config: tls13.Config) tls13.Config {
+    var out = config;
+    out.transport_mode = .tls;
+    return out;
+}
+
 /// Relay between two real endpoints until neither has anything to send.
 pub fn relay(arena: std.mem.Allocator, client: *Context, server: *Context) !void {
     try client.startClientHandshake();

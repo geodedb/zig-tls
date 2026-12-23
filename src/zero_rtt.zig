@@ -152,7 +152,8 @@ pub const default_window_size: usize = 64;
 /// - **1024 entries**: 34 per second, 40 KB
 /// - **4096 entries**: 136 per second, 160 KB
 ///
-/// Handshakes beyond that rate are completed without 0-RTT. For more, use a
+/// Beyond that rate all handshakes are completed without 0-RTT, until the store
+/// has had room for every ClientHello of the last 30 seconds. For more, use a
 /// store with an index and expiry of its own (`PersistentAntiReplayStore`).
 pub const WindowSizeRecommendations = struct {
     pub const low_traffic: usize = 64;
@@ -382,6 +383,9 @@ pub const AntiReplayWindow = AntiReplayWindowSized(default_window_size);
 /// - Keep every entry for at least `replay_period_ms`, and report an error rather
 ///   than drop one earlier (watch out for caches that evict when memory is short)
 /// - Report an error for the first `replay_period_ms` after losing their entries
+/// - Record a ClientHello even when they report an error for it, or report errors
+///   for another `replay_period_ms`: its client sends the data again in 1-RTT, so
+///   it must not be accepted later
 /// - Be available across all servers in the deployment
 /// - Handle network failures gracefully (fail-closed: reject 0-RTT on errors)
 ///
@@ -486,11 +490,16 @@ pub const replay_period_ms: u64 = 30_000;
 /// - the ClientHello was seen before,
 /// - all `capacity` entries are younger than `replay_period_ms`, so that
 ///   recording one more would mean forgetting one of them, or
-/// - the store was started or reset less than `replay_period_ms` ago: it cannot
-///   know what was accepted before that (RFC 8446 §8.2).
+/// - it cannot know every ClientHello of the last `replay_period_ms`, because it
+///   was started or reset (RFC 8446 §8.2) or had no room for one since then.
 ///
-/// Up to `capacity` 0-RTT handshakes are accepted every 30 seconds; see
-/// `WindowSizeRecommendations`. Lookup is a linear scan. The entries (40 bytes
+/// A refused ClientHello stays refused: its client sends the data again in
+/// 1-RTT, so accepting a copy later would deliver the data twice.
+///
+/// Up to `capacity` 0-RTT handshakes are accepted every 30 seconds. One more
+/// stops 0-RTT until 30 seconds after the last one that found no room, so leave
+/// a margin; see `WindowSizeRecommendations`. A client with a valid ticket can
+/// cause that, but it costs others only the round trip. Lookup is a linear scan. The entries (40 bytes
 /// each) are stored inline: keep a large store in static or heap memory. It must
 /// not move while a `Config` refers to it. It may be used from several threads.
 ///
@@ -508,7 +517,8 @@ pub fn AntiReplayStore(comptime capacity: usize) type {
         entries: [capacity]Entry = undefined,
         used: usize = 0,
         next: usize = 0,
-        started_ms: u64,
+        /// Every ClientHello since then is in `entries` or expired.
+        complete_since_ms: u64,
         now_ms: *const fn () u64,
         mutex: std.Io.Mutex = .init,
 
@@ -520,7 +530,7 @@ pub fn AntiReplayStore(comptime capacity: usize) type {
         /// Start with another clock. It must not go backwards, and time the
         /// system spends suspended must count.
         pub fn initWithClock(now_ms: *const fn () u64) Self {
-            return .{ .started_ms = now_ms(), .now_ms = now_ms };
+            return .{ .complete_since_ms = now_ms(), .now_ms = now_ms };
         }
 
         /// The value for `Config.persistent_anti_replay_store`.
@@ -541,12 +551,15 @@ pub fn AntiReplayStore(comptime capacity: usize) type {
             for (self.entries[0..self.used]) |*entry| {
                 if (std.mem.eql(u8, &entry.random, &random)) return false;
             }
-            if (isRecent(self.started_ms, now)) return error.BackendUnavailable;
-            if (self.used == capacity and isRecent(self.entries[self.next].added_ms, now)) return error.BackendUnavailable;
-
+            if (self.used == capacity and isRecent(self.entries[self.next].added_ms, now)) {
+                self.complete_since_ms = now;
+                return error.BackendUnavailable;
+            }
             self.entries[self.next] = .{ .random = random, .added_ms = now };
             self.next = (self.next + 1) % capacity;
             self.used = @min(self.used + 1, capacity);
+            // Recorded all the same: it must not be accepted later either.
+            if (isRecent(self.complete_since_ms, now)) return error.BackendUnavailable;
             return true;
         }
 
@@ -557,7 +570,7 @@ pub fn AntiReplayStore(comptime capacity: usize) type {
             defer self.mutex.unlock(io);
             self.used = 0;
             self.next = 0;
-            self.started_ms = self.now_ms();
+            self.complete_since_ms = self.now_ms();
         }
 
         /// A time in the future counts as recent.
@@ -576,10 +589,11 @@ test "AntiReplayStore: the system clock starts with a refusal" {
     var store = AntiReplayStore(2).init();
     try std.testing.expectError(error.BackendUnavailable, store.interface().checkAndAdd(@splat(1)));
     // As if it had been started one period earlier.
-    try std.testing.expect(store.started_ms > 0);
-    store.started_ms -|= replay_period_ms + 1;
-    try std.testing.expect(try store.interface().checkAndAdd(@splat(1)));
+    try std.testing.expect(store.complete_since_ms > 0);
+    store.complete_since_ms -|= replay_period_ms + 1;
     try std.testing.expect(!try store.interface().checkAndAdd(@splat(1)));
+    try std.testing.expect(try store.interface().checkAndAdd(@splat(2)));
+    try std.testing.expect(!try store.interface().checkAndAdd(@splat(2)));
 }
 
 /// Limits on 0-RTT early data usage (RFC 8446 §8.3).

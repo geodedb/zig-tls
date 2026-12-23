@@ -34,8 +34,10 @@ fn negotiate(mode: tls13.TransportMode, client_names: Names, server_names: Names
     defer server.deinit();
     fixtures.relay(arena, &client, &server) catch |err| {
         // Whichever side refused says why.
-        const alert = if (server.phase == .terminated) try poll(arena, &server, .Initial) else try poll(arena, &client, .Handshake);
-        try testing.expectEqualSlices(u8, &no_application_protocol, alert);
+        if (server.phase == .terminated)
+            try fixtures.expectAlert(arena, &server, .Initial, no_application_protocol)
+        else
+            try fixtures.expectAlert(arena, &client, .Handshake, no_application_protocol);
         return err;
     };
     try testing.expect(client.handshakeComplete() and server.handshakeComplete());
@@ -79,7 +81,7 @@ test "negotiation: a QUIC client refuses a server that selected no protocol" {
             continue;
         }
         try testing.expectError(error.AlpnNegotiationFailed, result);
-        try testing.expectEqualSlices(u8, &no_application_protocol, try poll(arena, &client, .Handshake));
+        try fixtures.expectAlert(arena, &client, .Handshake, no_application_protocol);
     }
 }
 
@@ -117,7 +119,27 @@ test "negotiation: no retry for a client that repeats the empty list or lacks ou
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
-    try testing.expectError(error.UnsupportedKeyShareGroup, server.processCrypto(.Initial, try client.clientHello(.{ .empty_share = true, .supported_groups = &.{.secp256r1} })));
+    try testing.expectError(error.NoSharedGroup, server.processCrypto(.Initial, try client.clientHello(.{ .empty_share = true, .supported_groups = &.{.secp256r1} })));
+}
+
+test "negotiation: no retry for a group the client does not list" {
+    // It would have to abort (RFC 8446 §4.1.4).
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
+        var config = fixtures.serverConfig();
+        config.transport_mode = mode;
+        var server = try Context.init(config, .{});
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        const hello = try client.clientHello(.{ .wrong_group = true, .supported_groups = &.{.secp256r1} });
+        try testing.expectError(error.NoSharedGroup, server.processCrypto(.Initial, hello));
+        try testing.expect(!server.hrr_sent);
+        // handshake_failure (§4.1.1), and no HelloRetryRequest before it.
+        try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 40 });
+    }
 }
 
 test "negotiation: the server keeps only so many ALPN names" {

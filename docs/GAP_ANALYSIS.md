@@ -20,8 +20,8 @@
 | Critical | 8        | 8      | 0        | 0          | 0    |
 | High     | 24       | 24     | 0        | 0          | 0    |
 | Medium   | 52       | 50     | 1        | 1          | 0    |
-| Low      | 59       | 51     | 6        | 1          | 3    |
-| **Total**| **143**  | **134**| **7**    | **2**      | **3** |
+| Low      | 59       | 51     | 6        | 1          | 2    |
+| **Total**| **143**  | **134**| **7**    | **2**      | **2** |
 
 The Open column was recounted on 2026-12-23. The other columns date from
 2026-04-27 and were not recounted; they do not add up with it.
@@ -37,7 +37,6 @@ This covers the entries listed as open in this ledger.
 | GAP-0140 | Fixed after this check | Moved to `docs/GAP_ANALYSIS_RESOLVED.md` |
 | GAP-0141 | Open | `src/quic_transport_params.zig:111-112`; no caller |
 | GAP-0137 | Open only through GAP-0141 | |
-| GAP-0146 | Open; new on 2026-12-23 | `hash_kind` in `src/tls13/context.zig`; no hash field beside `Config.external_psk` |
 | HIGH-006 (#37) | Closed, but not by the 2026-01-30 change | See the correction in that section |
 
 ### Cycle 9 / Phase 4 Net Delta (2026-04-27 gap-issue-tracker sync)
@@ -1217,18 +1216,6 @@ All 11 remaining open issues from the third review have been implemented:
 - **Labels:** `gap`, `rfc::8446`, `severity::medium`, `priority::medium`, `type::security`, `cwe::345`
 - **Created:** 2026-05-02
 - **Resolved:** 2026-05-02
-
-### GAP-0146: An external PSK follows the hash of the first cipher suite [OPEN]
-
-- **Category:** Bug / Interoperability
-- **Severity:** Low
-- **Status:** Open (2026-12-23)
-- **Requirement source:** RFC 8446 §4.2.11: an external PSK is tied to one hash, SHA-256 if none was agreed.
-- **Current state (evidence):** `src/tls13/config.zig` has `external_psk` but no field for its hash. A client computes the binder with the hash of its first configured cipher suite (`src/tls13/context.zig`, `offeredPskHash`).
-- **Impact/Risk:** A client whose first suite uses SHA-384 cannot use a PSK that was agreed for SHA-256. The handshake then needs a certificate or fails.
-- **Workaround:** List a suite with the hash of the PSK first.
-- **Acceptance criteria:** The application can state the hash, SHA-256 is the default, and the PSK is not used with a suite of another hash.
-- **Created:** 2026-12-23
 
 ### GAP-0141: Dead `encodeVarint`/`decodeVarint` re-exports in src/quic_transport_params.zig [OPEN]
 

@@ -14,9 +14,11 @@
 //
 // We construct a minimal Client-role Context with a zero-length QUIC
 // transport_parameters blob (satisfies RFC 9001 §8.2 presence check but
-// carries no semantic payload). The capture harness does NOT start a
-// real handshake -- it simply feeds each fixture into `processCrypto` at
-// the Initial level as if the peer had sent CRYPTO frame payload. The
+// carries no semantic payload). The harness starts the handshake, because a
+// client that has not sent its ClientHello refuses every input alike, and
+// then feeds each fixture into `processCrypto` at the Initial level as if the
+// server had answered with it. The ClientHello is random, but no outcome
+// depends on its random parts. The
 // parser reaches `parseHandshakeOne` followed by `dispatchHandshake`
 // and either returns an error or (for well-formed inputs) transitions
 // state. We record the resulting error tag, not the wire output.
@@ -24,7 +26,7 @@
 // A Client-role context feeding arbitrary bytes at Initial level exercises:
 //   * length-prefix / truncation handling in parseHandshakeOne
 //   * handshake-type dispatch in dispatchHandshake
-//   * UnexpectedMessage guards (most fixtures will hit this)
+//   * UnexpectedMessage guards for everything but a ServerHello
 //   * allocator pressure on malformed length fields
 //   * CRYPTO buffer overflow guard (SEC-018, 64KiB cap)
 //
@@ -154,6 +156,7 @@ fn captureOne(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, input: []const u8
         .supported_groups = &.{tls13_full.NamedGroup.x25519},
         .supported_signature_schemes = &.{tls13_full.SignatureScheme.ed25519},
         .quic_transport_parameters = tp_bytes,
+        .server_name = "example.com",
     };
 
     var ctx = tls13.Context.init(config, .{}) catch |e| {
@@ -161,6 +164,9 @@ fn captureOne(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, input: []const u8
         return;
     };
     defer ctx.deinit();
+
+    // A failure here is a broken harness, not an outcome.
+    try ctx.startClientHandshake();
 
     const outcome: ErrorTag = if (ctx.processCrypto(.Initial, input)) |_| .ok else |e| tagFor(e);
     try buf.append(gpa, @intFromEnum(outcome));

@@ -51,7 +51,7 @@ fn expectMalformed(kind: u16, cases: []const []const u8) !void {
         const message = try tls13.encodeHandshake(arena, .client_hello, body);
         try testing.expectError(error.MalformedExtensions, server.processCrypto(.Initial, message));
         const decode_error = [_]u8{ 2, 50 };
-        try testing.expectEqualSlices(u8, &decode_error, try fixtures.poll(arena, &server, .Initial));
+        try fixtures.expectAlert(arena, &server, .Initial, decode_error);
     }
 }
 

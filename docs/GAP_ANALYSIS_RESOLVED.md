@@ -74,6 +74,22 @@
 
 ---
 
+## Second handshake review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-120 | 0-RTT refused by a starting or full `AntiReplayStore` could be accepted from a copy later, after the client had sent the data again | Security, Low | The store records what it refuses; without room for that it refuses all 0-RTT for another `replay_period_ms` | `tests/security/early_data_rules.zig` |
+| SEC-121 | The resumption master secret was never derived, so applications could not compute the PSK of a ticket | Security, Medium | `Context.resumptionPsk` (RFC 8446 §4.6.1) | `tests/security/ticket_psk.zig` |
+| SEC-122 | HelloRetryRequest for a group the client does not list | Bug, Low | `NoSharedGroup`, alert handshake_failure (§4.1.1) | `tests/security/negotiation_rules.zig` |
+| SEC-123 | Unauthenticated peers could write to a server's log above debug level | Security, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
+| SEC-124 | Alerts queued as CRYPTO data in `.quic` mode | Bug, Low | Not queued (RFC 9001 §4.8); `Context.sentAlert` | `tests/security/protocol_rules.zig` |
+| GAP-0146 | An external PSK followed the hash of the first cipher suite | Bug, Low | `Config.external_psk_hash`, default SHA-256 (RFC 8446 §4.2.11) | `tests/security/external_psk.zig` |
+
+Still open: a ClientHello whose ticket age is more than 10 seconds ahead of the
+server's clock is refused 0-RTT without being recorded, and a copy passes the check
+once the ages match. Only a client with a wrong clock sends one. The store cannot
+help, since that may be days later.
+
 ## Handshake review fixes (2026-12-23)
 
 | Finding | Category | Resolution | Tests |
@@ -83,14 +99,13 @@
 | Client transcript fixed to the hash of the first suite | Bug, Medium | The server's choice decides. The PSK hash follows from the ticket, and a PSK is dropped after a HelloRetryRequest for another hash or refused with such a suite | `tests/security/resumption_hash.zig` |
 | ALPN not enforced over QUIC | Security | `AlpnNegotiationFailed` on both sides if only one uses ALPN (RFC 9001 §8.1) | `tests/security/negotiation_rules.zig` |
 | Honest clients refused | Bug | No ALPN in `.tls` mode, a ticket of another hash and an empty key_share list are now handled | `tests/security/negotiation_rules.zig`, `resumption_hash.zig` |
-| Handshake secret kept after the handshake | Security, Low | Wiped at the end of `ensureApplicationSecrets`, its last reader | `tests/security/secret_wipe.zig` |
+| Handshake secret kept after the handshake | Security, Low | Wiped once the resumption master secret, its last use, is derived | `tests/security/secret_wipe.zig` |
 | Repeated transport parameters and trailing bytes accepted | Security, Low | `TransportParameters.decode` returns `InvalidParameter`. Repeated unknown parameters are still ignored | `tests/security/sec068_tp_dup_cid.zig` |
 | KeyUpdate before our Finished | Bug, Low | `sendKeyUpdate` requires `handshakeComplete`; an answer the peer is owed waits for it | `tests/security/callback_lifetimes.zig` |
 | ClientHello logged as an error | Bug, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
 | Unbounded number of ALPN names | Security, Low | At most 64 names are kept, later ones count as unknown | `tests/security/negotiation_rules.zig` |
-
-Still open: an external PSK is used with the hash of the first configured cipher
-suite, because `Config` has no field for its hash.
+| External PSK used with the hash of any suite | Bug | `Config.external_psk_hash`, SHA-256 by default (RFC 8446 §4.2.11); not offered or passed over with other suites | `tests/security/external_psk.zig` |
+| Cipher suite of early data unknown to the client | Bug | `Config.resumption_cipher_suite` and `Context.earlyDataCipherSuite` (§4.2.10); a confirmation for another suite is refused | `tests/security/early_data_suite.zig` |
 
 ## Handshake protocol fixes (2026-12-22)
 

@@ -80,7 +80,7 @@ Each of these can refuse a peer that was accepted before:
 - New errors. An exhaustive `switch` over these sets no longer compiles until it
   handles them:
   - `HandshakeError`: `UnsolicitedExtension`, `CertificateRevoked`,
-    `CrlValidationFailed` and `SctVerificationFailed`.
+    `CrlValidationFailed`, `SctVerificationFailed` and `NoSharedGroup`.
   - Functions of `record.AeadCipher`: `CryptoBackendFailure`. It is in the set in
     every build, but only a FIPS provider can cause it.
   - `ocsp.OcspError` and `ocsp.ComputeDigestError`: `DigestFailed`.
@@ -97,6 +97,27 @@ Each of these can refuse a peer that was accepted before:
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
 - Parsed ClientHellos are logged at debug level, not as errors.
+- An external PSK is used with SHA-256 unless the new `Config.external_psk_hash`
+  says otherwise (RFC 8446 section 4.2.11). It used to take the hash of the
+  negotiated or first configured cipher suite. **If you use an external PSK with
+  a SHA-384 suite**, set `external_psk_hash = .sha384` on client and server.
+  Otherwise the PSK is not used: the handshake needs a certificate or fails. A
+  server uses the PSK only if the first suite it shares with the client has that
+  hash.
+- A client no longer offers a ticket whose hash fits none of its cipher suites.
+- In `.quic` mode alerts are no longer queued for `pollCrypto`: a CRYPTO stream
+  carries none (RFC 9001 section 4.8). The new `Context.sentAlert` returns the
+  description for CONNECTION_CLOSE. **If you send the output of `pollCrypto` over
+  something other than QUIC**, set `transport_mode = .tls` to keep the alerts.
+- `localTransportParameters` and `metadataView` return the parameters from
+  `Config` before they are sent, and on a client.
+- A server without a key exchange group in common with the client fails with the
+  new `HandshakeError.NoSharedGroup` and the alert `handshake_failure`.
+- Refused ClientHellos, refused 0-RTT and installed secrets are logged at debug
+  level only, so that nobody can fill a server's log. Log the error of
+  `processCrypto` if you need them.
+- With `Config.resumption_cipher_suite` set, a client offers 0-RTT only if it
+  still has that suite, and refuses a server that accepts 0-RTT with another.
 - The client asks for a stapled OCSP response (`status_request`) with
   `require_ocsp` or `trusted_ct_logs`, and for SCTs
   (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
@@ -172,6 +193,11 @@ These valid peers were refused:
   `ocsp.mustStaple`.
 - `x509.namesMatch`, `x509.checkIpNameConstraints`,
   `x509.NameConstraints.deinit` and `sig.rsaKeySizeAccepted`.
+- `Config.external_psk_hash`, `Config.resumption_cipher_suite`, and
+  `Context.earlyDataCipherSuite`: the suite that protects early data.
+- `Context.resumptionPsk`: the PSK of a ticket (RFC 8446 section 4.6.1). Until now
+  an application could not compute it.
+- `Context.sentAlert` and `HandshakeError.NoSharedGroup`.
 
 ## [0.1.32] - 2026-12-22
 
