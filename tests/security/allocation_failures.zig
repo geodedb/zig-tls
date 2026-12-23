@@ -89,18 +89,30 @@ test "a failed allocation leaks nothing in a resumed handshake" {
     try expectNoLeaks(.{ .client = client, .server = server, .server_callbacks = .{ .on_ticket_lookup = fixtures.lookupTicket } });
 }
 
+/// The body of a CertificateRequest: `context`, then signature_algorithms with
+/// ed25519.
+fn certificateRequest(comptime context: []const u8) []const u8 {
+    return [_]u8{context.len} ++ context ++ "\x00\x08" ++ "\x00\x0d\x00\x04\x00\x02\x08\x07";
+}
+
 /// A client gets a CertificateRequest that has a context, which our own server
-/// never sends (RFC 8446 §4.3.2).
-fn requestWithContext(arena: std.mem.Allocator, config: tls13.Config) !void {
+/// never sends (RFC 8446 §4.3.2), and further ones after the handshake.
+fn requestsWithContext(arena: std.mem.Allocator, config: tls13.Config) !void {
     var client = try tls13.Context.init(config, .{});
     defer client.deinit();
     try client.startClientHandshake();
     var server = hostile.Server.init(arena);
     try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
     try server.encryptedExtensions();
-    // Context "ctx1", then signature_algorithms with ed25519.
-    try server.flight.send(.certificate_request, "\x04ctx1" ++ "\x00\x08" ++ "\x00\x0d\x00\x04\x00\x02\x08\x07");
+    try server.flight.send(.certificate_request, certificateRequest("ctx1"));
+    try server.flight.certificate(certs.ed25519);
+    try server.certificateVerify(certs.ed25519_key);
+    try server.flight.finished();
     try client.processCrypto(.Handshake, try server.flight.take());
+    _ = try fixtures.poll(arena, &client, .Handshake);
+    inline for (.{ "ctx2", "", "longer context", "ctx4" }) |context| {
+        try client.processCrypto(.Application, try tls13.encodeHandshake(arena, .certificate_request, certificateRequest(context)));
+    }
 }
 
 test "a failed allocation frees the context of a CertificateRequest once" {
@@ -109,11 +121,12 @@ test "a failed allocation frees the context of a CertificateRequest once" {
     var config = fixtures.clientConfig();
     config.client_cert_der = certs.client_chain_leaf;
     config.client_key_der = certs.client_chain_leaf_key;
+    config.post_handshake_auth = true;
     var index: usize = 0;
     while (true) : (index += 1) {
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
         config.allocator = failing.allocator();
-        const result = requestWithContext(arena_state.allocator(), config);
+        const result = requestsWithContext(arena_state.allocator(), config);
         if (!failing.has_induced_failure) break try result;
         result catch {};
     }

@@ -252,6 +252,9 @@ const cipherSuiteHash = types.cipherSuiteHash;
 /// from a callback during `processCrypto` propagates to the caller and is
 /// terminal, like any other processCrypto error (on_handshake_metadata is the
 /// exception: its errors are logged and ignored).
+///
+/// A callback must not call `deinit`: the Context still uses its buffers. To end
+/// the connection, return an error or call `sendFatalAlert` or `sendCloseNotify`.
 pub const Callbacks = struct {
     /// Called when a new traffic secret becomes available during handshake.
     /// RFC 8446 §7.1: Traffic secrets are derived progressively during handshake
@@ -891,7 +894,8 @@ pub const Context = struct {
         }
     }
 
-    /// Cleans up the context, freeing resources and resetting state.
+    /// Cleans up the context, freeing resources and resetting state. Call it
+    /// once, and not from a callback.
     pub fn deinit(self: *Context) void {
         // Observability: if the handshake never reached
         // `application_ready`, close the span now as a failure with
@@ -1585,6 +1589,8 @@ pub const Context = struct {
     }
 
     /// Returns the stored ClientHello view if one has been processed (server role).
+    /// It is valid until the next `processCrypto` or `deinit`: after a
+    /// HelloRetryRequest the second ClientHello replaces the first.
     pub fn clientHello(self: *const Context) ?ClientHelloView {
         return self.state.clientHello();
     }
