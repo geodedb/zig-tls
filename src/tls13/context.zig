@@ -1700,19 +1700,22 @@ pub const Context = struct {
         // extension body is permitted; only a fully absent extension violates.
         const tp = try self.transportParametersFrom(ch.quic_transport_parameters) orelse return;
 
-        var decoded_tp = transport_params.TransportParameters.decode(tp, self.allocator) catch {
-            return HandshakeError.InvalidTransportParameters;
+        try self.storePeerTransportParameters(tp);
+    }
+
+    /// Check the peer's transport parameters (RFC 9000 §7.4, §18.2) and keep a
+    /// copy. What depends on the connection, such as the connection IDs of RFC
+    /// 9000 §7.3, is for the QUIC stack to check.
+    fn storePeerTransportParameters(self: *Context, tp: []const u8) !void {
+        var decoded = transport_params.TransportParameters.decode(tp, self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return HandshakeError.InvalidTransportParameters,
         };
-        defer decoded_tp.deinit(self.allocator);
-        decoded_tp.validateClientRole() catch {
-            return HandshakeError.InvalidTransportParameters;
-        };
+        defer decoded.deinit(self.allocator);
+        if (self.config.role == .Server) decoded.validateClientRole() catch return HandshakeError.InvalidTransportParameters;
 
         const tp_copy = try self.allocator.dupe(u8, tp);
-        errdefer self.allocator.free(tp_copy);
-        if (self.peer_quic_transport_parameters) |old| {
-            self.allocator.free(old);
-        }
+        if (self.peer_quic_transport_parameters) |old| self.allocator.free(old);
         self.peer_quic_transport_parameters = tp_copy;
     }
 
@@ -3990,15 +3993,7 @@ pub const Context = struct {
         // Parse EncryptedExtensions message
         const parsed = try tls13_full.parseEncryptedExtensions(body);
 
-        if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| {
-            // Store peer transport parameters
-            const tp_copy = try self.allocator.dupe(u8, tp);
-            errdefer self.allocator.free(tp_copy);
-            if (self.peer_quic_transport_parameters) |old| {
-                self.allocator.free(old);
-            }
-            self.peer_quic_transport_parameters = tp_copy;
-        }
+        if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| try self.storePeerTransportParameters(tp);
 
         // RFC 7301: Store negotiated ALPN
         if (parsed.alpn) |alpn| {
