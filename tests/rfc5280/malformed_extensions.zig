@@ -153,3 +153,36 @@ test "RFC 5280 §4.1: malformed Extension entries reject the certificate" {
         };
     }
 }
+
+test "RFC 5280 §4.1.1: a certificate without a readable signature is rejected when parsed" {
+    // PERF-214: parseCert left the fields empty and validateChain parsed the
+    // certificate a second time to find out why.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try certWith(a, &.{});
+    var outer = asn1.Decoder.init(good);
+    var fields = asn1.Decoder.init(try outer.readSequence());
+    const tbs = try b.tlv(a, 0x30, &.{try fields.readSequence()});
+    const alg = try b.tlv(a, 0x30, &.{try fields.readSequence()});
+    const sig = try b.tlv(a, 0x03, &.{(try fields.readTLV()).val});
+
+    const rebuilt = try x509.parseCert(alloc, try b.tlv(a, 0x30, &.{ tbs, alg, sig }));
+    defer rebuilt.deinit(alloc);
+    try std.testing.expect(rebuilt.sig_algo_oid.len > 0 and rebuilt.sig_value.len > 0);
+
+    const bad = [_][]const []const u8{
+        &.{tbs},
+        &.{ tbs, alg },
+        &.{ tbs, sig },
+        &.{ tbs, "\x30\x00", sig }, // AlgorithmIdentifier without an OID
+        &.{ tbs, alg, "\x04\x01\x00" }, // signature not a BIT STRING
+        &.{ tbs, alg, "\x03\x01\x00" }, // empty signature
+    };
+    for (bad, 0..) |parts, i| {
+        expectRejected(try b.tlv(a, 0x30, parts)) catch |e| {
+            std.debug.print("certificate shape #{d} accepted\n", .{i});
+            return e;
+        };
+    }
+}
