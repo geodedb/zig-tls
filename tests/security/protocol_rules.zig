@@ -47,11 +47,18 @@ fn clientAfterAlpn(arena: std.mem.Allocator, offered: ?[]const []const u8, answe
 test "alpn: a client refuses a protocol it did not offer" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    for ([_]?[]const []const u8{ &.{ "h3", "hq" }, &.{}, null }) |offered| {
-        const result = try clientAfterAlpn(arena_state.allocator(), offered, &.{ 0, 3, 2, 'h', '2' });
-        try testing.expectEqual(@as(?anyerror, error.ForbiddenExtension), result.err);
+    // RFC 8446 §4.2: a wrong answer is illegal_parameter, an answer to an
+    // extension we did not send is unsupported_extension.
+    const Case = struct { offered: ?[]const []const u8, err: anyerror, alert: u8 };
+    for ([_]Case{
+        .{ .offered = &.{ "h3", "hq" }, .err = error.ForbiddenExtension, .alert = 47 },
+        .{ .offered = &.{}, .err = error.UnsolicitedExtension, .alert = 110 },
+        .{ .offered = null, .err = error.UnsolicitedExtension, .alert = 110 },
+    }) |case| {
+        const result = try clientAfterAlpn(arena_state.allocator(), case.offered, &.{ 0, 3, 2, 'h', '2' });
+        try testing.expectEqual(@as(?anyerror, case.err), result.err);
         try testing.expectEqual(@as(?[]const u8, null), result.selected);
-        try testing.expectEqualSlices(u8, &.{ 2, 47 }, result.alert);
+        try testing.expectEqualSlices(u8, &.{ 2, case.alert }, result.alert);
     }
 }
 
@@ -119,6 +126,19 @@ fn expectAlertAtInitial(arena: std.mem.Allocator, ctx: *Context, description: u8
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Handshake));
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Application));
     try testing.expectEqualSlices(u8, &.{ 2, description }, try poll(arena, ctx, .Initial));
+}
+
+test "alert: a client that offered no PSK calls a selected one unsupported" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    const hello = try server.serverHello(try poll(arena, &client, .Initial), &fixtures.psk);
+    try testing.expectError(error.UnexpectedPskExtension, client.processCrypto(.Initial, hello));
+    try expectAlertAtInitial(arena, &client, 110); // RFC 8446 §4.2
 }
 
 test "alert: a client that refuses the ServerHello answers at Initial" {

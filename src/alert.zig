@@ -360,7 +360,8 @@ test "fromHandshakeError - comprehensive mapping" {
     try std.testing.expectEqual(AlertDescription.illegal_parameter, fromHandshakeError(error.DowngradeAttempt));
     try std.testing.expectEqual(AlertDescription.unexpected_message, fromHandshakeError(error.DuplicateClientHello));
     try std.testing.expectEqual(AlertDescription.illegal_parameter, fromHandshakeError(error.MissingResumptionTicket));
-    try std.testing.expectEqual(AlertDescription.illegal_parameter, fromHandshakeError(error.UnexpectedPskExtension));
+    try std.testing.expectEqual(AlertDescription.unsupported_extension, fromHandshakeError(error.UnexpectedPskExtension));
+    try std.testing.expectEqual(AlertDescription.unsupported_extension, fromHandshakeError(error.UnsolicitedExtension));
     try std.testing.expectEqual(AlertDescription.illegal_parameter, fromHandshakeError(error.PskIndexOutOfRange));
     try std.testing.expectEqual(AlertDescription.decode_error, fromHandshakeError(error.TooManyKeyUpdates));
     try std.testing.expectEqual(AlertDescription.internal_error, fromHandshakeError(error.CryptoError));
