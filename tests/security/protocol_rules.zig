@@ -17,12 +17,13 @@ const serverConfig = fixtures.serverConfig;
 const poll = fixtures.poll;
 const relay = fixtures.relay;
 const runClient = fixtures.runClient;
+const overRecords = fixtures.overRecords;
 
 // ---------------------------------------------------------------------------
 // ALPN: the server selects one protocol the client offered (RFC 7301 §3.1, §3.2)
 // ---------------------------------------------------------------------------
 
-const AlpnResult = struct { err: ?anyerror, selected: ?[]const u8, alert: []const u8 };
+const AlpnResult = struct { err: ?anyerror, selected: ?[]const u8, alert: ?u8 };
 
 /// Run a client that offered `offered` up to EncryptedExtensions carrying the
 /// ALPN extension data `answer`.
@@ -41,7 +42,7 @@ fn clientAfterAlpn(arena: std.mem.Allocator, offered: ?[]const []const u8, answe
     return .{
         .err = err,
         .selected = if (client.negotiatedAlpn()) |name| try arena.dupe(u8, name) else null,
-        .alert = try poll(arena, &client, .Handshake),
+        .alert = if (client.sentAlert()) |alert| @intFromEnum(alert) else null,
     };
 }
 
@@ -59,7 +60,7 @@ test "alpn: a client refuses a protocol it did not offer" {
         const result = try clientAfterAlpn(arena_state.allocator(), case.offered, &.{ 0, 3, 2, 'h', '2' });
         try testing.expectEqual(@as(?anyerror, case.err), result.err);
         try testing.expectEqual(@as(?[]const u8, null), result.selected);
-        try testing.expectEqualSlices(u8, &.{ 2, case.alert }, result.alert);
+        try testing.expectEqual(@as(?u8, case.alert), result.alert);
     }
 }
 
@@ -77,7 +78,7 @@ test "alpn: a client refuses an answer that is not exactly one protocol" {
     }) |answer| {
         const result = try clientAfterAlpn(arena_state.allocator(), &.{ "h3", "hq" }, answer);
         try testing.expectEqual(@as(?anyerror, error.MalformedExtensions), result.err);
-        try testing.expectEqualSlices(u8, &.{ 2, 50 }, result.alert);
+        try testing.expectEqual(@as(?u8, 50), result.alert);
     }
 }
 
@@ -182,14 +183,14 @@ test "transport parameters: an endpoint's own are known from the start" {
 fn expectAlertAtInitial(arena: std.mem.Allocator, ctx: *Context, description: u8) !void {
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Handshake));
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Application));
-    try testing.expectEqualSlices(u8, &.{ 2, description }, try poll(arena, ctx, .Initial));
+    try fixtures.expectAlert(arena, ctx, .Initial, .{ 2, description });
 }
 
 test "alert: a client that offered no PSK calls a selected one unsupported" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try client.startClientHandshake();
     var server = hostile.Server.init(arena);
@@ -202,7 +203,7 @@ test "alert: a client that refuses the ServerHello answers at Initial" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try client.startClientHandshake();
     var server = hostile.Server.init(arena);
@@ -216,7 +217,7 @@ test "alert: a server that refuses the second ClientHello answers at Initial" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server = try Context.init(serverConfig(), .{});
+    var server = try Context.init(overRecords(serverConfig()), .{});
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
@@ -235,7 +236,7 @@ test "alert: a client whose embedder refuses the Handshake keys answers at Initi
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{ .on_secret_available = Refuse.onSecret });
+    var client = try Context.init(overRecords(clientConfig()), .{ .on_secret_available = Refuse.onSecret });
     defer client.deinit();
     try testing.expectError(error.NoRoomForKeys, runClient(arena, &client, .complete));
     try expectAlertAtInitial(arena, &client, 80);
@@ -245,10 +246,10 @@ test "alert (control): with Handshake keys the alert goes out at Handshake" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try testing.expectError(error.UnexpectedMessage, runClient(arena, &client, .no_encrypted_extensions));
-    try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Handshake));
+    try fixtures.expectAlert(arena, &client, .Handshake, .{ 2, 10 });
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +336,7 @@ test "key update: QUIC refuses the message before touching a key" {
             try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Application, &.{ 24, 0, 0, 1, request }));
             try testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
             // Only the alert: no answering KeyUpdate.
-            try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, ctx, .Application));
+            try fixtures.expectAlert(arena, ctx, .Application, .{ 2, 10 });
         }
     }
 }
@@ -464,7 +465,7 @@ test "phase: a message received after the handshake moves it to post_handshake" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try runClient(arena, &client, .complete);
     try testing.expectEqual(tls13.HandshakePhase.application_ready, client.phase);
@@ -477,7 +478,7 @@ test "phase: a message received after the handshake moves it to post_handshake" 
     try testing.expect(client.handshakeComplete());
     try client.processCrypto(.Application, &ticket);
     try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Application, &.{ 20, 0, 0, 0 }));
-    try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Application));
+    try fixtures.expectAlert(arena, &client, .Application, .{ 2, 10 });
 }
 
 // ---------------------------------------------------------------------------
@@ -516,7 +517,7 @@ test "bounds: a retry cookie too long to echo ends the handshake with an error" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(overRecords(clientConfig()), .{});
     defer client.deinit();
     try client.startClientHandshake();
     var server = hostile.Server.init(arena);
@@ -560,7 +561,7 @@ test "key share: a server never uses a P-256 share, compressed or not" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (try p256GeneratorShares(arena)) |share| {
-        var server = try Context.init(serverConfig(), .{});
+        var server = try Context.init(overRecords(serverConfig()), .{});
         defer server.deinit();
         var client = try hostile.Client.init(arena);
         defer client.deinit();
@@ -580,7 +581,7 @@ test "key share: a client never uses a P-256 share, compressed or not" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (try p256GeneratorShares(arena)) |share| {
-        var client = try Context.init(clientConfig(), .{});
+        var client = try Context.init(overRecords(clientConfig()), .{});
         defer client.deinit();
         try client.startClientHandshake();
         _ = try poll(arena, &client, .Initial);

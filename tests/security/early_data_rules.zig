@@ -441,7 +441,7 @@ test "early data: over TLS records the server counts it against the limit" {
         try peer.server.recordEarlyData(500);
         try testing.expectError(error.UnexpectedMessage, peer.server.recordEarlyData(1));
         try testing.expectEqual(tls13.HandshakePhase.terminated, peer.server.phase);
-        try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(peer.arena_state.allocator(), &peer.server, .Handshake));
+        try fixtures.expectAlert(peer.arena_state.allocator(), &peer.server, .Handshake, .{ 2, 10 });
     }
 }
 

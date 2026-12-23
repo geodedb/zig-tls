@@ -108,7 +108,7 @@ test "GAP-0133: InvalidAlert on non-2-byte payload" {
 
 test "GAP-0134: sendCloseNotify writes 2-byte warning close_notify to outbound" {
     const alloc = std.testing.allocator;
-    const config = Config{ .role = .Client, .allocator = alloc };
+    const config = Config{ .role = .Client, .allocator = alloc, .transport_mode = .tls };
     var ctx = try Context.init(config, .{});
     defer ctx.deinit();
 
@@ -125,7 +125,7 @@ test "GAP-0134: sendCloseNotify writes 2-byte warning close_notify to outbound" 
 
 test "GAP-0134: sendFatalAlert writes 2-byte fatal alert" {
     const alloc = std.testing.allocator;
-    const config = Config{ .role = .Client, .allocator = alloc };
+    const config = Config{ .role = .Client, .allocator = alloc, .transport_mode = .tls };
     var ctx = try Context.init(config, .{});
     defer ctx.deinit();
 

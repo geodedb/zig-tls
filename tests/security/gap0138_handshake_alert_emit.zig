@@ -32,6 +32,8 @@ fn makeClientCtx() !tls13.Context {
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
         .quic_transport_parameters = &[_]u8{},
+        // Over QUIC there is only `sentAlert` (RFC 9001 §4.8).
+        .transport_mode = .tls,
     }, .{});
 }
 
@@ -42,6 +44,7 @@ fn assertFatalAlert(ctx: *tls13.Context, level: tls13.EncryptionLevel, descripti
     try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqual(@as(u8, 2), out[0]); // fatal
     try testing.expectEqual(description, out[1]);
+    try testing.expectEqual(description, @intFromEnum(ctx.sentAlert().?));
 }
 
 test "GAP-0138: unexpected_message alert on ClientHello to client" {
