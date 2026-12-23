@@ -575,9 +575,9 @@ config.persistent_anti_replay_store = replay_store.interface();
 ```
 
 It holds every ClientHello for 30 seconds (`replay_period_ms`), longer than one
-could be replayed. When it is full, and for the first 30 seconds after `init`, it
-refuses 0-RTT and the handshake goes on as 1-RTT. Capacity: 0-RTT handshakes per
-second times 30. Servers that accept each other's tickets have to share a store:
+could be replayed. For the first 30 seconds after `init`, and for 30 seconds after
+a ClientHello that found it full, it refuses 0-RTT and the handshake goes on as
+1-RTT. Capacity: 0-RTT handshakes per second times 30. Servers that accept each other's tickets have to share a store:
 implement `PersistentAntiReplayStore` (see [RUNBOOK.md](RUNBOOK.md)).
 
 `AntiReplayWindow` and `AntiReplayWindowSized(N)` drop their oldest entry by

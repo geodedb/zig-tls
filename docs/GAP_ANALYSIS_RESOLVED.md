@@ -57,7 +57,7 @@ help, since that may be days later.
 | Client transcript fixed to the hash of the first suite | Bug, Medium | The server's choice decides. The PSK hash follows from the ticket, and a PSK is dropped after a HelloRetryRequest for another hash or refused with such a suite | `tests/security/resumption_hash.zig` |
 | ALPN not enforced over QUIC | Security | `AlpnNegotiationFailed` on both sides if only one uses ALPN (RFC 9001 §8.1) | `tests/security/negotiation_rules.zig` |
 | Honest clients refused | Bug | No ALPN in `.tls` mode, a ticket of another hash and an empty key_share list are now handled | `tests/security/negotiation_rules.zig`, `resumption_hash.zig` |
-| Handshake secret kept after the handshake | Security, Low | Wiped at the end of `ensureApplicationSecrets`, its last reader | `tests/security/secret_wipe.zig` |
+| Handshake secret kept after the handshake | Security, Low | Wiped once the resumption master secret, its last use, is derived | `tests/security/secret_wipe.zig` |
 | Repeated transport parameters and trailing bytes accepted | Security, Low | `TransportParameters.decode` returns `InvalidParameter`. Repeated unknown parameters are still ignored | `tests/security/sec068_tp_dup_cid.zig` |
 | KeyUpdate before our Finished | Bug, Low | `sendKeyUpdate` requires `handshakeComplete`; an answer the peer is owed waits for it | `tests/security/callback_lifetimes.zig` |
 | ClientHello logged as an error | Bug, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
