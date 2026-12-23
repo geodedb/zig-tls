@@ -395,6 +395,8 @@ RFC 8446 Section 5.5 limits enforced:
 - ChaCha20-Poly1305: 2^32 messages
 - Both: 2^36 authentication failures
 
+QUIC must set lower limits itself: 2^23 packets for AES-GCM (RFC 9001 Section 6.6).
+
 ### Transcript Integrity
 
 - Every message of the handshake is included in the transcript hash; post-handshake messages are not
