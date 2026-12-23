@@ -114,15 +114,15 @@ and HelloRetryRequest parsers, which previously used a known-types-only
 
 ## Signature algorithm support (RFC 8446 §4.2.3, RFC 5280 §6)
 
-`verifyCertSig` (`src/x509.zig`) verifies certificate-chain and OCSP signatures
-for:
+`verifySignedData` (`src/x509.zig`) verifies signatures on certificates, CRLs and
+OCSP responses for:
 
 | Scheme | Certificate sig | CertificateVerify | Notes |
 |--------|-----------------|-------------------|-------|
 | Ed25519 | [x] | [x] | |
 | ECDSA P-256 / SHA-256 | [x] | [x] | |
 | ECDSA P-384 / SHA-384 | [x] | [x] | |
-| RSA-PSS (rsae) SHA-256 | [x] | [x] | |
+| RSA-PSS (rsae) SHA-256 | [x] | [x] | Certificate signatures also with SHA-384/512, and with a salt shorter than the digest except in the FIPS build. |
 | RSA PKCS#1 v1.5 SHA-256/384/512 | [x] (NEWGAP-01) | [ ] by design | Cert sigs only; RFC 8446 §4.2.3 bans PKCS#1 v1.5 for the CertificateVerify handshake message, which is still rejected. |
 | ECDSA P-521 / SHA-512 | [ ] out-of-scope | [ ] out-of-scope | NEWGAP-02: no constant-time P-521 primitive in the Zig 0.16 stdlib (`std.crypto` ships P-256/P-384 only). The enum value exists to parse legacy advertisements; it is not advertised by default (`Config.supported_signature_schemes` defaults to `[ed25519]`) and is rejected fail-closed (`error.UnsupportedSignatureScheme` in `sig.zig`; `verifyCertSig` returns `false`). |
 

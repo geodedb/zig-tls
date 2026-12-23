@@ -2306,7 +2306,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// 1. Parse all certificates in the chain
 /// 2. **Leaf Certificate Checks**:
 ///    - Validity period (notBefore <= now <= notAfter)
-///    - Server name matches SubjectAltName or CN
+///    - Server name matches the SubjectAltName, or the CN if there is none
 ///    - ExtendedKeyUsage contains id-kp-serverAuth
 ///    - KeyUsage contains digitalSignature bit (if present)
 /// 3. **Intermediate Certificate Checks** (for each cert in positions 1..N-1):
@@ -2344,6 +2344,8 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `UnsupportedNameConstraint`: A name's form is constrained but not evaluated here
 /// - `NameConstraintsTooComplex`: Too many names times subtrees to check
 /// - `IssuerNameMismatch`: A certificate's issuer is not the subject of the next one
+/// - `ExplicitPolicyUnsupported`: A CA requires an explicit policy
+/// - `InvalidPolicyMapping`: A policy is mapped to or from anyPolicy
 /// - `UntrustedRoot`: Root SPKI rejected by trust store callback
 ///
 /// ## RFC References
