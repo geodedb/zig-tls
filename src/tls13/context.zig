@@ -2826,7 +2826,11 @@ pub const Context = struct {
     /// queued, and the traffic secrets stay in place to protect the alert until
     /// `deinit`. Called from a callback inside `processCrypto`, the secrets are
     /// wiped before that call returns; use the ones `on_secret_available` gave.
+    ///
+    /// On a context that is already `.terminated` it does nothing: the first
+    /// alert is final, and none is sent after a fatal one from the peer.
     pub fn sendCloseNotify(self: *Context) !void {
+        if (self.phase == .terminated) return;
         self.clearClientKeyShare();
         self.phase = .terminated;
         try self.queueAlert(.Application, .{ .level = .warning, .description = .close_notify });
@@ -2861,14 +2865,19 @@ pub const Context = struct {
     /// them the peer has no Handshake keys, so the alert goes out at Initial.
     /// Afterwards nothing is dropped: the peer needs our Finished, and any
     /// KeyUpdate, to read the alert.
+    ///
+    /// On a context that is already `.terminated` it only wipes the secrets: the
+    /// first alert is final, and none is sent after a fatal one from the peer.
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
+        if (self.phase == .terminated) return self.abortHandshake();
         const level: EncryptionLevel = switch (self.phase) {
             .initial => .Initial,
             // A client with Handshake keys has had an answer to its hello; what
             // it may still have queued at Initial is EndOfEarlyData.
             .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
                 (self.config.role == .Client or self.streams.buffer(.Initial).outbound.items.len == 0)) .Handshake else .Initial,
-            .application_ready, .post_handshake, .terminated => .Application,
+            .application_ready, .post_handshake => .Application,
+            .terminated => unreachable,
         };
         if (level != .Application) {
             for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();
