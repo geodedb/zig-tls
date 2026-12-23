@@ -244,19 +244,9 @@ pub fn verifyCertVerifySignature(
     if (!verified) return HandshakeError.InvalidSignature;
 }
 
-/// GAP-0838: per-connection trust anchors for the duration of one synchronous
-/// chain-validation call. The chain validator's `TrustStore` callback is a
-/// bare (stateless) function pointer, so we publish the anchor SPKIs through
-/// a thread-local that `anchorTrustStoreIsTrusted` reads. Safe because TLS
-/// handshake certificate validation runs synchronously on one connection's
-/// thread and never re-enters chain validation. Always saved/restored.
-threadlocal var tl_trusted_anchor_spkis: []const []const u8 = &.{};
-
-fn anchorTrustStoreIsTrusted(spki_der: []const u8) bool {
-    for (tl_trusted_anchor_spkis) |anchor_spki| {
-        if (std.mem.eql(u8, anchor_spki, spki_der)) return true;
-    }
-    return false;
+/// For a path whose end `validateWithAnchors` has already checked.
+fn trustPathEnd(_: []const u8) bool {
+    return true;
 }
 
 /// GAP-0838: leaf-only wrapper over `validateChainLeafAndIssuer` — validates
@@ -296,7 +286,7 @@ pub fn validateChainAndLeaf(
 /// leaf (needed for downstream CertificateVerify).
 ///
 /// GAP-0838: when `trusted_ca_der` is non-empty, validation is pinned to those
-/// caller-provided anchors — (a) each anchor's SPKI becomes the trust root,
+/// caller-provided anchors — (a) the path must end in one of them,
 /// and (b) the anchors that issued the presented chain are appended, so a
 /// server that sends only its leaf still chains up to a trusted CA
 /// (`validateWithAnchors`).
@@ -388,8 +378,10 @@ fn presentedAnchor(
 
 /// Build a complete path to a caller-pinned trust anchor and validate it.
 ///
-/// (a) Trust anchors by SPKI: each configured CA's SubjectPublicKeyInfo is
-///     the only trusted root for this call.
+/// (a) The path must end in one of the configured certificates, byte for byte.
+///     Comparing keys is not enough: an anchor is a name and a key (RFC 5280
+///     §6.1.1(d)). A sub-CA that is itself configured could sign itself under
+///     another name, without its constraints and those of its issuer.
 /// (b) Complete the chain (RFC 5280 §6.1): starting from the last
 ///     certificate the peer sent, append the configured anchor whose subject
 ///     is that certificate's issuer, until the path ends in a self-issued
@@ -406,6 +398,11 @@ fn presentedAnchor(
 ///     their root cross-signed by an older root (Let's Encrypt Root YR by
 ///     ISRG Root X1, GTS Root R4 by GlobalSign); the walk used to check that
 ///     cross-signed copy against its own key and reject the chain.
+///
+/// Every certificate on the path applies its own limits (name constraints, path
+/// length, validity), configured or not. A configured certificate that is not
+/// self-signed does not end a path: its issuer must be configured too, and the
+/// limits of both apply.
 fn validateWithAnchors(
     alloc: std.mem.Allocator,
     chain: [][]const u8,
@@ -426,16 +423,12 @@ fn validateWithAnchors(
     }
     var anchor_ders = std.ArrayList([]const u8).empty;
     defer anchor_ders.deinit(alloc);
-    var anchor_spkis = std.ArrayList([]const u8).empty;
-    defer anchor_spkis.deinit(alloc);
     try anchors.ensureTotalCapacity(alloc, trusted_ca_der.len);
     try anchor_ders.ensureTotalCapacity(alloc, trusted_ca_der.len);
-    try anchor_spkis.ensureTotalCapacity(alloc, trusted_ca_der.len);
     for (trusted_ca_der) |anchor_der| {
         const parsed = x509.parseCert(alloc, anchor_der) catch continue;
         anchors.appendAssumeCapacity(parsed);
         anchor_ders.appendAssumeCapacity(anchor_der);
-        anchor_spkis.appendAssumeCapacity(parsed.spki);
     }
 
     var effective = std.ArrayList([]const u8).empty;
@@ -461,11 +454,13 @@ fn validateWithAnchors(
         try effective.append(alloc, anchor_ders.items[next]);
     }
 
-    const prev = tl_trusted_anchor_spkis;
-    tl_trusted_anchor_spkis = anchor_spkis.items;
-    defer tl_trusted_anchor_spkis = prev;
+    // (a)
+    const path_end = effective.items[effective.items.len - 1];
+    const ends_at_anchor = for (anchor_ders.items) |der| {
+        if (std.mem.eql(u8, der, path_end)) break true;
+    } else false;
+    if (insecure == .secure and !ends_at_anchor) return HandshakeError.CertificateValidationFailed;
 
-    const anchor_ts = x509.TrustStore{ .isTrustedSpki = anchorTrustStoreIsTrusted };
     return x509.validateChainReturnLeafAndIssuer(
         alloc,
         effective.items,
@@ -473,7 +468,7 @@ fn validateWithAnchors(
         server_name,
         insecure,
         purpose,
-        anchor_ts,
+        .{ .isTrustedSpki = trustPathEnd },
     );
 }
 

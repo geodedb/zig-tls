@@ -371,6 +371,10 @@ fn myTrustCallback(spki_der: []const u8) bool {
 }
 ```
 
+The callback sees only the key. Trust only keys of roots without constraints,
+never a sub-CA's: its holder could sign itself again without them. Prefer
+`Config.trusted_ca_der`, which compares whole certificates.
+
 ### Name Constraints
 
 ```zig
