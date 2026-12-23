@@ -309,4 +309,5 @@ test {
     _ = @import("context/hello_retry.zig");
     _ = @import("context/cipher_negotiation.zig");
     _ = @import("context/alpn_selection.zig");
+    _ = @import("context/response_extensions.zig");
 }

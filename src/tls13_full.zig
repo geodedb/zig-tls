@@ -128,6 +128,8 @@ pub const KeyShareEntry = client_hello_mod.KeyShareEntry;
 pub const PskIdentity = client_hello_mod.PskIdentity;
 pub const PreSharedKey = client_hello_mod.PreSharedKey;
 pub const parseClientHello = client_hello_mod.parseClientHello;
+/// Internal: the host name a client sends as SNI, if any.
+pub const sniHostName = @import("tls13/messages/client_hello_handlers.zig").sniHostName;
 pub const parseClientHelloForGroup = client_hello_mod.parseClientHelloForGroup;
 pub const ClientHelloParams = client_hello_mod.ClientHelloParams;
 pub const ClientHelloResult = client_hello_mod.ClientHelloResult;
