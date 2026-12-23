@@ -47,9 +47,8 @@
 | KeyUpdate before our Finished | Bug, Low | `sendKeyUpdate` requires `handshakeComplete`; an answer the peer is owed waits for it | `tests/security/callback_lifetimes.zig` |
 | ClientHello logged as an error | Bug, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
 | Unbounded number of ALPN names | Security, Low | At most 64 names are kept, later ones count as unknown | `tests/security/negotiation_rules.zig` |
-
-Still open: an external PSK is used with the hash of the first configured cipher
-suite, because `Config` has no field for its hash.
+| External PSK used with the hash of any suite | Bug | `Config.external_psk_hash`, SHA-256 by default (RFC 8446 §4.2.11); not offered or passed over with other suites | `tests/security/external_psk.zig` |
+| Cipher suite of early data unknown to the client | Bug | `Config.resumption_cipher_suite` and `Context.earlyDataCipherSuite` (§4.2.10); a confirmation for another suite is refused | `tests/security/early_data_suite.zig` |
 
 ## Handshake protocol fixes (2026-12-22)
 
