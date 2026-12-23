@@ -656,6 +656,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sct", .module = sct_mod },
                 .{ .name = "quic_tls", .module = key_schedule_mod },
                 .{ .name = "zero_rtt", .module = zero_rtt_mod },
+                .{ .name = "x509", .module = x509_mod },
             },
         },
         .{
