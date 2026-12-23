@@ -483,6 +483,44 @@ test "validateStapledResponse - status unknown is refused" {
     try testing.expectError(error.CertStatusUnknown, validateAt("ocsp_tm", "ocsp_tm_unknown", now));
 }
 
+/// `response` with the byte at `offset` in the first `pattern` one higher. That
+/// byte is a length, so the field then runs past the end of its structure.
+fn withFieldCutShort(response: []const u8, pattern: []const u8, offset: usize) ![]u8 {
+    const start = std.mem.indexOf(u8, response, pattern) orelse return error.TestPatternNotFound;
+    const copy = try testing.allocator.dupe(u8, response);
+    copy[start + offset] += 1;
+    return copy;
+}
+
+test "validateStapledResponse - an optional field cut short is not taken for a missing one" {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/ocsp_leaf.der");
+    const ca_der = @embedFile("test_certs/ocsp_ca.der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+
+    for ([_]struct { pattern: []const u8, offset: usize }{
+        .{ .pattern = "\xa0\x11\x18\x0f" ++ "2036", .offset = 1 }, // nextUpdate
+        .{ .pattern = "\x05\x00\x04", .offset = 1 }, // hashAlgorithm parameters of the CertID
+    }) |field| {
+        const response = try withFieldCutShort(@embedFile("test_certs/ocsp_response_good.der"), field.pattern, field.offset);
+        defer a.free(response);
+        try testing.expectError(
+            error.MalformedResponse,
+            ocsp.validateStapledResponse(a, response, &leaf, leaf_der, .{ .cert = &ca, .der = ca_der }, good_this_update),
+        );
+    }
+
+    const certs = @embedFile("test_certs/ocsp_dg_ok.der");
+    const header = std.mem.indexOf(u8, certs, "\xa0\x82").?;
+    try testing.expectEqualSlices(u8, "\x30\x82", certs[header + 4 ..][0..2]);
+    const response = try withFieldCutShort(certs, certs[header..][0..6], 3);
+    defer a.free(response);
+    try testing.expectError(error.MalformedResponse, validateDelegatedDer(response));
+}
+
 // ============================================================================
 // Delegated responders (RFC 6960 §4.2.2.2)
 // ============================================================================
