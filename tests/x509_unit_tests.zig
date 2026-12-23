@@ -1098,3 +1098,87 @@ test "RSA-PSS certificate: issuer key with an 8k+1 bit modulus is rejected" {
     signature[255] = 2;
     try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, &signature, alloc));
 }
+
+// RFC 4055 §3.1: hash, MGF1 hash and salt length come from the
+// RSASSA-PSS-params. Fixtures: tests/test_certs/gen_rsa_pss_params.sh.
+fn selfSigned(der: []const u8, outer: []const u8) !bool {
+    const alloc = std.testing.allocator;
+    const cert = try x509.parseCert(alloc, der);
+    defer cert.deinit(alloc);
+    return x509.verifyCertificateSignedBy(&cert, outer, &cert, alloc);
+}
+
+test "RSA-PSS certificate: a salt shorter than the digest verifies" {
+    // The pinned fips release cannot verify an explicit salt length.
+    if (build_options.fips) return error.SkipZigTest;
+    const none = @embedFile("test_certs/rsa_pss_sha256_salt0.der");
+    try std.testing.expect(try selfSigned(none, none));
+    const omitted = @embedFile("test_certs/rsa_pss_sha256_salt20.der"); // DEFAULT 20
+    try std.testing.expect(try selfSigned(omitted, omitted));
+}
+
+test "RSA-PSS certificate: every supported digest verifies" {
+    const fixtures = [_][]const u8{
+        @embedFile("test_certs/rsa_pss_cert.der"), // SHA-256, 32
+        @embedFile("test_certs/rsa_pss_sha384_salt48.der"),
+        @embedFile("test_certs/rsa_pss_sha512_salt64.der"),
+    };
+    for (fixtures) |der| try std.testing.expect(try selfSigned(der, der));
+}
+
+test "RSA-PSS certificate: a salt longer than the digest is refused" {
+    const der = @embedFile("test_certs/rsa_pss_sha256_salt222.der");
+    try std.testing.expect(!try selfSigned(der, der));
+}
+
+test "RSA-PSS certificate: parameters that do not describe the signature are refused" {
+    const der = @embedFile("test_certs/rsa_pss_cert.der");
+    // The outer parameters end in: MGF1 hash OID, NULL, [2] INTEGER 32.
+    const salt = std.mem.lastIndexOf(u8, der, "\xA2\x03\x02\x01\x20").? + 4;
+    const changes = [_]struct { at: usize, to: u8 }{
+        .{ .at = salt, .to = 31 },
+        .{ .at = salt, .to = 33 },
+        .{ .at = salt - 7, .to = 2 }, // MGF1 with SHA-384
+    };
+    for (changes) |change| {
+        var bad: [der.len]u8 = der.*;
+        bad[change.at] = change.to;
+        try std.testing.expect(!try selfSigned(der, &bad));
+    }
+}
+
+test "RSA-PSS certificate: malformed and unsupported parameters are refused" {
+    const alloc = std.testing.allocator;
+    const cert = try x509.parseCert(alloc, @embedFile("test_certs/rsa_pss_cert.der"));
+    defer cert.deinit(alloc);
+
+    const pss_oid = "\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x0A";
+    const sha256 = "\x30\x0D\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00";
+    const hash = "\xA0\x0F" ++ sha256;
+    const mgf = "\xA1\x1C\x30\x1A\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x01\x08" ++ sha256;
+    const salt = "\xA2\x03\x02\x01\x20";
+    const good = [_][]const u8{
+        pss_oid ++ "\x30\x34" ++ hash ++ mgf ++ salt,
+        pss_oid ++ "\x30\x39" ++ hash ++ mgf ++ salt ++ "\xA3\x03\x02\x01\x01",
+    };
+    for (good) |algorithm| {
+        try std.testing.expect(x509.verifySignedData(cert.spki, cert.tbs, algorithm, cert.sig_value, alloc));
+    }
+    const bad = [_][]const u8{
+        pss_oid, // no parameters
+        pss_oid ++ "\x05\x00", // NULL
+        pss_oid ++ "\x30\x00", // all defaults: SHA-1
+        pss_oid ++ "\x30\x23" ++ mgf ++ salt, // SHA-1 with MGF1-SHA-256
+        pss_oid ++ "\x30\x16" ++ hash ++ salt, // MGF1-SHA-1
+        pss_oid ++ "\x30\x2F" ++ hash ++ mgf, // salt length 20
+        pss_oid ++ "\x30\x39" ++ hash ++ mgf ++ salt ++ "\xA3\x03\x02\x01\x02", // trailer 2
+        pss_oid ++ "\x30\x39" ++ hash ++ mgf ++ salt ++ salt, // repeated field
+        pss_oid ++ "\x30\x35" ++ hash ++ mgf ++ "\xA2\x04\x02\x02\x00\x20", // non-minimal INTEGER
+        pss_oid ++ "\x30\x34" ++ hash ++ mgf ++ "\xA2\x03\x02\x01\xA0", // negative
+        pss_oid ++ "\x30\x34" ++ hash ++ mgf ++ salt ++ "\x05\x00", // trailing data
+        "",
+    };
+    for (bad) |algorithm| {
+        try std.testing.expect(!x509.verifySignedData(cert.spki, cert.tbs, algorithm, cert.sig_value, alloc));
+    }
+}
