@@ -188,3 +188,20 @@ test "client chain: an anchor whose name has another encoding" {
         }));
     }
 }
+
+// Only null means the global store, which trusts the server's certificate.
+test "server chain: an empty trusted_ca_der trusts nothing" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    try testing.expect(try handshake(testing.allocator, .{ .mtls = false }));
+    try testing.expect(!try handshake(testing.allocator, .{ .mtls = false, .client_server_anchors = &.{} }));
+}
+
+test "client chain: an empty trusted_ca_der trusts nothing" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    // The client presents the globally trusted certificate as well.
+    const with_global_store: Setup = .{ .client_cert = server_cert, .client_key = server_key };
+    try testing.expect(try handshake(testing.allocator, with_global_store));
+    var with_empty_list = with_global_store;
+    with_empty_list.server_client_anchors = &.{};
+    try testing.expect(!try handshake(testing.allocator, with_empty_list));
+}
