@@ -43,3 +43,38 @@ pub fn linkOpenssl(b: *std.Build, m: *std.Build.Module, openssl_path: ?[]const u
     m.linkSystemLibrary("crypto", .{});
     m.link_libc = true;
 }
+
+test "linkOpenssl never falls back to a static OpenSSL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd: std.Build.Cache.Directory = .{ .path = null, .handle = std.Io.Dir.cwd() };
+    // Only the fields that module bookkeeping reads are set.
+    var graph: std.Build.Graph = .{
+        .io = std.testing.io,
+        .arena = arena,
+        .cache = undefined,
+        .zig_exe = "zig",
+        .environ_map = std.process.Environ.Map.init(arena),
+        .global_cache_root = cwd,
+        .zig_lib_directory = cwd,
+        .host = .{ .query = .{}, .result = @import("builtin").target },
+        .time_report = false,
+    };
+    const b = try std.Build.create(&graph, cwd, cwd, &.{});
+
+    for ([_]?[]const u8{ null, "/opt/openssl-fips" }) |prefix| {
+        const m = b.createModule(.{ .target = graph.host });
+        linkOpenssl(b, m, prefix);
+        var libraries: usize = 0;
+        for (m.link_objects.items) |object| switch (object) {
+            .system_lib => |lib| {
+                libraries += 1;
+                try std.testing.expectEqual(std.builtin.LinkMode.dynamic, lib.preferred_link_mode);
+                try std.testing.expectEqual(.no_fallback, lib.search_strategy);
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(@as(usize, 2), libraries);
+    }
+}
