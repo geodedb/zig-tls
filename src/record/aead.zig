@@ -37,6 +37,7 @@
 //! - **Integrity**: Maximum authentication failures tolerated
 //!
 //! When limits are reached, implementations MUST perform a key update.
+//! QUIC has other limits, see `AeadUsageLimits`.
 //!
 //! ## Security Considerations
 //!
@@ -117,9 +118,18 @@ const MaxTagLength = @max(@max(Aes128Gcm.tag_length, Aes256Gcm.tag_length), ChaC
 /// - AES-GCM: 2^24 records confidentiality, 2^36 integrity failures
 /// - ChaCha20-Poly1305: 2^32 records confidentiality, 2^36 integrity failures
 ///
+/// ## QUIC
+/// These defaults are for TLS records. RFC 9001 §6.6 allows fewer packets under
+/// one AES-GCM key: 2^23, so a QUIC endpoint must pass its own limits. It
+/// allows 2^52 failures for AES-GCM and 2^36 for ChaCha20-Poly1305, counted over
+/// all keys of the connection, which a single cipher cannot do.
+///
+/// A limit of 0 means no limit.
+///
 /// ## RFC References
 /// - RFC 8446 §5.5 - Limits on Key Usage
 /// - RFC 8446 §4.6.3 - KeyUpdate message for rekeying
+/// - RFC 9001 §6.6 - Limits on AEAD Usage
 pub const AeadUsageLimits = struct {
     confidentiality: u64,
     integrity: u64,
@@ -133,10 +143,14 @@ pub const AeadUsageLimits = struct {
 ///
 /// ## Lifecycle
 /// 1. Initialize with `init()` providing key and IV from key schedule
-/// 2. Encrypt records with `seal()` (increments sequence number)
+/// 2. Encrypt records with `seal()`. The caller counts the sequence numbers:
+///    the cipher does not, and repeating one under the same key breaks it.
 /// 3. Decrypt records with `open()` (validates authentication tag)
 /// 4. Monitor usage limits and perform key update when exceeded
 /// 5. Zeroize with `wipe()` when discarding old keys
+///
+/// After `wipe()`, and past the integrity limit, every call to seal or open
+/// fails with `AeadLimitExceeded` until `initInPlace()` installs a new key.
 ///
 /// ## Security Considerations
 /// - Keys are zeroized on `wipe()` to prevent memory disclosure
@@ -161,6 +175,8 @@ pub const AeadCipher = struct {
         encrypted: u64,
         auth_failures: u64,
         limits: AeadUsageLimits,
+        /// The key was wiped or passed its integrity limit.
+        exhausted: bool = false,
     };
 
     const KeyMaterial = union(enum) {
@@ -268,7 +284,8 @@ pub const AeadCipher = struct {
     /// - `plaintext`: Data to encrypt (typically TLSInnerPlaintext)
     ///
     /// ## Errors
-    /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required
+    /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required,
+    ///   or the key was wiped or passed its integrity limit
     /// - `BufferTooSmall`: Output buffer is smaller than plaintext.len + tag_len
     /// - `CryptoBackendFailure`: The FIPS provider failed; `out` must not be sent
     ///
@@ -289,6 +306,7 @@ pub const AeadCipher = struct {
         aad: []const u8,
         plaintext: []const u8,
     ) RecordError!void {
+        if (self.usage.exhausted) return RecordError.AeadLimitExceeded;
         // RFC 8446 §5.5 - Check confidentiality limit before encrypting
         if (limitReached(self.usage.encrypted, self.usage.limits.confidentiality))
             return RecordError.AeadLimitExceeded;
@@ -373,7 +391,8 @@ pub const AeadCipher = struct {
     /// Length = plaintext.len + tag_len (16 bytes for all supported suites)
     ///
     /// ## Errors
-    /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required
+    /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required,
+    ///   or the key was wiped or passed its integrity limit
     /// - `OutOfMemory`: Allocation failed
     ///
     /// ## RFC References
@@ -421,7 +440,8 @@ pub const AeadCipher = struct {
     /// - `CiphertextTooShort`: Buffer is shorter than tag length
     /// - `BufferTooSmall`: Output buffer is smaller than ciphertext.len - tag_len
     /// - `AuthenticationFailed`: Tag verification failed (tampering or wrong key/nonce/AAD)
-    /// - `AeadLimitExceeded`: Integrity limit reached after too many auth failures
+    /// - `AeadLimitExceeded`: Integrity limit passed after too many auth failures,
+    ///   or the key was wiped
     /// - `CryptoBackendFailure`: The FIPS provider failed; `out` is wiped
     ///
     /// ## RFC References
@@ -442,6 +462,7 @@ pub const AeadCipher = struct {
         aad: []const u8,
         ciphertext: []const u8,
     ) RecordError!void {
+        if (self.usage.exhausted) return RecordError.AeadLimitExceeded;
         // RFC 5116 - Ciphertext must include authentication tag
         if (ciphertext.len < self.tag_len) return RecordError.CiphertextTooShort;
 
@@ -547,7 +568,8 @@ pub const AeadCipher = struct {
     /// ## Errors
     /// - `CiphertextTooShort`: Buffer is shorter than tag length
     /// - `AuthenticationFailed`: Tag verification failed (tampering or wrong key/nonce/AAD)
-    /// - `AeadLimitExceeded`: Integrity limit reached after too many auth failures
+    /// - `AeadLimitExceeded`: Integrity limit passed after too many auth failures,
+    ///   or the key was wiped
     /// - `OutOfMemory`: Allocation failed
     ///
     /// ## RFC References
@@ -589,6 +611,7 @@ pub const AeadCipher = struct {
     /// Securely erases AEAD keys and IV from memory to prevent disclosure after
     /// the keys are no longer needed (e.g., after key update or connection close).
     /// Resets encryption and authentication failure counters while preserving limits.
+    /// Seal and open then fail with `AeadLimitExceeded`.
     ///
     /// ## RFC References
     /// - RFC 8446 §4.6.3 - KeyUpdate causes old keys to be discarded
@@ -613,7 +636,7 @@ pub const AeadCipher = struct {
         crypto.secureZero(u8, self.base_iv[0..nonce_len]);
         // Reset usage counters but preserve limits
         const limits = self.usage.limits;
-        self.usage = .{ .encrypted = 0, .auth_failures = 0, .limits = limits };
+        self.usage = .{ .encrypted = 0, .auth_failures = 0, .limits = limits, .exhausted = true };
     }
 
     /// Derive per-record nonce from base IV and sequence number (RFC 8446 §5.3).
@@ -646,18 +669,20 @@ pub const AeadCipher = struct {
     /// Track authentication failure and check integrity limit (RFC 8446 §5.5).
     ///
     /// Increments the authentication failure counter and returns AeadLimitExceeded
-    /// if the integrity limit is reached. This prevents attackers from repeatedly
-    /// attempting to forge authenticated records.
+    /// if the integrity limit is passed. The key then stops working, so that
+    /// attackers cannot go on trying to forge authenticated records.
     ///
     /// ## RFC References
     /// - RFC 8446 §5.5 - Integrity limits on authentication failures
     fn onAuthFailure(self: *AeadCipher) RecordError {
-        if (self.usage.auth_failures == math.maxInt(u64))
-            return RecordError.AeadLimitExceeded;
         // RFC 8446 §5.5 - Track authentication failures
-        self.usage.auth_failures += 1;
-        if (limitExceeded(self.usage.auth_failures, self.usage.limits.integrity))
+        self.usage.auth_failures +|= 1;
+        if (self.usage.auth_failures == math.maxInt(u64) or
+            limitExceeded(self.usage.auth_failures, self.usage.limits.integrity))
+        {
+            self.usage.exhausted = true;
             return RecordError.AeadLimitExceeded;
+        }
         return RecordError.AuthenticationFailed;
     }
 
