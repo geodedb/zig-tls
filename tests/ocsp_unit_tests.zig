@@ -467,3 +467,50 @@ test "validateStapledResponse - no nextUpdate: stale after a day" {
     try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 24 * 60 * 60 + 1));
     try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 5 * 365 * 24 * 60 * 60));
 }
+
+// ============================================================================
+// Delegated responders (RFC 6960 §4.2.2.2)
+// ============================================================================
+
+/// Validate one of the gen_ocsp_delegated.sh responses, which all say "good".
+fn validateDelegated(comptime name: []const u8) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/ocsp_dg_leaf.der");
+    const ca_der = @embedFile("test_certs/ocsp_dg_ca.der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    return ocsp.validateStapledResponse(
+        a,
+        @embedFile("test_certs/ocsp_dg_" ++ name ++ ".der"),
+        &leaf,
+        leaf_der,
+        .{ .cert = &ca, .der = ca_der },
+        now,
+    );
+}
+
+test "validateStapledResponse - delegated responder authorized by the issuer" {
+    try validateDelegated("direct"); // control: signed by the CA itself
+    try validateDelegated("ok");
+}
+
+test "validateStapledResponse - responder without OCSPSigning is refused" {
+    try testing.expectError(error.ResponderMissingEku, validateDelegated("no_eku"));
+}
+
+test "validateStapledResponse - responder from a CA that only shares the issuer's name is refused" {
+    try testing.expectError(error.ResponderSignatureInvalid, validateDelegated("foreign"));
+}
+
+test "validateStapledResponse - expired responder is refused" {
+    try testing.expectError(error.ResponderCertInvalid, validateDelegated("expired"));
+}
+
+test "extractCertFromSequence - returns the complete certificate, header included" {
+    const cert = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x07 };
+    const second = [_]u8{ 0x30, 0x00 };
+    try testing.expectEqualSlices(u8, &cert, (try ocsp.extractCertFromSequence(&(cert ++ second))).?);
+}
