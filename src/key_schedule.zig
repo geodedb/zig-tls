@@ -1130,6 +1130,17 @@ test "expandLabelHash - output past the HKDF limit is an error" {
     try testing.expectError(error.OpensslFailure, expandLabelHash(.sha256, &prk, "exporter", "", &out));
 }
 
+test "expandLabelHash - output past the 16-bit length field is an error" {
+    const prk = Secret.fromSlice(.sha256, &([_]u8{0x11} ** 32));
+    const out = try testing.allocator.alloc(u8, std.math.maxInt(u16) + 1 + 16);
+    defer testing.allocator.free(out);
+    // A length cut to 16 bits would be 0 and 16.
+    for ([_]usize{ out.len - 16, out.len }) |len| {
+        try testing.expectError(error.OpensslFailure, expandLabelHash(.sha256, &prk, "exporter", "", out[0..len]));
+        try testing.expectError(error.OpensslFailure, expandLabel(prk.slice(), "exporter", "", out[0..len]));
+    }
+}
+
 // Functions that return a plain Secret cannot report an error. They must stop
 // the process in every build mode; `unreachable` would continue with garbage
 // keys in ReleaseFast. The child process fails on an over-long label.
