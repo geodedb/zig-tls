@@ -99,6 +99,12 @@ Each of these can refuse a peer that was accepted before:
 
 ### Changed
 
+- **Builds with `-Dfips=true` need the shared OpenSSL libraries** (`libcrypto` and
+  `libssl` as `.so`, `.dylib` or `.dll`). They used to link a static
+  `libcrypto.a` if that was found first, which could differ from the validated
+  provider module. If the prefix in `-Dopenssl_path` holds only static libraries, the
+  build now fails; build OpenSSL with `enable-fips shared`. The shared libraries
+  must also be present where the program runs.
 - New errors. An exhaustive `switch` over these sets no longer compiles until it
   handles them:
   - `HandshakeError`: `UnsolicitedExtension`, `CertificateRevoked`,

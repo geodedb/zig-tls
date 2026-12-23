@@ -42,6 +42,8 @@ zig build test
 
 - **Zig 0.16.0** or compatible
 - **OpenSSL development libraries** (optional, for conformance tests)
+- **OpenSSL 3.x with the FIPS provider, as shared libraries** (only for
+  `-Dfips=true`; static libraries are not accepted, see [docs/FIPS.md](docs/FIPS.md))
 
 ## Building
 
