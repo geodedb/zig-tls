@@ -1368,3 +1368,186 @@ test "parseMlDsaSpki extracts level + raw public key" {
     try std.testing.expectEqual(SigAlg.ml_dsa_65, parsed.alg);
     try std.testing.expectEqual(@as(usize, 1952), parsed.raw_pubkey.len);
 }
+
+// ---- Scheme/key binding (RFC 8446 §4.2.3) ------------------------------------
+//
+// The scheme in CertificateVerify is chosen by the peer. It must match the
+// certificate's key type and curve. Every signature below is cryptographically
+// valid under its own key, so only the binding can reject it.
+
+const binding_context = "TLS 1.3, server CertificateVerify";
+const binding_hash = [_]u8{0x5A} ** 32;
+
+fn hexFixture(comptime hex: []const u8) [hex.len / 2]u8 {
+    @setEvalBranchQuota(20_000);
+    var out: [hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
+    return out;
+}
+
+// RSA-2048 public key; the signatures cover `binding_context`/`binding_hash`.
+// The private key was discarded.
+const rsa_binding_spki = hexFixture(
+    "30820122300d06092a864886f70d01010105000382010f003082010a0282010100e9f60ce416e3e92cb28d0dec2395c7" ++
+        "4d9275e67fe8f47907ab46a48e0e140379de64563e4d2534fbe18024852bece6734234b9286f8cb0386bb255184479e0" ++
+        "a3a645cf40468f45c7263bca1ba2de547e8f0cc3ed217eb3f479ced02af450e90144e8c19fd1fd1c296df70897ecc33d" ++
+        "af8495f6d082e6ccf3955519f38500d7eeaf7a216b218c2ca6c53293ea198c54388e68bd12dd059192d2379aeeee7014" ++
+        "293551c4bf4edfb13de162a6283d97d546d922edc40fdcd56fe2971b7cce2e825ef49d4b194113efd47563975ade95f0" ++
+        "97ab33064fbd7d88632438d78174144047b1e262ba77eec1038be79e87127cb35a89c6a440a1c779fbbbaaf4d09a45b9" ++
+        "510203010001",
+);
+const rsa_binding_pkcs1_sha256 = hexFixture(
+    "391e7d1f9b217b346d1994faa386abd91880f6ec4ab6fc6e562e05474ac062b5bfe35d86adc7fc520b79d5620fe24e68" ++
+        "83789bc20b10cc603b9f30a405fa4c6ffc427230a6bf288b9cbb89582bf661c9451c9b517121a86e0febed48c758a45e" ++
+        "50a0d9566a4c9269763aac8c4326a88bed2e0774fcb88f4be24e6f2fe85584de84b8db890c1b8d52cdbae3eb0e2856d1" ++
+        "673bc42d8893652138d7e0060a845d2a53d1cb227290053c0821f2a8f84b2c9d9bcf6dd7ada996b4efa7b061ca5b54f0" ++
+        "88ab51f517e9f5894f384ae3ef961e129cad41b6eff965b85a84eb2db2ea0d7cc3380a27b6ad7884dfb5e72de3ee12c1" ++
+        "3130a94ec23d4a52961b61999226e3c3",
+);
+const rsa_binding_pkcs1_sha384 = hexFixture(
+    "7ca506780737b06cb3b689c9a8a82b91f526d5f04031d6277252789682ffd00c5fb8e95a85614ee4199322b52484bf79" ++
+        "8e01af56d5de77f2d45817962e79a2f24a5c1c7dfefb753b1b44986df3658a13c6be8e690fb4312dc0b98f0cc20e4385" ++
+        "aa5b3504f796e6286343cbb69a52c013b98feecbd821961061003216da29f8c1ccdebae6c8198b323f53a7d0669ce321" ++
+        "9bab23f224156d1be5a532dc1e970529d5370c26154fb06c7b4587f80215ec9ed61d5ee9ae5b0a722eb2aa1786835140" ++
+        "0305c21b5531969e39e5418bc301f2705721e30d352ec73c47498cc3db406c6462b69c343abaa59e4d0af736c553eb83" ++
+        "afcc009ef1e94b8d7d348ee1ee1c861a",
+);
+const rsa_binding_pss_sha256 = hexFixture(
+    "be5136910e30ae452ba086065e7759b3959dabb4c003702ebb909ba65c0da1bbfb777c46df7b8429689c36369396471a" ++
+        "d5748b3481e2093c7b7424148f647c1207064c3f5e8772276496c8de3da9bbaa242f33e98737b6db71b45b6b0da4b119" ++
+        "868390f852aa62102a734c00adc976eb4f371a2c21d5fdefd56103636de47dae65c104918117f1e3007b9269a19ccd96" ++
+        "ebbfa0335c82d5f6f953095a5342d8d4cfbd977be09bafe828dcd38f58a201f907ac2ba1ad397a752977a9bd620f53c9" ++
+        "af5d2bd6c3b8531d1e6bd101cb870b317f8381a4c8d1bc8decfbe60944f069afca2968fce68c03178c2b012a30ad8eae" ++
+        "0f8ab0b9ee9ae76be71af9b17aac65b4",
+);
+
+fn verifyBinding(alg: SigAlg, spki: []const u8, signature: []const u8) !bool {
+    return verifyCertificateVerify(alg, spki, signature, binding_context, &binding_hash, std.testing.allocator);
+}
+
+/// A mismatch may be reported as false or as an error, never as success.
+fn expectRejected(alg: SigAlg, spki: []const u8, signature: []const u8) !void {
+    const ok = verifyBinding(alg, spki, signature) catch |err| {
+        try std.testing.expect(err != error.OutOfMemory);
+        return;
+    };
+    try std.testing.expect(!ok);
+}
+
+fn EcFixture(comptime Curve: type, comptime Hash: type, comptime spki_prefix: []const u8) type {
+    const Scheme = std.crypto.sign.ecdsa.Ecdsa(Curve, Hash); // fips-exempt: test-only signer, independent of the backend under test
+    return struct {
+        spki: [spki_prefix.len + Scheme.PublicKey.uncompressed_sec1_encoded_length]u8,
+        der_buf: [Scheme.Signature.der_encoded_length_max]u8,
+        der_len: usize,
+
+        fn init() !@This() {
+            const key = try Scheme.KeyPair.generateDeterministic([_]u8{0x42} ** Scheme.KeyPair.seed_length);
+            var buf: [512]u8 = undefined;
+            const content = try tls13_build_context_and_hash(.ed25519, binding_context, &binding_hash, &buf);
+            const signature = try key.sign(content, null);
+            var self: @This() = undefined;
+            self.spki = spki_prefix[0..spki_prefix.len].* ++ key.public_key.toUncompressedSec1();
+            self.der_len = signature.toDer(&self.der_buf).len;
+            return self;
+        }
+
+        fn sig(self: *const @This()) []const u8 {
+            return self.der_buf[0..self.der_len];
+        }
+    };
+}
+
+const p256_spki_prefix = hexFixture("3059301306072a8648ce3d020106082a8648ce3d030107034200");
+const p384_spki_prefix = hexFixture("3076301006072a8648ce3d020106052b81040022036200");
+
+test "CertificateVerify accepts a key that matches the scheme" {
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    try std.testing.expect(try verifyBinding(.ecdsa_secp256r1_sha256, &p256.spki, p256.sig()));
+    const p384 = try EcFixture(std.crypto.ecc.P384, Sha384, &p384_spki_prefix).init();
+    try std.testing.expect(try verifyBinding(.ecdsa_secp384r1_sha384, &p384.spki, p384.sig()));
+    try std.testing.expect(try verifyBinding(.rsa_pss_sha256, &rsa_binding_spki, &rsa_binding_pss_sha256));
+}
+
+test "CertificateVerify rejects an RSA key under an ECDSA scheme" {
+    // PKCS#1 v1.5, which RFC 8446 §4.4.3 also forbids in CertificateVerify.
+    try expectRejected(.ecdsa_secp256r1_sha256, &rsa_binding_spki, &rsa_binding_pkcs1_sha256);
+    try expectRejected(.ecdsa_secp384r1_sha384, &rsa_binding_spki, &rsa_binding_pkcs1_sha384);
+}
+
+test "CertificateVerify rejects a P-384 key under the P-256 scheme" {
+    const key = try EcFixture(std.crypto.ecc.P384, Sha256, &p384_spki_prefix).init();
+    try expectRejected(.ecdsa_secp256r1_sha256, &key.spki, key.sig());
+}
+
+test "CertificateVerify rejects a P-256 key under the P-384 scheme" {
+    const key = try EcFixture(std.crypto.ecc.P256, Sha384, &p256_spki_prefix).init();
+    try expectRejected(.ecdsa_secp384r1_sha384, &key.spki, key.sig());
+}
+
+test "CertificateVerify rejects non-RSA and non-Ed25519 keys under those schemes" {
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    try expectRejected(.rsa_pss_sha256, &p256.spki, p256.sig());
+    try expectRejected(.ed25519, &p256.spki, p256.sig());
+    try expectRejected(.rsa_pss_sha256, &rsa_binding_spki, &rsa_binding_pkcs1_sha256);
+    try expectRejected(.ed25519, &rsa_binding_spki, &rsa_binding_pss_sha256);
+}
+
+test "CertificateVerify rejects an Ed25519 key under an ML-DSA scheme" {
+    const spki = ed25519TestSpki();
+    const signature = try signCertificateVerify(.ed25519, &ed25519_test_pkcs8, binding_context, &binding_hash, std.testing.allocator);
+    defer std.testing.allocator.free(signature);
+    try std.testing.expect(try verifyBinding(.ed25519, &spki, signature));
+    try expectRejected(.ml_dsa_44, &spki, signature);
+    try expectRejected(.ml_dsa_65, &spki, signature);
+    try expectRejected(.ml_dsa_87, &spki, signature);
+}
+
+test "CertificateVerify rejects EC and RSA keys under an ML-DSA scheme" {
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    try expectRejected(.ml_dsa_65, &p256.spki, p256.sig());
+    try expectRejected(.ml_dsa_65, &rsa_binding_spki, &rsa_binding_pkcs1_sha256);
+}
+
+test "CertificateVerify binds the ML-DSA parameter set" {
+    if (comptime !cb.fips_enabled) return error.SkipZigTest;
+    var kp = try cb.Sig.generate(.ml_dsa_44);
+    defer kp.deinit();
+    var spki_buf: [4096]u8 = undefined;
+    const spki = try exportMlDsaSpki(&kp, &spki_buf);
+    var content_buf: [512]u8 = undefined;
+    const content = try tls13_build_context_and_hash(.ml_dsa_44, binding_context, &binding_hash, &content_buf);
+    var sig_buf: [5120]u8 = undefined;
+    const n = try cb.Sig.sign(.ml_dsa_44, &kp, content, &sig_buf);
+    try std.testing.expect(try verifyBinding(.ml_dsa_44, spki, sig_buf[0..n]));
+    try expectRejected(.ml_dsa_65, spki, sig_buf[0..n]);
+}
+
+test "CertificateVerify rejects an EC key nested in an ML-DSA public key" {
+    // An ML-DSA public key is an opaque string of fixed length, so it can hold
+    // a complete EC SubjectPublicKeyInfo. The provider must not decode that.
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    var spki_buf: [2048]u8 = undefined;
+    const spki = try nestInMlDsa65Spki(&p256.spki, &spki_buf);
+    try std.testing.expectEqual(SigAlg.ml_dsa_65, (try parseMlDsaSpki(spki)).alg);
+    try expectRejected(.ml_dsa_65, spki, p256.sig());
+}
+
+/// ML-DSA-65 SPKI whose key bytes start with `inner` and end in zeros.
+fn nestInMlDsa65Spki(inner: []const u8, out: []u8) ![]u8 {
+    const key_len = 1952;
+    var w = DerWriter{ .buf = out, .pos = 0 };
+    try w.tag(0x30);
+    try w.len(2 + 2 + ml_dsa_65_oid.len + 4 + 1 + key_len);
+    try w.tag(0x30);
+    try w.len(2 + ml_dsa_65_oid.len);
+    try w.tag(0x06);
+    try w.len(ml_dsa_65_oid.len);
+    try w.bytes(&ml_dsa_65_oid);
+    try w.tag(0x03);
+    try w.len(1 + key_len);
+    try w.byte(0x00);
+    try w.bytes(inner);
+    for (inner.len..key_len) |_| try w.byte(0x00);
+    return out[0..w.pos];
+}
