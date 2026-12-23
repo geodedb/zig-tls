@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const key_schedule = @import("quic_tls");
 const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
@@ -165,4 +166,31 @@ test "wipe: a key update leaves neither secret behind" {
         try onHeap(arena, &client.secrets.slot(.Application, .recv).value),
         try onHeap(arena, &client.secrets.slot(.Application, .send).value),
     });
+}
+
+/// Computes verify_data 8 KB further down. The scan does not look at the memory
+/// next to the test's frame, because the scan itself uses it.
+noinline fn verifyDataFurtherDown(hash: key_schedule.Hash, base: *const key_schedule.Secret, transcript: *const key_schedule.Secret) key_schedule.Secret {
+    var distance: [8192]u8 = undefined;
+    std.mem.doNotOptimizeAway(&distance);
+    return key_schedule.deriveFinishedVerifyDataHash(hash, base, transcript);
+}
+
+test "wipe: computing Finished verify_data leaves no finished_key behind" {
+    if (builtin.mode != .Debug or comptime tls13.fips_enabled) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Not through a Context, which clears the stack its calls used.
+    for ([_]key_schedule.Hash{ .sha256, .sha384 }) |hash| {
+        const len = key_schedule.digestLength(hash);
+        const base = key_schedule.Secret.fromSlice(hash, ([_]u8{0x42} ** 48)[0..len]);
+        const transcript = key_schedule.Secret.fromSlice(hash, ([_]u8{0x24} ** 48)[0..len]);
+        const finished_key = try arena.alloc(u8, len);
+        try key_schedule.expandLabelHash(hash, &base, "finished", "", finished_key);
+        clearDeadStack();
+        const verify_data = verifyDataFurtherDown(hash, &base, &transcript);
+        try expectNoCopies(&.{"finished_key"}, &.{finished_key});
+        try testing.expectEqualSlices(u8, key_schedule.hmacHash(hash, finished_key, transcript.slice()).slice(), verify_data.slice());
+    }
 }
