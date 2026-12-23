@@ -259,7 +259,7 @@ pub fn validateChainAndLeaf(
     server_name: []const u8,
     insecure: x509.InsecureValidation,
     trust_store_override: ?x509.TrustStore,
-    trusted_ca_der: []const []const u8,
+    trusted_ca_der: ?[]const []const u8,
 ) !x509.Certificate {
     var parsed = try validateChainLeafAndIssuer(
         alloc,
@@ -285,7 +285,10 @@ pub fn validateChainAndLeaf(
 /// underlying x509 call short-circuits validation but STILL returns the parsed
 /// leaf (needed for downstream CertificateVerify).
 ///
-/// GAP-0838: when `trusted_ca_der` is non-empty, validation is pinned to those
+/// With `trusted_ca_der` null the trust store decides. An empty list trusts
+/// nothing.
+///
+/// GAP-0838: when `trusted_ca_der` is set, validation is pinned to those
 /// caller-provided anchors — (a) the path must end in one of them,
 /// and (b) the anchors that issued the presented chain are appended, so a
 /// server that sends only its leaf still chains up to a trusted CA
@@ -297,10 +300,9 @@ pub fn validateChainLeafAndIssuer(
     server_name: []const u8,
     insecure: x509.InsecureValidation,
     trust_store_override: ?x509.TrustStore,
-    trusted_ca_der: []const []const u8,
+    trusted_ca_der: ?[]const []const u8,
 ) !x509.LeafAndIssuer {
-    // Fast path: no per-connection anchors — preserve prior behavior exactly.
-    if (trusted_ca_der.len == 0) {
+    const anchors = trusted_ca_der orelse {
         return x509.validateChainReturnLeafAndIssuer(
             alloc,
             chain,
@@ -310,9 +312,9 @@ pub fn validateChainLeafAndIssuer(
             .server_auth,
             trust_store_override,
         ) catch return HandshakeError.CertificateValidationFailed;
-    }
+    };
 
-    return validateWithAnchors(alloc, chain, now_unix, server_name, insecure, .server_auth, trusted_ca_der) catch |e| switch (e) {
+    return validateWithAnchors(alloc, chain, now_unix, server_name, insecure, .server_auth, anchors) catch |e| switch (e) {
         error.OutOfMemory => e,
         else => HandshakeError.CertificateValidationFailed,
     };
@@ -722,7 +724,7 @@ test "cert_handlers: validateChainAndLeaf completes leaf-only chain via trusted_
     // No trust anchor + leaf-only presentation: cannot build a path → fails.
     try std.testing.expectError(
         HandshakeError.CertificateValidationFailed,
-        validateChainAndLeaf(std.testing.allocator, leaf_only[0..], now, sni, .secure, null, &.{}),
+        validateChainAndLeaf(std.testing.allocator, leaf_only[0..], now, sni, .secure, null, null),
     );
 
     // With the issuing CA pinned via trusted_ca_der: path is completed and the
