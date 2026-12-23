@@ -41,11 +41,11 @@ const Transcript = struct {
     bytes: std.ArrayList(u8) = .empty,
     kind: tls13.Hash = .sha256,
 
-    fn add(self: *Transcript, arena: Allocator, msg: []const u8) !void {
+    pub fn add(self: *Transcript, arena: Allocator, msg: []const u8) !void {
         try self.bytes.appendSlice(arena, msg);
     }
 
-    fn hash(self: *const Transcript) Secret {
+    pub fn hash(self: *const Transcript) Secret {
         return hashOf(self.kind, self.bytes.items);
     }
 
@@ -104,6 +104,7 @@ const Flight = struct {
     transcript: Transcript = .{},
     out: std.ArrayList(u8) = .empty,
     send_secret: Secret = undefined,
+    handshake_secret: Secret = undefined,
 
     pub fn send(self: *Flight, typ: tls13.HsType, body: []const u8) !void {
         const framed = try tls13.encodeHandshake(self.arena, typ, body);
@@ -182,6 +183,7 @@ pub const Server = struct {
         const early = tls13.deriveEarlySecret(kind, psk);
         const hs = tls13.deriveHandshakeTraffic(kind, &answer.shared, self.flight.transcript.hash(), &early);
         self.flight.send_secret = hs.server_hs;
+        self.flight.handshake_secret = hs.handshake;
         return framed;
     }
 
@@ -334,6 +336,7 @@ pub const Client = struct {
         const early = tls13.deriveEarlySecret(.sha256, self.psk);
         const hs = tls13.deriveHandshakeTraffic(.sha256, &shared, self.flight.transcript.hash(), &early);
         self.flight.send_secret = hs.client_hs;
+        self.flight.handshake_secret = hs.handshake;
         try self.flight.transcript.add(arena, encrypted);
     }
 

@@ -23,6 +23,7 @@ test {
     _ = @import("resumption_hash.zig");
     _ = @import("external_psk.zig");
     _ = @import("early_data_suite.zig");
+    _ = @import("ticket_psk.zig");
     _ = @import("negotiation_rules.zig");
 }
 

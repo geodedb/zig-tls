@@ -762,6 +762,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13_full", .module = tls13_full_mod },
                 .{ .name = "quic_logger", .module = logger_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+                .{ .name = "zero_rtt", .module = zero_rtt_mod },
             },
         },
         .{

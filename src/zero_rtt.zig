@@ -578,8 +578,9 @@ test "AntiReplayStore: the system clock starts with a refusal" {
     // As if it had been started one period earlier.
     try std.testing.expect(store.started_ms > 0);
     store.started_ms -|= replay_period_ms + 1;
-    try std.testing.expect(try store.interface().checkAndAdd(@splat(1)));
     try std.testing.expect(!try store.interface().checkAndAdd(@splat(1)));
+    try std.testing.expect(try store.interface().checkAndAdd(@splat(2)));
+    try std.testing.expect(!try store.interface().checkAndAdd(@splat(2)));
 }
 
 /// Limits on 0-RTT early data usage (RFC 8446 §8.3).

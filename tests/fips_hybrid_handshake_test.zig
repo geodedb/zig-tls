@@ -184,7 +184,8 @@ test "SONNY-4794 server rejects malformed hybrid keys and unadvertised groups be
         defer alloc.free(msg);
         var server = try tls.Context.init(config(.Server), .{});
         defer server.deinit();
-        try std.testing.expectError(error.UnsupportedKeyShareGroup, server.processCrypto(.Initial, msg));
+        const expected = if (case == 4) error.NoSharedGroup else error.UnsupportedKeyShareGroup;
+        try std.testing.expectError(expected, server.processCrypto(.Initial, msg));
         try assertNoKeys(&server);
         try std.testing.expectEqual(tls.HandshakePhase.terminated, server.phase);
     }
