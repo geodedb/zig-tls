@@ -303,9 +303,28 @@ pub const Config = struct {
     /// an external OCSP client.
     require_ocsp: bool = false,
 
+    /// Check the peer's leaf certificate against these DER CRLs (RFC 5280 §6.3).
+    ///
+    /// **Role:** Client (server certificate) and Server (client certificate).
+    ///
+    /// Setting this makes a CRL mandatory: the handshake aborts unless one of
+    /// the CRLs is from the leaf's issuer, correctly signed, current, and does
+    /// not list the leaf. An empty slice therefore rejects every certificate.
+    /// Intermediates are not checked, and a resumed (PSK) handshake has no
+    /// certificate to check. CRLs with a critical extension, such as delta and
+    /// partitioned CRLs, are not supported and count as unusable.
+    ///
+    /// The library never fetches CRLs. The slices are borrowed and must outlive
+    /// the Context; refresh them before their nextUpdate. They are parsed and
+    /// verified again on every handshake.
+    ///
+    /// **Default:** null (no CRL checking).
+    crls_der: ?[]const []const u8 = null,
+
     /// Require Signed Certificate Timestamps (SCTs) (RFC 6962).
     /// When true, the handshake aborts if no SCT list is present or if the list
-    /// is empty or rejected by `on_sct_list`.
+    /// is empty or rejected by `on_sct_list`. The SCT signatures are NOT
+    /// verified here; see `sct.verify`.
     ///
     /// **Role:** Client only (validates server certificate transparency).
     ///

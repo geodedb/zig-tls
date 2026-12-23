@@ -214,6 +214,12 @@ pub const HandshakeError = error{
     /// RFC 6960 §2.2: Response must be signed by trusted responder and show good status.
     OcspValidationFailed,
 
+    /// The peer's certificate is listed in a CRL from Config.crls_der.
+    CertificateRevoked,
+
+    /// Config.crls_der has no usable CRL for the peer's certificate.
+    CrlValidationFailed,
+
     /// SCT list required but not provided by server.
     /// RFC 6962 + RFC 8446 §4.4.2.1: Certificate Transparency when require_scts=true.
     MissingSctList,

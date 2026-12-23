@@ -365,6 +365,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quic_transport_params", .module = transport_params_mod },
             .{ .name = "ocsp", .module = ocsp_mod },
             .{ .name = "sct", .module = sct_mod },
+            .{ .name = "crl", .module = crl_mod },
             .{ .name = "entropy", .module = entropy_mod },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "crypto_backend", .module = crypto_backend_mod },
@@ -643,6 +644,18 @@ pub fn build(b: *std.Build) void {
             },
         },
         .{
+            // Config.crls_der: opt-in, fail-closed CRL checking (RFC 5280 §6.3).
+            .name = "crl_handshake",
+            .source = "tests/security/crl_handshake.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
             // GAP-0139: CertificateRequest level + post-handshake-auth gate.
             .name = "gap0139_certreq_level_gate",
             .source = "tests/security/gap0139_certreq_level_gate.zig",
@@ -834,6 +847,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic_transport_params", .module = transport_params_mod },
                 .{ .name = "ocsp", .module = ocsp_mod },
                 .{ .name = "sct", .module = sct_mod },
+                .{ .name = "crl", .module = crl_mod },
                 .{ .name = "entropy", .module = entropy_mod },
                 .{ .name = "build_options", .module = build_options_mod },
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },

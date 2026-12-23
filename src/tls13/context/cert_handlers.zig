@@ -37,6 +37,7 @@ const x509 = @import("x509");
 const sig = @import("sig");
 const ocsp = @import("ocsp");
 const sct = @import("sct");
+const crl = @import("crl");
 const tls13_full = @import("tls13_full");
 const types = @import("../types.zig");
 
@@ -312,13 +313,24 @@ pub fn validateClientChainAndLeaf(
     now_unix: i64,
     trusted_ca_der: []const []const u8,
 ) !x509.Certificate {
+    var parsed = try validateClientChainLeafAndIssuer(alloc, chain, now_unix, trusted_ca_der);
+    if (parsed.issuer) |*iss| iss.deinit(alloc);
+    return parsed.leaf;
+}
+
+/// `validateClientChainAndLeaf`, also returning the leaf's issuer, which
+/// `checkCrls` needs (caller owns both).
+pub fn validateClientChainLeafAndIssuer(
+    alloc: std.mem.Allocator,
+    chain: [][]const u8,
+    now_unix: i64,
+    trusted_ca_der: []const []const u8,
+) !x509.LeafAndIssuer {
     if (trusted_ca_der.len == 0) return HandshakeError.CertificateValidationFailed;
-    var parsed = validateWithAnchors(alloc, chain, now_unix, "", .secure, .client_auth, trusted_ca_der) catch |e| switch (e) {
+    return validateWithAnchors(alloc, chain, now_unix, "", .secure, .client_auth, trusted_ca_der) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => return HandshakeError.CertificateValidationFailed,
     };
-    if (parsed.issuer) |*iss| iss.deinit(alloc);
-    return parsed.leaf;
 }
 
 /// SONNY-7881: the first non-leaf presented certificate that carries a
@@ -484,6 +496,23 @@ pub fn validateOcspStaple(
         issuer_info,
         now_unix,
     ) catch return HandshakeError.OcspValidationFailed;
+}
+
+/// Check a validated leaf against Config.crls_der (RFC 5280 §6.3). Null means
+/// that CRL checking is off; anything else fails closed.
+pub fn checkCrls(
+    alloc: std.mem.Allocator,
+    crls_der: ?[]const []const u8,
+    leaf: *const x509.Certificate,
+    issuer: ?*const x509.Certificate,
+    now_unix: i64,
+) !void {
+    const crls = crls_der orelse return;
+    crl.requireNotRevoked(alloc, leaf, issuer, crls, now_unix) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.CertificateRevoked => HandshakeError.CertificateRevoked,
+        else => HandshakeError.CrlValidationFailed,
+    };
 }
 
 /// QUAL-357: Parses the SCT list and invokes the user callback (if any).
