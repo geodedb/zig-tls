@@ -653,28 +653,37 @@ pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []
         // transcript_hash) exactly as the std path does.
         var sc_buf: [512]u8 = undefined;
         const sc = try tls13_build_context_and_hash(alg, context, transcript_hash, &sc_buf);
-        // Build the public key in the encoding fromPublicBytes wants per
-        // family: Ed25519 = raw 32 bytes (parsed out of the SPKI BIT
-        // STRING); ECDSA/RSA = the full SPKI DER (OSSL_DECODER/d2i_PUBKEY);
-        // ML-DSA = raw provider public-key bytes.
+        // RFC 8446 §4.2.3: the scheme fixes the key type and curve. The peer
+        // chooses the scheme, and fromPublicBytes decodes any SPKI whatever
+        // `alg` it is given, so each arm must bind the key to the scheme.
+        const policy_alg = policySigAlg(alg);
         var kp = switch (alg) {
+            // Raw 32-byte key; the parser requires id-Ed25519.
             .ed25519 => blk: {
                 const raw = parseEd25519Spki(pubkey_spki_der) catch return false;
-                break :blk cb.Sig.KeyPair.fromPublicBytes(.ed25519, &raw) catch return false;
+                break :blk cb.Sig.KeyPair.fromPublicBytes(policy_alg, &raw) catch return false;
             },
-            .ecdsa_secp256r1_sha256 => cb.Sig.KeyPair.fromPublicBytes(.ecdsa_p256, pubkey_spki_der) catch return false,
-            .ecdsa_secp384r1_sha384 => cb.Sig.KeyPair.fromPublicBytes(.ecdsa_p384, pubkey_spki_der) catch return false,
-            .rsa_pss_sha256 => cb.Sig.KeyPair.fromPublicBytes(.rsa_pss, pubkey_spki_der) catch return false,
-            // ML-DSA CertificateVerify with a peer public key off the wire
-            // (raw ML-DSA public key bytes) routes here too; cert-chain SPKI
-            // parsing is Task 8 (ML-DSA X.509 certificate-chain verification).
-            .ml_dsa_44 => cb.Sig.KeyPair.fromPublicBytes(.ml_dsa_44, pubkey_spki_der) catch return false,
-            .ml_dsa_65 => cb.Sig.KeyPair.fromPublicBytes(.ml_dsa_65, pubkey_spki_der) catch return false,
-            .ml_dsa_87 => cb.Sig.KeyPair.fromPublicBytes(.ml_dsa_87, pubkey_spki_der) catch return false,
+            // Bound by verifyEcdsa (EC key, matching curve) below.
+            .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false,
+            // fromPublicBytes requires an RSA key for RSA algorithms.
+            .rsa_pss_sha256 => cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false,
+            // Pass the whole SPKI, not the raw key: fromPublicBytes would
+            // first try to decode raw key bytes as an SPKI of any type.
+            .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => blk: {
+                const parsed = parseMlDsaSpki(pubkey_spki_der) catch return false;
+                if (parsed.alg != alg) return false;
+                break :blk cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false;
+            },
         };
         defer kp.deinit();
-        cb.Sig.verify(policySigAlg(alg), &kp, sc, sig) catch |err| switch (err) {
-            error.VerifyFailed => return false,
+        const verified = switch (alg) {
+            .ecdsa_secp256r1_sha256 => cb.Sig.verifyEcdsa(policy_alg, .sha256, &kp, sc, sig),
+            .ecdsa_secp384r1_sha384 => cb.Sig.verifyEcdsa(policy_alg, .sha384, &kp, sc, sig),
+            else => cb.Sig.verify(policy_alg, &kp, sc, sig),
+        };
+        verified catch |err| switch (err) {
+            // Unsupported: the key does not fit the scheme.
+            error.VerifyFailed, error.Unsupported => return false,
             else => return err,
         };
         return true;
