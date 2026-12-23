@@ -142,6 +142,11 @@ fn enforceInsecureBuildGate(mode: InsecureValidation) void {
 /// The trust store callback is invoked ONLY for self-signed root certificates
 /// after signature verification succeeds. The callback must implement appropriate
 /// trust policy (e.g., match against known root SPKI hashes).
+///
+/// The callback sees only a key. Whoever holds that key can put it in another
+/// self-signed certificate with any name and without the constraints, path length
+/// or expiry of the original. So trust only keys of unconstrained roots here,
+/// never a sub-CA's. `Config.trusted_ca_der` compares whole certificates.
 pub const TrustStore = struct {
     /// Callback to check if a root certificate's SPKI is trusted.
     ///

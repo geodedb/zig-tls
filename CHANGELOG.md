@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Each of these can refuse a peer that was accepted before:
 
+- With `Config.trusted_ca_der`, the path must end in one of the listed
+  certificates. Any certificate with the key of a listed one was trusted, so a
+  listed sub-CA could sign itself under another name and escape its name
+  constraints and those of its root. A self-signed peer must send the listed
+  certificate itself, not another one with the same key.
 - An IP address as server name must be in an iPAddress SAN. DNS names and the
   CN no longer match it; `*.0.2.1` matched 192.0.2.1.
 - The CN is used only if the certificate has no SAN extension at all.
@@ -107,7 +112,6 @@ These accept valid peers that were refused:
   Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
   which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a
   32-byte salt.
-||||||| f5dec72
 - `Config.crls_der`: check the peer's leaf certificate against CRLs you supply
   (`CertificateRevoked`, `CrlValidationFailed`).
 - `Config.trusted_ct_logs`: verify SCT signatures (`SctVerificationFailed`).
