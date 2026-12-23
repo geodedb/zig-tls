@@ -53,7 +53,7 @@ TLS 1.3 configuration parameters.
 | `trusted_ca_der` | `?[]const []const u8` | Trust anchors for this connection, instead of the global [trust store](#trust-store) |
 | `server_cert_der` | `?[]const u8` | DER certificate (server) |
 | `server_intermediates_der` | `?[]const []const u8` | Server: DER intermediates to send after `server_cert_der`; see [Intermediate certificates](#intermediate-certificates) |
-| `server_key_der` | `?[]const u8` | PKCS#8 DER private key (server); see [Signing keys](#signing-keys) |
+| `server_key_der` | `?[]const u8` | DER private key (server), PKCS#8 or for ECDSA also SEC1; see [Signing keys](#signing-keys) |
 | `allow_insecure` | `x509.InsecureValidation` | Default `.secure`. `.testing_only_i_know_what_i_am_doing` skips certificate validation and needs a `-Dtls-insecure-testing=true` build |
 | `enable_early_data` | `bool` | Allow 0-RTT, on both sides; see [0-RTT](#0-rtt) |
 | `zero_rtt_limits` | `zero_rtt.ZeroRttLimits` | Server: most early data per connection, default 16 KB |
@@ -76,7 +76,7 @@ TLS 1.3 configuration parameters.
 | `require_client_cert` | `bool` | Server: refuse a client that declines |
 | `client_cert_der` | `?[]const u8` | Client: DER cert for mTLS |
 | `client_intermediates_der` | `?[]const []const u8` | Client: DER intermediates to send after `client_cert_der` |
-| `client_key_der` | `?[]const u8` | Client: PKCS#8 private key for mTLS |
+| `client_key_der` | `?[]const u8` | Client: private key for mTLS, in the same formats |
 | `client_auth_ca_certs` | `?[]const []const u8` | Server: names of accepted CAs, a hint for the client. Trust is set with `trusted_ca_der` |
 | `post_handshake_auth` | `bool` | Incomplete, leave it `false`; see [mTLS](#mutual-tls-mtls) |
 | `max_peer_key_updates` | `u32` | KeyUpdates accepted per connection in `.tls` mode, default 32 |
@@ -164,7 +164,7 @@ const cfg = ztls.Config{
     .role = .Client,
     .server_name = "example.com",
     .client_cert_der = my_cert_der, // DER X.509v3 certificate
-    .client_key_der  = my_key_der,  // matching PKCS#8 private key
+    .client_key_der  = my_key_der,  // matching private key
     // ...
 };
 ```

@@ -18,7 +18,8 @@
 //! - TLS 1.3 CertificateVerify signature verification with context string
 //! - X.509 certificate signature verification for chain validation
 //! - Signature scheme inference from certificate public keys
-//! - PKCS#8 private key parsing for signature generation (testing/client auth)
+//! - CertificateVerify signatures with our own private key: PKCS#8, for ECDSA
+//!   also SEC1
 //!
 //! ## Supported Signature Algorithms
 //! ### ECDSA (RFC 5480, RFC 8446 §4.2.3)
@@ -79,14 +80,14 @@
 //! - **Curve Validation**: Only P-256 and P-384 curves supported; others rejected
 //! - **RSA-PSS Parameters**: Fixed to SHA-256 with 32-byte salt (no parameter negotiation)
 //! - **Ed25519 Domain**: Pure Ed25519 (no Ed25519ph or Ed25519ctx variants)
-//! - **Private Key Handling**: PKCS#8 parsing for testing; production should use HSM/KMS
+//! - **Private Key Handling**: Keys are passed in as DER, in the clear. There is
+//!   no way to sign with a key held by an HSM or KMS
 //!
 //! ## Design Notes
 //! - Uses Zig standard library crypto: std.crypto.sign.ecdsa, std.crypto.sign.Ed25519
 //! - RSA-PSS verification via std.crypto.Certificate.rsa (constant-time Montgomery arithmetic)
 //! - ASN.1 parsing via asn1.zig module for DER decoding
-//! - Signature generation primarily for testing and client authentication scenarios
-//! - Production signature generation should use hardware security modules
+//! - Signs for servers, and for clients that authenticate with a certificate
 //!
 //! ## Future Work
 //! - Additional curves: P-521, X25519 (though not used in TLS signatures)
@@ -400,25 +401,6 @@ fn tls13_build_context_and_hash(alg: SigAlg, context: []const u8, th: []const u8
     return out;
 }
 
-fn der_decode_ecdsa_sig(sig_der: []const u8, r_out: []u8, s_out: []u8) !void {
-    // ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
-    var d = asn1.Decoder.init(sig_der);
-    const seq = try d.readSequence();
-    var s1 = asn1.Decoder.init(seq);
-    const r_tlv = try s1.readTLV();
-    const s_tlv = try s1.readTLV();
-    if (asn1.tagClass(r_tlv.tag) != .universal or asn1.tagNumber(r_tlv.tag) != 2) return error.UnexpectedTag;
-    if (asn1.tagClass(s_tlv.tag) != .universal or asn1.tagNumber(s_tlv.tag) != 2) return error.UnexpectedTag;
-    // Copy right aligned into fixed size buffers
-    if (r_tlv.val.len > r_out.len or s_tlv.val.len > s_out.len) return error.InvalidSignature;
-    const r_pad = r_out.len - r_tlv.val.len;
-    const s_pad = s_out.len - s_tlv.val.len;
-    @memset(r_out[0..r_pad], 0);
-    @memcpy(r_out[r_pad..][0..r_tlv.val.len], r_tlv.val);
-    @memset(s_out[0..s_pad], 0);
-    @memcpy(s_out[s_pad..][0..s_tlv.val.len], s_tlv.val);
-}
-
 // ---- RSA-PSS (SHA-256) verification via stdlib ----
 //
 // Uses std.crypto.Certificate.rsa which provides:
@@ -446,9 +428,7 @@ const rsa = std.crypto.Certificate.rsa;
 
 /// Generic RSA-PSS verification over any `std.crypto.hash` type.
 ///
-/// Shared core used by:
-/// - `rsa_pss_verify_sha256` (this file) — TLS 1.3 CertificateVerify SHA-256 path
-/// - `parallel.verifyRsaPssWithHash` — parallel-verify path (SHA-256 + SHA-384)
+/// `rsa_pss_verify_sha256` is this with SHA-256.
 ///
 /// Supports 2048-/3072-/4096-bit RSA moduli. Returns `true` on valid
 /// signature; `false` on any verification failure; propagates allocator
@@ -563,17 +543,34 @@ pub fn rsaPkcs1VerifyGeneric(
     }
 }
 
-/// RSA-PSS SHA-256 verification entry point. Exposed `pub` so the
-/// GAP-0109 differential fuzz harness (`tests/fuzz/rsa_pss_verify.zig`)
-/// can drive it alongside `parallel.verifyRsaPssWithHash`. Internal
-/// callers go through `verifyCertificateVerify`.
-///
-/// Thin wrapper over `rsaPssVerifyGeneric(Sha256, ...)`. Preserves the
-/// original 5-argument signature so the TLS 1.3 CertificateVerify call
-/// site at `verifyCertificateVerify` continues to compile unchanged.
-pub fn rsa_pss_verify_sha256(pubkey_spki_der: []const u8, msg_signed_content: []const u8, sig: []const u8, salt_len: usize, alloc: std.mem.Allocator) !bool {
-    _ = salt_len; // stdlib uses Hash.digest_length (32 for SHA-256) as salt length
+/// Verify an RSASSA-PSS signature with SHA-256, MGF1-SHA256 and a salt of 32
+/// bytes, the only salt length that RFC 8446 §4.2.3 allows for this scheme.
+/// Public for the fuzz harness `tests/fuzz/rsa_pss_verify.zig`.
+pub fn rsa_pss_verify_sha256(pubkey_spki_der: []const u8, msg_signed_content: []const u8, sig: []const u8, alloc: std.mem.Allocator) !bool {
     return rsaPssVerifyGeneric(Sha256, pubkey_spki_der, msg_signed_content, sig, alloc);
+}
+
+fn isMlDsa(alg: SigAlg) bool {
+    return switch (alg) {
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => true,
+        else => false,
+    };
+}
+
+/// Map this module's SigAlg to the seam's policy.SigAlg. The seam's
+/// policy.SigAlg names are published by the foundation contract
+/// (ecdsa_p256, ecdsa_p384, rsa_pss, ed25519, ml_dsa_44/65/87).
+/// `pub` so x509.zig (Task 8) can reuse it for ML-DSA cert verification.
+pub fn policySigAlg(alg: SigAlg) cb.policy.SigAlg {
+    return switch (alg) {
+        .ecdsa_secp256r1_sha256 => .ecdsa_p256,
+        .ecdsa_secp384r1_sha384 => .ecdsa_p384,
+        .rsa_pss_sha256 => .rsa_pss,
+        .ed25519 => .ed25519,
+        .ml_dsa_44 => .ml_dsa_44,
+        .ml_dsa_65 => .ml_dsa_65,
+        .ml_dsa_87 => .ml_dsa_87,
+    };
 }
 
 /// Verify a TLS 1.3 CertificateVerify signature.
@@ -594,24 +591,26 @@ pub fn rsa_pss_verify_sha256(pubkey_spki_der: []const u8, msg_signed_content: []
 /// - **Replay prevention**: Unique transcript hash prevents signature reuse
 ///
 /// ## Parameters
-/// - `alg`: Signature algorithm (ECDSA, RSA-PSS, or Ed25519)
+/// - `alg`: Signature algorithm (ECDSA, RSA-PSS, Ed25519, or ML-DSA in the FIPS build)
 /// - `pubkey_spki_der`: DER-encoded SubjectPublicKeyInfo from certificate
 /// - `sig`: Signature bytes (DER-encoded for ECDSA, raw for Ed25519/RSA-PSS)
 /// - `context`: TLS 1.3 context string:
 ///   - Client: "TLS 1.3, client CertificateVerify" (33 bytes)
 ///   - Server: "TLS 1.3, server CertificateVerify" (33 bytes)
 /// - `transcript_hash`: SHA-256/SHA-384 hash of all handshake messages up to CertificateVerify
+/// - `alloc`: Used by the default build for a copy of the key, freed before returning
 ///
 /// ## Returns
 /// - `true` if signature verification succeeds
-/// - `false` if signature is invalid (wrong key, tampered data, or bad signature)
+/// - `false` if it does not, also when the key is malformed or of another type
+///   than `alg`: the peer chose both
 ///
 /// ## Errors
-/// Returns errors for:
-/// - Malformed SPKI or signature encoding
-/// - Unsupported algorithm parameters
-/// - Curve/key size mismatches
-/// - Memory allocation failures
+/// What is not the peer's fault:
+/// - `OutOfMemory`
+/// - `Unsupported`: ML-DSA in the default build
+/// - `InvalidLength`: a context or hash too long for the signed content
+/// - A failure of the FIPS provider
 ///
 /// ## RFC References
 /// - RFC 8446 §4.4.3 - CertificateVerify message structure and signature
@@ -653,33 +652,11 @@ pub fn rsa_pss_verify_sha256(pubkey_spki_der: []const u8, msg_signed_content: []
 ///     cert.spki,
 ///     signature_from_cert_verify,
 ///     "TLS 1.3, server CertificateVerify",
-///     transcript_hash_sha256
+///     transcript_hash_sha256,
+///     allocator,
 /// );
 /// if (!ok) return error.BadCertificateVerify;
 /// ```
-fn isMlDsa(alg: SigAlg) bool {
-    return switch (alg) {
-        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => true,
-        else => false,
-    };
-}
-
-/// Map this module's SigAlg to the seam's policy.SigAlg. The seam's
-/// policy.SigAlg names are published by the foundation contract
-/// (ecdsa_p256, ecdsa_p384, rsa_pss, ed25519, ml_dsa_44/65/87).
-/// `pub` so x509.zig (Task 8) can reuse it for ML-DSA cert verification.
-pub fn policySigAlg(alg: SigAlg) cb.policy.SigAlg {
-    return switch (alg) {
-        .ecdsa_secp256r1_sha256 => .ecdsa_p256,
-        .ecdsa_secp384r1_sha384 => .ecdsa_p384,
-        .rsa_pss_sha256 => .rsa_pss,
-        .ed25519 => .ed25519,
-        .ml_dsa_44 => .ml_dsa_44,
-        .ml_dsa_65 => .ml_dsa_65,
-        .ml_dsa_87 => .ml_dsa_87,
-    };
-}
-
 pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []const u8, context: []const u8, transcript_hash: []const u8, alloc: std.mem.Allocator) !bool {
     // Under -Dfips=false, ML-DSA is never offered in the handshake (the
     // fips-only sig list excludes it) and std_shim has no ML-DSA; reject
@@ -739,7 +716,15 @@ pub fn canSign(alg: SigAlg) bool {
     return !isMlDsa(alg) and schemeEntry(alg).sign != null;
 }
 
-/// Sign a TLS 1.3 CertificateVerify for given algorithm using a DER private key blob (currently supports raw PKCS#8 EC for P-256 and Ed25519) and transcript hash.
+/// Sign a TLS 1.3 CertificateVerify (RFC 8446 §4.4.3). The caller frees the
+/// signature.
+///
+/// `privkey_der` is PKCS#8 for Ed25519 and PKCS#8 or SEC1 (ECPrivateKey, RFC
+/// 5915) for ECDSA P-256. With `-Dfips=true` this also signs with ECDSA P-384
+/// keys in both formats, with RSA keys in DER, and with ML-DSA keys in the
+/// provider's raw encoding. In the default build these schemes are
+/// `error.Unsupported`. A key that is malformed, or of another type or curve
+/// than `alg`, is `error.BadKey`.
 pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []const u8, transcript_hash: []const u8, alloc: std.mem.Allocator) ![]u8 {
     if (!cb.fips_enabled and isMlDsa(alg)) return error.Unsupported;
     if (comptime cb.fips_enabled) {
@@ -889,7 +874,7 @@ fn verifyRsaPssSha256(
     // Build TLS 1.3 signed content: 64 spaces || context || 0x00 || transcript_hash
     var sc_buf: [512]u8 = undefined;
     const sc = try tls13_build_context_and_hash(.rsa_pss_sha256, context, transcript_hash, &sc_buf);
-    return rsa_pss_verify_sha256(pubkey_spki_der, sc, sig, 32, alloc) catch |err| withoutUsableKey(err);
+    return rsa_pss_verify_sha256(pubkey_spki_der, sc, sig, alloc) catch |err| withoutUsableKey(err);
 }
 
 fn verifyEcdsaP256Sha256(

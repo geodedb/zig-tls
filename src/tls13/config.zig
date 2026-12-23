@@ -275,7 +275,7 @@ pub const Config = struct {
     /// **Default:** null (only the leaf is sent).
     server_intermediates_der: ?[]const []const u8 = null,
 
-    /// DER-encoded private key (PKCS#8 format) for server authentication.
+    /// DER-encoded private key for server authentication.
     /// Used to generate CertificateVerify signature over transcript hash (RFC 8446 §4.4.3).
     ///
     /// **Role:** Server only.
@@ -283,11 +283,13 @@ pub const Config = struct {
     /// **Requires:** `server_cert_der` must also be set (the certificate whose
     /// public key corresponds to this private key).
     ///
-    /// **Valid values:** PKCS#8 DER-encoded private key. Supported key types:
-    /// Ed25519 and ECDSA P-256; with `-Dfips=true` also ECDSA P-384 and RSA
-    /// (RSA-PSS signatures). The scheme for it must be listed in
-    /// `supported_signature_schemes`. With another key type the server can only
-    /// resume: a full handshake fails with `NoSignatureScheme`.
+    /// **Valid values:** PKCS#8, for ECDSA also SEC1 (ECPrivateKey, RFC 5915).
+    /// Supported key types: Ed25519 and ECDSA P-256; with `-Dfips=true` also
+    /// ECDSA P-384 and RSA (RSA-PSS signatures). The scheme for it must be
+    /// listed in `supported_signature_schemes`. With another key type the server
+    /// can only resume: a full handshake fails with `NoSignatureScheme`. With a
+    /// key that cannot be read or does not fit the certificate's type it fails
+    /// with `BadKey`.
     ///
     /// **Default:** null (no private key; client role or testing).
     server_key_der: ?[]const u8 = null,
@@ -596,7 +598,7 @@ pub const Config = struct {
     /// **Default:** null (only the leaf is sent).
     client_intermediates_der: ?[]const []const u8 = null,
 
-    /// DER-encoded private key (PKCS#8 format) for client authentication.
+    /// DER-encoded private key for client authentication.
     /// Used to generate CertificateVerify signature when server requests client auth.
     ///
     /// **Role:** Client only.
