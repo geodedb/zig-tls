@@ -114,10 +114,9 @@ test "GAP-0134: sendCloseNotify writes 2-byte warning close_notify to outbound" 
 
     try ctx.sendCloseNotify();
 
-    // After sendCloseNotify, the last 2 bytes written to the Application
-    // outbound stream must be [1, 0] (level=warning, desc=close_notify).
-    const app_level = @intFromEnum(EncryptionLevel.Application);
-    const outbound = ctx.streams.buffers[app_level].outbound.items;
+    // Without any keys yet, the last 2 bytes written to the Initial outbound
+    // stream must be [1, 0] (level=warning, desc=close_notify).
+    const outbound = ctx.streams.buffers[@intFromEnum(EncryptionLevel.Initial)].outbound.items;
     try std.testing.expect(outbound.len >= 2);
     try std.testing.expectEqual(@as(u8, 1), outbound[outbound.len - 2]);
     try std.testing.expectEqual(@as(u8, 0), outbound[outbound.len - 1]);

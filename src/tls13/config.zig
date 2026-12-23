@@ -165,12 +165,14 @@ pub const Config = struct {
     ///
     /// **Default `.quic`** preserves the historical mandatory-transport-parameters
     /// behavior for every existing QUIC consumer byte-for-byte. Set `.tls` for a
-    /// pure-TCP TLS 1.3 endpoint: peer `quic_transport_parameters` become optional
-    /// and this endpoint emits none.
+    /// pure-TCP TLS 1.3 endpoint: neither side may send
+    /// `quic_transport_parameters`.
     ///
     /// **Role:** Both.
-    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored for
-    /// emission (no 0x0039 extension is sent) and a peer that omits it is accepted.
+    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored (no
+    /// 0x0039 extension is sent), and a peer that sends the extension is refused
+    /// with `UnsolicitedExtension` (RFC 9001 §8.2). Both sides must therefore use
+    /// the same mode, also with this library on both ends of a TCP connection.
     transport_mode: TransportMode = .quic,
 
     /// Allow 0-RTT early data (RFC 8446 §4.2.10).
@@ -238,7 +240,8 @@ pub const Config = struct {
     /// **Role:** Server only.
     ///
     /// **Requires:** `server_key_der` must also be set (the private key that
-    /// corresponds to this certificate's public key).
+    /// corresponds to this certificate's public key). Without it the server can
+    /// only resume: a full handshake fails with `MismatchedCertificateAndKey`.
     ///
     /// Must be valid X.509v3 certificate with:
     /// - digitalSignature key usage
@@ -644,6 +647,15 @@ pub const Config = struct {
     /// 32 bytes if the ticket came from a connection with a SHA-256 suite, 48 bytes for SHA-384.
     /// The length tells which hash the PSK belongs to, unless `resumption_cipher_suite` is set.
     /// Without a suite of that hash in `supported_cipher_suites` it is not offered.
+    ///
+    /// **Security:** a resumed handshake checks no certificate, name, CRL, OCSP
+    /// response or SCT. Whoever knows the PSK is accepted as `server_name`, and
+    /// the library cannot tell where the ticket came from. Set it only if the
+    /// ticket
+    /// - came from the same server name, port and service,
+    /// - came from a connection with the same trust settings, and not from one
+    ///   with `allow_insecure`,
+    /// - is not older than its lifetime, 7 days at most (RFC 8446 §4.6.1).
     ///
     /// **Interactions:** Takes priority over `external_psk` if both are set.
     ///

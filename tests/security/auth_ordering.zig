@@ -425,7 +425,7 @@ test "auth C6 (control): a server certificate without its key, or the reverse, n
         defer server.deinit();
         var client = try hostile.Client.init(arena_state.allocator());
         defer client.deinit();
-        const expected: anyerror = if (cert_only) error.UnexpectedMessage else error.MissingCertificate;
+        const expected: anyerror = if (cert_only) error.MismatchedCertificateAndKey else error.MissingCertificate;
         try testing.expectError(expected, server.processCrypto(.Initial, try client.clientHello(.{})));
         try testing.expect(!server.handshakeComplete());
     }

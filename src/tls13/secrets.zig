@@ -28,15 +28,6 @@ const Hash = ks.Hash;
 const Secret = ks.Secret;
 const EncryptionLevel = handshake_state.EncryptionLevel;
 
-/// Traffic direction relative to the current endpoint (RFC 8446 §7.1).
-///
-/// Used when installing secrets to distinguish between:
-/// - send: Secrets for protecting outbound traffic (encryption)
-/// - recv: Secrets for processing inbound traffic (decryption)
-///
-/// Direction is role-dependent:
-/// - Client send = Server recv (client_traffic_secret)
-/// - Server send = Client recv (server_traffic_secret)
 /// Clear the stack below the caller. Secrets are passed and returned by value,
 /// so finished calls leave copies there that no `defer` can name (CWE-226).
 /// The depth covers what the key schedule reaches; in Debug builds a handshake
@@ -46,6 +37,15 @@ pub noinline fn clearUsedStack() void {
     secureZero(u8, &area);
 }
 
+/// Traffic direction relative to the current endpoint (RFC 8446 §7.1).
+///
+/// Used when installing secrets to distinguish between:
+/// - send: Secrets for protecting outbound traffic (encryption)
+/// - recv: Secrets for processing inbound traffic (decryption)
+///
+/// Direction is role-dependent:
+/// - Client send = Server recv (client_traffic_secret)
+/// - Server send = Client recv (server_traffic_secret)
 pub const TrafficDirection = enum {
     /// Outbound traffic protection (encryption, sending packets).
     send,

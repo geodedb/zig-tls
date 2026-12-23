@@ -139,7 +139,7 @@ Setting it without `request_client_cert` makes `Context.init` return
 A PSK handshake carries no client certificate, with either setting: RFC 8446
 §4.3.2 forbids `CertificateRequest` when a PSK is selected. On a resumed mTLS
 session the server therefore sees `ctx.peer_cert_chain == null`. Store the
-client's identity with the ticket if you need it after resumption.
+client's identity with the ticket; see [Ticket PSK](#ticket-psk).
 
 After completion, `ctx.peer_authentication` (`ztls.tls13.PeerAuthentication`)
 says how the peer proved its identity:
@@ -247,7 +247,8 @@ pub const EncryptionLevel = enum {
 `Config.transport_mode = .tls` runs the same handshake over TLS records
 (RFC 8446 §5). The differences from `.quic`:
 
-- No `quic_transport_parameters` are sent or needed.
+- No `quic_transport_parameters` are sent, and a peer that sends them is refused
+  with `UnsolicitedExtension` (RFC 9001 §8.2). Both sides must use the same mode.
 - The application builds and opens the records, for example with
   [`ztls.record`](#record-layer-module). `processCrypto` takes the content of
   handshake records, `deliverAlert` that of alert records.
@@ -286,6 +287,18 @@ In `.tls` mode the server must call `ctx.recordEarlyData(len)` for each early
 data record before it uses the data. The call fails, and ends the connection,
 once the limit is exceeded. The client's EndOfEarlyData message is queued and
 received at level `.Initial`. In `.quic` mode flow control limits early data.
+
+If the server refuses early data in `.tls` mode, the client's 0-RTT records arrive
+all the same, and the record layer has to skip them (RFC 8446 §4.2.10):
+
+- After a HelloRetryRequest, drop records of type application_data until the
+  second ClientHello.
+- Otherwise drop records that do not open with the Handshake key, until the first
+  one that does.
+
+Stop at `zero_rtt_limits.max_early_data_size` bytes, and end the connection with
+`bad_record_mac` if a record still does not open. Do not pass the skipped records
+to `processCrypto` or `recordEarlyData`.
 
 ### Session tickets
 
@@ -600,9 +613,11 @@ ctx.deliverAlert(level, two_byte_payload) catch |e| switch (e) {
 - `Context.sentAlert()` — the alert this side closed with, also after an error of
   `processCrypto`, or null.
 
-In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto`: a
-`close_notify` at Application, a fatal alert at the current encryption level. Send
-them as an alert record. In `.quic` mode nothing is queued, because a CRYPTO
+In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto` at the current
+encryption level: Application only after the handshake. Send them as an alert
+record. A client that a server refuses after the server's Finished, for example
+because of its certificate, cannot read the alert: it already expects Application
+keys, which the server does not have before the client's Finished. In `.quic` mode nothing is queued, because a CRYPTO
 stream carries no alerts (RFC 9001 §4.8). Close with a CONNECTION_CLOSE frame, for
 a fatal alert of type 0x1c with the code `alert.toQuicCryptoError(desc)`.
 
@@ -617,7 +632,9 @@ After any alert send, `exportSecret`, `exportKeyingMaterial` and `sendKeyUpdate`
 fail with `HandshakeError.UnexpectedMessage`. In `.quic` mode `sendKeyUpdate`
 always does, because QUIC has its own key update (RFC 9001 §6).
 
-After any alert send, the Context is `.terminated`.
+After any alert send, the Context is `.terminated`. The first alert is final: later
+calls change neither `sentAlert()` nor the queue, and none is sent after a fatal
+alert from the peer.
 
 ```zig
 // .tls mode: orderly shutdown.
@@ -678,11 +695,38 @@ const body = try ztls.tls13.buildNewSessionTicket(allocator, .{ .ticket_nonce = 
 
 // Client: in on_session_ticket.
 const psk = try ctx.resumptionPsk(ticket.ticket_nonce, &buf);
-// Store with it: ticket.ticket, ticket.ticket_age_add, ticket.ticket_lifetime, the
-// time of arrival and ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
+// Store with it: the server name, port and service, ticket.ticket,
+// ticket.ticket_age_add, ticket.ticket_lifetime, the time of arrival and
+// ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
 ```
 
 The PSK is a secret: wipe `buf` when it is stored.
+
+**A resumed handshake checks no certificate.** Name, chain, CRL, OCSP and SCT
+checks do not run: whoever knows the PSK is accepted. The library does not know
+where a ticket came from, so the client must do the following.
+
+- Use a ticket only for the server name it came from, and only for the same port
+  or service. With one cache for several hosts, whoever controls one of them can
+  impersonate the others to this client.
+- Use it only with the same trust settings (`trusted_ca_der`, trust store,
+  `crls_der`, `require_ocsp`, `require_scts`, `trusted_ct_logs`). Discard the
+  tickets when these change: a ticket outlives the removal of an anchor and the
+  revocation of the certificate.
+- Store no ticket from a connection with `allow_insecure`. That server was never
+  authenticated, but after resumption `ctx.peer_authentication` is `.psk`.
+- Discard it after `ticket_lifetime` seconds, and after 7 days at the latest
+  (RFC 8446 §4.6.1).
+
+**On the server**, a ticket stands for the client that got it. A resumed
+connection has no client certificate: `ctx.peer_cert_chain` is null and
+`ctx.peer_authentication` is `.psk`, whether or not the first connection used mTLS.
+Store with the PSK who the client was, or that it had no certificate, and check
+that identity again after resumption. `require_client_cert` does not apply to a
+resumed connection: if a certificate is mandatory, issue tickets only to clients
+that had one (`.certificate`), and let `on_ticket_lookup` return null for a
+client that has been revoked. Accept no ticket after the lifetime you gave it, 7
+days at most.
 
 ### Cipher Suite
 
@@ -705,7 +749,14 @@ config.persistent_anti_replay_store = replay_store.interface();
 It holds every ClientHello for 30 seconds (`replay_period_ms`), longer than one
 could be replayed. For the first 30 seconds after `init`, and for 30 seconds after
 a ClientHello that found it full, it refuses 0-RTT and the handshake goes on as
-1-RTT. Capacity: 0-RTT handshakes per second times 30. Servers that accept each other's tickets have to share a store:
+1-RTT. Capacity: 0-RTT handshakes per second times 30.
+
+One client with a valid ticket can fill the store by resuming often enough, and so
+stop 0-RTT for everyone. That costs the others a round trip, nothing else. If it
+matters, limit how often one ticket is accepted in `on_ticket_info`: null refuses
+0-RTT without using the store.
+
+Servers that accept each other's tickets have to share a store:
 implement `PersistentAntiReplayStore` (see [RUNBOOK.md](RUNBOOK.md)).
 
 `AntiReplayWindow` and `AntiReplayWindowSized(N)` drop their oldest entry by
@@ -760,6 +811,7 @@ pub const HandshakeError = error{
     MissingTransportParameters,
     AlpnNegotiationFailed,
     NoSignatureScheme,
+    MissingSignatureAlgorithms, // a client that does not resume must send them
     FinishedVerifyFailed,
     DowngradeAttempt,
     EmptyCertificateChain,
@@ -791,7 +843,7 @@ keep compiling.
 | Error | Returned by |
 |-------|-------------|
 | `ClientCertificateNotRequested` | `Context.init`: `require_client_cert` without `request_client_cert` |
-| `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der` |
+| `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der`. On a server `processCrypto`: `server_cert_der` without `server_key_der`, and the client does not resume. `Context.init` accepts that, because resuming needs no key |
 
 ### RecordError
 

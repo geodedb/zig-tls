@@ -157,6 +157,7 @@ pub fn runClient(arena: std.mem.Allocator, client: *Context, script: ServerScrip
 pub fn clientAfterServerFlight(arena: std.mem.Allocator, server: *Context) !hostile.Client {
     var client = try hostile.Client.init(arena);
     errdefer client.deinit();
+    if (server.config.transport_mode == .tls) client.quic_transport_parameters = null;
     try server.processCrypto(.Initial, try client.clientHello(.{}));
     try client.absorbServerFlight(try poll(arena, server, .Initial), try poll(arena, server, .Handshake));
     return client;
