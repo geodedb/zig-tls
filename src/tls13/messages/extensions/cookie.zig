@@ -279,7 +279,7 @@ pub fn generateCookie(
     off += transcript_hash.len;
     @memcpy(mac_input[off..][0..8], cookie[32..40]); // timestamp bytes
     off += 8;
-    _ = backend.Mac.hmac(.sha256, server_secret, mac_input[0..off], cookie[0..32]) catch unreachable;
+    _ = backend.Mac.hmac(.sha256, server_secret, mac_input[0..off], cookie[0..32]) catch return error.CryptoError;
 
     return cookie;
 }
@@ -339,7 +339,7 @@ pub fn verifyCookie(
     off += transcript_hash.len;
     @memcpy(mac_input[off..][0..8], cookie[32..40]); // timestamp bytes
     off += 8;
-    _ = backend.Mac.hmac(.sha256, server_secret, mac_input[0..off], &expected_hmac) catch unreachable;
+    _ = backend.Mac.hmac(.sha256, server_secret, mac_input[0..off], &expected_hmac) catch return false; // fail closed
 
     // Constant-time comparison (critical for security)
     const actual_hmac: *const [32]u8 = cookie[0..32];

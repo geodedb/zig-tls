@@ -18,6 +18,47 @@ pub fn lookupTicket(_: *Context, identity: []const u8) ?[]const u8 {
     return if (std.mem.eql(u8, identity, ticket)) &psk else null;
 }
 
+/// A fresh ticket from a connection like the ones the fixtures set up.
+pub const fresh_ticket: tls13.TicketInfo = .{ .cipher_suite = .TLS_AES_128_GCM_SHA256, .age_add = 0, .age_ms = 0 };
+
+pub fn describeTicket(_: *Context, _: []const u8) ?tls13.TicketInfo {
+    return fresh_ticket;
+}
+
+pub const early_data_callbacks: tls13.Callbacks = .{ .on_ticket_lookup = lookupTicket, .on_ticket_info = describeTicket };
+
+const StoreInterface = @typeInfo(@FieldType(tls13.Config, "persistent_anti_replay_store")).optional.child;
+
+/// An anti-replay store shared by the connections of one test.
+pub const ReplayStore = struct {
+    seen: [8][32]u8 = undefined,
+    count: usize = 0,
+
+    fn checkAndAdd(ptr: *anyopaque, random: [32]u8) StoreInterface.PersistentStoreError!bool {
+        const self: *ReplayStore = @ptrCast(@alignCast(ptr));
+        for (self.seen[0..self.count]) |known| {
+            if (std.mem.eql(u8, &known, &random)) return false;
+        }
+        if (self.count == self.seen.len) return error.BackendUnavailable;
+        self.seen[self.count] = random;
+        self.count += 1;
+        return true;
+    }
+
+    const vtable: StoreInterface.VTable = .{ .checkAndAdd = checkAndAdd, .reset = null };
+
+    pub fn interface(self: *ReplayStore) StoreInterface {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+pub fn earlyDataServerConfig(store: ?*ReplayStore) tls13.Config {
+    var config = serverConfig();
+    config.enable_early_data = true;
+    if (store) |s| config.persistent_anti_replay_store = s.interface();
+    return config;
+}
+
 pub fn clientConfig() tls13.Config {
     return .{
         .allocator = testing.allocator,

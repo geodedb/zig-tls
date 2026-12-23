@@ -225,9 +225,12 @@ pub fn deriveHandshakeTraffic(hash: Hash, ecdhe_secret: []const u8, transcript_h
     const eh = emptyHash(hash);
     var derived = ks.deriveSecretHash(hash, early_secret, "derived", eh.slice());
     defer secureZero(u8, &derived.bytes);
-    const handshake_secret = ks.extractHash(hash, derived.slice(), ecdhe_secret);
-    const client_hs = ks.deriveSecretHash(hash, &handshake_secret, "c hs traffic", transcript_hash.slice());
-    const server_hs = ks.deriveSecretHash(hash, &handshake_secret, "s hs traffic", transcript_hash.slice());
+    var handshake_secret = ks.extractHash(hash, derived.slice(), ecdhe_secret);
+    defer secureZero(u8, &handshake_secret.bytes);
+    var client_hs = ks.deriveSecretHash(hash, &handshake_secret, "c hs traffic", transcript_hash.slice());
+    defer secureZero(u8, &client_hs.bytes);
+    var server_hs = ks.deriveSecretHash(hash, &handshake_secret, "s hs traffic", transcript_hash.slice());
+    defer secureZero(u8, &server_hs.bytes);
 
     // DEBUG: Log intermediate key schedule values
     if (secret_trace_enabled) {
@@ -356,9 +359,12 @@ pub fn deriveApplicationTraffic(hash: Hash, handshake_secret: *const Secret, tra
     }
     var master = ks.extractHash(hash, derived.slice(), zero_ikm.slice());
     defer secureZero(u8, &master.bytes);
-    const client_app = ks.deriveSecretHash(hash, &master, "c ap traffic", transcript_hash.slice());
-    const server_app = ks.deriveSecretHash(hash, &master, "s ap traffic", transcript_hash.slice());
-    const exporter_master = ks.deriveSecretHash(hash, &master, "exp master", transcript_hash.slice());
+    var client_app = ks.deriveSecretHash(hash, &master, "c ap traffic", transcript_hash.slice());
+    defer secureZero(u8, &client_app.bytes);
+    var server_app = ks.deriveSecretHash(hash, &master, "s ap traffic", transcript_hash.slice());
+    defer secureZero(u8, &server_app.bytes);
+    var exporter_master = ks.deriveSecretHash(hash, &master, "exp master", transcript_hash.slice());
+    defer secureZero(u8, &exporter_master.bytes);
 
     if (secret_trace_enabled) {
         traceSecrets("[TLS_APP_KEYS] Derived (from HS secret): ", .{});
@@ -433,8 +439,10 @@ pub fn deriveApplicationTrafficFromEcdhe(hash: Hash, ecdhe_secret: []const u8, t
     server_app: Secret,
 } {
     const early_secret = deriveEarlySecret(hash, null);
-    const hs = deriveHandshakeTraffic(hash, ecdhe_secret, transcript_hash, &early_secret);
-    const apps = deriveApplicationTraffic(hash, &hs.handshake, transcript_hash);
+    var hs = deriveHandshakeTraffic(hash, ecdhe_secret, transcript_hash, &early_secret);
+    defer secureZero(u8, std.mem.asBytes(&hs));
+    var apps = deriveApplicationTraffic(hash, &hs.handshake, transcript_hash);
+    defer secureZero(u8, std.mem.asBytes(&apps));
     return .{ .client_app = apps.client_app, .server_app = apps.server_app };
 }
 

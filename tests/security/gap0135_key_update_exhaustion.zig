@@ -10,6 +10,7 @@ test "GAP-0135: KeyUpdate CPU exhaustion budget" {
     const config = tls13.Config{
         .allocator = alloc,
         .role = .Client,
+        .transport_mode = .tls, // QUIC accepts no KeyUpdate at all (RFC 9001 §6)
         .max_peer_key_updates = budget,
     };
 
