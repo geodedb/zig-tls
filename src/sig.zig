@@ -1163,33 +1163,17 @@ const DerWriter = struct {
     }
 };
 
-/// Parse Ed25519 private key (seed) from PKCS#8 (returns 32-byte seed)
+/// The seed of an Ed25519 private key in PKCS#8 (RFC 8410 §7). Version 1 (RFC
+/// 5958) may carry the public key as well, which is not read.
 fn parsePkcs8Ed25519PrivateKey(der: []const u8) ![32]u8 {
-    var d = asn1.Decoder.init(der);
-    const seq = try d.readSequence();
-    var s1 = asn1.Decoder.init(seq);
-    // version INTEGER (expect 0)
-    const ver_tlv = try s1.readTLV();
-    if (asn1.tagClass(ver_tlv.tag) != .universal or asn1.tagNumber(ver_tlv.tag) != 2) return error.UnexpectedTag;
-    if (ver_tlv.val.len != 1 or ver_tlv.val[0] != 0x00) return error.BadKey;
-    // algorithm AlgorithmIdentifier = SEQUENCE
-    const algo_seq = try s1.readSequence();
-    var a1 = asn1.Decoder.init(algo_seq);
-    const algo_oid = try a1.readOID();
-    // id-Ed25519: 1.3.101.112 -> DER: 06 03 2B 65 70
-    const ed25519_oid = [_]u8{ 0x2B, 0x65, 0x70 };
-    if (!std.mem.eql(u8, algo_oid, &ed25519_oid)) return error.UnexpectedAlgorithm;
-    // privateKey OCTET STRING containing the 32-byte seed wrapped in OCTET STRING
-    const pk_oct = try s1.readOctetString();
-    // Ed25519 private key is wrapped as OCTET STRING containing the 32-byte seed
-    if (pk_oct.len < 34) return error.BadKey;
-    // Parse inner OCTET STRING
-    var d2 = asn1.Decoder.init(pk_oct);
-    const seed_oct = try d2.readOctetString();
-    if (seed_oct.len != 32) return error.BadKey;
-    var result: [32]u8 = undefined;
-    @memcpy(&result, seed_oct);
-    return result;
+    var info = try onlySequence(der);
+    if (try info.readInteger() > 1) return error.BadKey;
+    var algorithm = asn1.Decoder.init(try info.readSequence());
+    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2b\x65\x70")) return error.UnexpectedAlgorithm; // id-Ed25519
+    var private_key = asn1.Decoder.init(try info.readOctetString());
+    const seed = try private_key.readOctetString();
+    if (seed.len != 32 or private_key.off != private_key.buf.len) return error.BadKey;
+    return seed[0..32].*;
 }
 
 const EcCurve = struct { oid: []const u8, scalar_len: usize };

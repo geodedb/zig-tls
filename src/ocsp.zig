@@ -366,7 +366,8 @@ fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
     const signature_bits = basic_inner.readBitString() catch return OcspError.MalformedResponse;
 
     var certs: ?[]const u8 = null;
-    if (basic_inner.readTLV() catch null) |certs_tlv| {
+    if (basic_inner.off < basic_inner.buf.len) {
+        const certs_tlv = basic_inner.readTLV() catch return OcspError.MalformedResponse;
         if (asn1.tagClass(certs_tlv.tag) != .context or asn1.tagNumber(certs_tlv.tag) != 0) return OcspError.MalformedResponse;
         var certs_seq_dec = asn1.Decoder.init(certs_tlv.val);
         certs = certs_seq_dec.readSequence() catch return OcspError.MalformedResponse;
@@ -458,7 +459,7 @@ fn matchSingleResponse(
         };
         var hash_algo_dec = asn1.Decoder.init(hash_algo_seq2);
         const hash_algo_oid = hash_algo_dec.readOID() catch return OcspError.MalformedResponse;
-        _ = hash_algo_dec.readTLV() catch null;
+        if (hash_algo_dec.off < hash_algo_seq2.len) _ = hash_algo_dec.readTLV() catch return OcspError.MalformedResponse; // parameters
         const hash_alg = try hashAlgFromOid(hash_algo_oid);
 
         const issuer_name_hash = cert_id_dec.readOctetString() catch return OcspError.MalformedResponse;
@@ -534,7 +535,8 @@ fn parseSingleResponseTimes(
     if (single_this_update > now_unix + max_clock_skew) return OcspError.FutureThisUpdate;
 
     var next_update: ?i64 = null;
-    if (single_dec.readTLV() catch null) |next_update_tlv| {
+    if (single_dec.off < single_dec.buf.len) {
+        const next_update_tlv = single_dec.readTLV() catch return OcspError.MalformedResponse;
         if (asn1.tagClass(next_update_tlv.tag) == .context and asn1.tagNumber(next_update_tlv.tag) == 0) {
             var inner_next = asn1.Decoder.init(next_update_tlv.val);
             const inner_time = inner_next.readTLV() catch return OcspError.MalformedResponse;
