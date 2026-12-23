@@ -41,6 +41,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The handshake secret is wiped when the handshake ends: on a server with the
   client's Finished, on a client when its own Finished is sent.
 - A server keeps at most 64 ALPN names of a ClientHello.
+- A client refuses an extension it did not ask for in ServerHello,
+  HelloRetryRequest, EncryptedExtensions and Certificate with
+  `UnsolicitedExtension`, and a known one in the wrong message with
+  `ForbiddenExtension` (RFC 8446 section 4.2). It ignored them. The server checks
+  a client's Certificate the same way.
+- A client checks the server's QUIC transport parameters, as a server does the
+  client's: `InvalidTransportParameters`.
+- In `.tls` mode a peer that sends QUIC transport parameters is refused with
+  `UnsolicitedExtension` (RFC 9001 section 8.2), and a client no longer sends
+  its own. Both sides must use the same `transport_mode`.
+- Documentation: what to store with a ticket. A resumed handshake checks no
+  certificate, so a client that uses a ticket for another server name can be
+  deceived by whoever issued it. See "Ticket PSK" in docs/API.md.
+- Documentation: the Redis example for `PersistentAntiReplayStore` accepted
+  replays after Redis was restarted or had not answered. If you copied it,
+  replace it.
 
 #### Certificate validation
 
@@ -159,6 +175,21 @@ Each of these can refuse a peer that was accepted before:
 
 ### Fixed
 
+- A server resumes with a client that sends no `signature_algorithms`, or none
+  the server supports: it needs no signature then. Without a PSK a missing
+  extension is now `MissingSignatureAlgorithms` (alert `missing_extension`)
+  instead of `NoSignatureScheme` (RFC 8446 section 9.2).
+- The first alert is final. A later `sendCloseNotify` or `sendFatalAlert` replaced
+  `sentAlert` and, in `.tls` mode, queued a second alert.
+- In `.tls` mode, `sendCloseNotify` during a handshake queues its alert at the
+  current level instead of Application, where no key exists yet. A server that
+  fails after the client's Finished queues its alert at Application instead of
+  Handshake.
+- A server with `server_cert_der` but no `server_key_der` fails a full handshake
+  with `MismatchedCertificateAndKey` (alert `internal_error`), before it answers.
+  It was `UnexpectedMessage`, which blames the client.
+- Out of memory during certificate validation is `OutOfMemory`, not
+  `CertificateValidationFailed`, except inside an ECDSA or RSA signature check.
 - A client that offered a ticket failed with `InvalidSignature` when the server
   declined it and chose a cipher suite with another hash than the client's
   first. Tickets from a SHA-384 connection only worked with a SHA-384 suite
@@ -217,6 +248,10 @@ These valid peers were refused:
 - `Context.resumptionPsk`: the PSK of a ticket (RFC 8446 section 4.6.1). Until now
   an application could not compute it.
 - `Context.sentAlert` and `HandshakeError.NoSharedGroup`.
+- `zero_rtt.AntiReplayStore(N).initWithClock`, `record.max_ciphertext_fragment`,
+  `sig.canSign` and `x509.findIssuingAnchor`.
+- Internal, though public: `tls13.insecureModePermitted` (since 0.1.32) and
+  `tls13_full.sniHostName`.
 
 ## [0.1.32] - 2026-12-22
 
@@ -309,6 +344,9 @@ These valid peers were refused:
 - Out-of-order messages fail with `UnexpectedMessage` before they are parsed.
   A second ClientHello no longer gives `DuplicateClientHello`, and a
   CertificateVerify before Certificate no longer gives `MissingCertificate`.
+- An unknown handshake type (`UnknownHandshakeType`) and EndOfEarlyData over QUIC
+  (`ProtocolViolation`) give the alert `unexpected_message` instead of
+  `internal_error`.
 - `processCrypto` returns `HandshakeError.ConnectionClosed` when a callback
   closed the connection.
 - After an error during the handshake, `pollCrypto` returns only the alert;
