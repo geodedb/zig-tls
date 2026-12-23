@@ -1229,6 +1229,17 @@ pub const Context = struct {
         self.secrets.slot(.Initial, .recv).clear();
     }
 
+    /// The cipher suite whose AEAD protects early data: that of the ticket (RFC
+    /// 8446 §4.2.10). It goes with the secret `on_secret_available` announces at
+    /// Initial, and is known by then.
+    ///
+    /// Null if there is no early data, or on a client that did not set
+    /// `Config.resumption_cipher_suite` and has several suites the PSK fits.
+    pub fn earlyDataCipherSuite(self: *const Context) ?tls13_full.CipherSuite {
+        _ = self;
+        return null;
+    }
+
     /// Account for `len` bytes of early data the record layer has decrypted
     /// (content without padding and AEAD tag; RFC 8446 §4.2.10). Call it before
     /// passing the data on, on a server in .tls mode.

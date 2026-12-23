@@ -21,6 +21,8 @@ test {
     _ = @import("signature_choice.zig");
     _ = @import("callback_lifetimes.zig");
     _ = @import("resumption_hash.zig");
+    _ = @import("external_psk.zig");
+    _ = @import("early_data_suite.zig");
     _ = @import("negotiation_rules.zig");
 }
 

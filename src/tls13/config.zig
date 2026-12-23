@@ -36,6 +36,7 @@ const x509 = @import("x509");
 
 // Import types from modularized tls13 package
 const types = @import("types.zig");
+const Hash = @import("quic_tls").Hash;
 pub const Role = types.Role;
 pub const TransportMode = types.TransportMode;
 
@@ -602,6 +603,19 @@ pub const Config = struct {
     /// **Default:** null (no external PSK identity).
     external_psk_identity: ?[]const u8 = null,
 
+    /// Hash the external PSK is tied to (RFC 8446 §4.2.11). Set it where the PSK
+    /// was provisioned for SHA-384, on both sides.
+    ///
+    /// The PSK is used only with cipher suites of this hash. A client without
+    /// such a suite does not offer it, and a server that chose another suite
+    /// passes over it: put a suite of this hash first in the server's
+    /// `supported_cipher_suites`.
+    ///
+    /// **Role:** Both.
+    ///
+    /// **Default:** SHA-256, which the RFC prescribes if no hash is stated.
+    external_psk_hash: Hash = .sha256,
+
     /// Pre-shared key for session resumption (RFC 8446 §4.2.11).
     /// If set, the client will offer this PSK in the ClientHello.
     ///
@@ -628,6 +642,18 @@ pub const Config = struct {
     ///
     /// **Default:** null (no resumption ticket).
     resumption_ticket: ?[]const u8 = null,
+
+    /// Cipher suite of the connection the ticket came from. Store it with the
+    /// ticket, and set it when `enable_early_data` is on: early data is
+    /// protected with this suite (RFC 8446 §4.2.10).
+    ///
+    /// With it the client offers 0-RTT only if `supported_cipher_suites` has the
+    /// suite, and refuses a server that accepts 0-RTT with another one.
+    ///
+    /// **Role:** Client only.
+    ///
+    /// **Default:** null: only the hash is known, from the length of the PSK.
+    resumption_cipher_suite: ?tls13_full.CipherSuite = null,
 
     /// Obfuscated ticket age add value from NewSessionTicket (RFC 8446 §4.6.1).
     ///
