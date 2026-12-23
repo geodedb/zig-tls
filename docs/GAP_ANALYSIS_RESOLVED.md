@@ -31,6 +31,31 @@
 - **Evidence:** `src/asn1.zig`; test in `tests/rfc5280/malformed_extensions.zig`
 - **Resolved date:** 2026-12-23
 
+### SEC-110: Signatures by 1024-bit RSA keys [CLOSED]
+
+- **Category:** Security / Cryptography
+- **Resolution:** `sig.rsaKeySizeAccepted` requires 2048 to 4096 bits on every RSA path in both
+  builds. The FIPS build also requires exponents from 65537 and accepts lengths between 2048,
+  3072 and 4096 bits, which the standard build cannot verify.
+- **Evidence:** `src/sig.zig`, `src/x509.zig`; tests in `tests/x509_unit_tests.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-111: An empty anchor list meant the global trust store [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** Only a null `Config.trusted_ca_der` uses the trust store.
+- **Evidence:** `src/tls13/context/cert_handlers.zig`; tests in `tests/client_chain_tests.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-112, SEC-113: Exhausted keys and record limits [CLOSED]
+
+- **Category:** Security / Record protocol
+- **Resolution:** A wiped cipher, or one past its integrity limit, neither seals nor opens. The
+  record helpers apply the size and type limits of RFC 8446 §5.
+- **Evidence:** `src/record/aead.zig`, `src/record/plaintext.zig`; tests in
+  `tests/rfc8446/section_5_record_protocol.zig`
+- **Resolved date:** 2026-12-23
+
 ---
 
 ## Handshake review fixes (2026-12-23)
