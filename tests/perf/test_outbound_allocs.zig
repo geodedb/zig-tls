@@ -48,10 +48,10 @@ test "PERF-249: client handshake outbound has at most 2 reallocs" {
     try std.testing.expect(drained.len > 0);
 
     // Send a fatal alert — exercises the alert path's pre-size.
-    // After startClientHandshake the Context phase is `.negotiating`, so
-    // sendFatalAlert routes to the Handshake-level outbound buffer.
+    // No Handshake key exists before the ServerHello, so sendFatalAlert uses
+    // the Initial-level outbound buffer.
     try ctx.sendFatalAlert(.unexpected_message);
-    const drained_alert = try ctx.pollCrypto(alloc, .Handshake);
+    const drained_alert = try ctx.pollCrypto(alloc, .Initial);
     defer alloc.free(drained_alert);
     try std.testing.expectEqual(@as(usize, 2), drained_alert.len);
 

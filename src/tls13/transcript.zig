@@ -134,11 +134,11 @@ pub const Transcript = struct {
     /// RFC 8446 §4.4.1: Transcript hash begins empty
     pub fn init() Transcript {
         // .sha256/.sha384 are always-valid policy.Hash variants, so the
-        // seam's HashStream.init cannot fail for them; assert via catch
-        // unreachable to keep the infallible constructor signature.
+        // seam's HashStream.init fails only if the crypto backend does. This
+        // constructor cannot return an error, so that is a panic.
         return .{
-            .sha256 = backend.HashStream.init(.sha256) catch unreachable,
-            .sha384 = backend.HashStream.init(.sha384) catch unreachable,
+            .sha256 = backend.HashStream.init(.sha256) catch @panic("TLS crypto backend failed"),
+            .sha384 = backend.HashStream.init(.sha384) catch @panic("TLS crypto backend failed"),
             .locked_hash = null,
         };
     }
@@ -156,8 +156,8 @@ pub const Transcript = struct {
     /// finalize one algorithm.
     pub fn initLocked(hash: Hash) Transcript {
         return .{
-            .sha256 = backend.HashStream.init(.sha256) catch unreachable,
-            .sha384 = backend.HashStream.init(.sha384) catch unreachable,
+            .sha256 = backend.HashStream.init(.sha256) catch @panic("TLS crypto backend failed"),
+            .sha384 = backend.HashStream.init(.sha384) catch @panic("TLS crypto backend failed"),
             .locked_hash = hash,
         };
     }
@@ -191,8 +191,8 @@ pub const Transcript = struct {
         // the FIPS backend; HashStream.clone() handles both correctly.
         var mut = self.*;
         return .{
-            .sha256 = mut.sha256.clone() catch unreachable,
-            .sha384 = mut.sha384.clone() catch unreachable,
+            .sha256 = mut.sha256.clone() catch @panic("TLS crypto backend failed"),
+            .sha384 = mut.sha384.clone() catch @panic("TLS crypto backend failed"),
             .locked_hash = self.locked_hash,
         };
     }
@@ -205,12 +205,12 @@ pub const Transcript = struct {
     pub fn update(self: *Transcript, msg: []const u8) void {
         if (self.locked_hash) |h| {
             switch (h) {
-                .sha256 => self.sha256.update(msg) catch unreachable,
-                .sha384 => self.sha384.update(msg) catch unreachable,
+                .sha256 => self.sha256.update(msg) catch @panic("TLS crypto backend failed"),
+                .sha384 => self.sha384.update(msg) catch @panic("TLS crypto backend failed"),
             }
         } else {
-            self.sha256.update(msg) catch unreachable;
-            self.sha384.update(msg) catch unreachable;
+            self.sha256.update(msg) catch @panic("TLS crypto backend failed");
+            self.sha384.update(msg) catch @panic("TLS crypto backend failed");
         }
 
         // Debug: log what's being added to transcript
@@ -252,18 +252,18 @@ pub const Transcript = struct {
     fn finalizeSha256(self: *Transcript) Secret {
         // Finalize on an independent clone so the running transcript state
         // is not consumed (callers finalize at multiple handshake points).
-        var tmp = self.sha256.clone() catch unreachable;
+        var tmp = self.sha256.clone() catch @panic("TLS crypto backend failed");
         defer tmp.deinit();
         var out: [SHA256_DIGEST_LEN]u8 = undefined;
-        _ = tmp.final(out[0..]) catch unreachable;
+        _ = tmp.final(out[0..]) catch @panic("TLS crypto backend failed");
         return Secret.fromSlice(.sha256, out[0..]);
     }
 
     fn finalizeSha384(self: *Transcript) Secret {
-        var tmp = self.sha384.clone() catch unreachable;
+        var tmp = self.sha384.clone() catch @panic("TLS crypto backend failed");
         defer tmp.deinit();
         var out: [SHA384_DIGEST_LEN]u8 = undefined;
-        _ = tmp.final(out[0..]) catch unreachable;
+        _ = tmp.final(out[0..]) catch @panic("TLS crypto backend failed");
         return Secret.fromSlice(.sha384, out[0..]);
     }
 
@@ -321,8 +321,8 @@ pub const Transcript = struct {
     pub fn reset(self: *Transcript) void {
         self.sha256.deinit();
         self.sha384.deinit();
-        self.sha256 = backend.HashStream.init(.sha256) catch unreachable;
-        self.sha384 = backend.HashStream.init(.sha384) catch unreachable;
+        self.sha256 = backend.HashStream.init(.sha256) catch @panic("TLS crypto backend failed");
+        self.sha384 = backend.HashStream.init(.sha384) catch @panic("TLS crypto backend failed");
         self.locked_hash = null;
     }
 

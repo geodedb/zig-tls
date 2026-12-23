@@ -19,10 +19,8 @@
 const std = @import("std");
 const ztls = @import("ztls");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     std.debug.print("=== AEAD Encryption Examples (TLS 1.3 / QUIC) ===\n\n", .{});
 
@@ -199,7 +197,7 @@ pub fn main() !void {
         defer allocator.free(ciphertext);
 
         // Tamper with ciphertext
-        var tampered = try allocator.alloc(u8, ciphertext.len);
+        const tampered = try allocator.alloc(u8, ciphertext.len);
         defer allocator.free(tampered);
         @memcpy(tampered, ciphertext);
         tampered[0] ^= 0xFF; // Flip bits

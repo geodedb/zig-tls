@@ -356,6 +356,10 @@ pub const ExtKeyUsage = struct {
     /// True if id-kp-OCSPSigning (1.3.6.1.5.5.7.3.9) is present.
     /// RFC 6960 §4.2.2.2 - Delegated OCSP responder signing
     ocsp_signing: bool = false,
+
+    /// True if anyExtendedKeyUsage (2.5.29.37.0) is present. Lifts the
+    /// restriction on an issuing CA; a leaf must name its purpose.
+    any: bool = false,
 };
 
 /// SEC-031: EKU purpose for certificate validation.
@@ -405,8 +409,10 @@ pub fn certHasPolicy(cert: *const Certificate, oid_value: []const u8) bool {
 /// - Exclusions take precedence over permissions
 ///
 /// ## Design Note
-/// Currently stores only DNS names from dNSName GeneralName entries.
-/// Other name forms (URI, email, IP, DN) can be added as needed.
+/// dNSName, iPAddress and directoryName subtrees are enforced. The other
+/// GeneralName forms (email, URI, ...) are only recorded: a certificate that
+/// carries a name of such a form is rejected, as RFC 5280 §4.2.1.10 requires
+/// of an implementation that does not process the constraint.
 pub const NameConstraints = struct {
     /// Permitted DNS name constraints (e.g., [".example.com", ".test.org"])
     /// RFC 5280 §4.2.1.10 - Names MUST be within permitted subtrees
@@ -415,6 +421,29 @@ pub const NameConstraints = struct {
     /// Excluded DNS name constraints (e.g., [".forbidden.example.com"])
     /// RFC 5280 §4.2.1.10 - Names MUST NOT be within excluded subtrees
     excluded_dns: []const []const u8 = &[_][]const u8{},
+
+    /// iPAddress subtrees: the address followed by its mask, so 8 bytes for
+    /// IPv4 and 32 for IPv6.
+    permitted_ip: []const []const u8 = &[_][]const u8{},
+    excluded_ip: []const []const u8 = &[_][]const u8{},
+
+    /// directoryName subtrees as DER-encoded Names.
+    permitted_dn: []const []const u8 = &[_][]const u8{},
+    excluded_dn: []const []const u8 = &[_][]const u8{},
+
+    /// Bit N is set when a subtree has GeneralName choice [N] that this
+    /// library does not evaluate.
+    unsupported_forms: u32 = 0,
+
+    /// Free the lists allocated by `parseCert`.
+    pub fn deinit(self: NameConstraints, alloc: std.mem.Allocator) void {
+        alloc.free(self.permitted_dns);
+        alloc.free(self.excluded_dns);
+        alloc.free(self.permitted_ip);
+        alloc.free(self.excluded_ip);
+        alloc.free(self.permitted_dn);
+        alloc.free(self.excluded_dn);
+    }
 };
 
 /// Policy Mappings extension for cross-domain policy equivalence.
@@ -581,6 +610,10 @@ pub const Certificate = struct {
     /// RFC 5280 §4.2.1.6 - Primary identity mechanism
     san: ?SubjectAltName = null,
 
+    /// GeneralNames DER of the SubjectAltName extension; empty when absent.
+    /// Unlike `san` it holds every name of every form.
+    san_der: []const u8 = &.{},
+
     /// Basic Constraints extension (CA flag and path length).
     /// RFC 5280 §4.2.1.9 - Required for CA certificates
     basic: ?BasicConstraints = null,
@@ -656,10 +689,7 @@ pub const Certificate = struct {
             if (san.dns.len > 0) alloc.free(san.dns);
             if (san.ip.len > 0) alloc.free(san.ip);
         }
-        if (self.name_constraints) |nc| {
-            if (nc.permitted_dns.len > 0) alloc.free(nc.permitted_dns);
-            if (nc.excluded_dns.len > 0) alloc.free(nc.excluded_dns);
-        }
+        if (self.name_constraints) |nc| nc.deinit(alloc);
         if (self.policy_mappings) |pm| {
             if (pm.mappings.len > 0) alloc.free(pm.mappings);
         }
@@ -764,94 +794,87 @@ fn validateTimeFields(month: u8, day: u8, hh: u8, mm: u8, ss: u8) !void {
     if (ss > 59) return error.UnsupportedTimeFormat;
 }
 
-fn unwrapExtnValueToBytes(extn_val_or_octets: []const u8) []const u8 {
-    // extnValue is an OCTET STRING containing DER of the actual extension value
-    var d = asn1.Decoder.init(extn_val_or_octets);
-    const inner = d.readOctetString() catch return extn_val_or_octets; // tolerate if already raw
-    return inner;
+/// Error unless `d` has been read to its end.
+fn expectEnd(d: *const asn1.Decoder) !void {
+    if (d.off != d.buf.len) return error.TrailingData;
+}
+
+/// Value of a non-negative INTEGER given its content bytes. Values above
+/// `maxInt(u32)` saturate: every such count means "no practical limit".
+fn countFromInteger(content: []const u8) !u32 {
+    if (content.len == 0 or content[0] >= 0x80) return error.InvalidInteger;
+    var v: u32 = 0;
+    for (content) |octet| {
+        const shifted = std.math.mul(u32, v, 256) catch return std.math.maxInt(u32);
+        v = shifted | octet;
+    }
+    return v;
 }
 
 /// Parse Subject Alternative Name extension (OID 2.5.29.17).
 /// Extracts dNSName entries (GeneralName choice [2]) from the SAN extension.
 /// RFC 5280 §4.2.1.6
-fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
-    var vd2 = asn1.Decoder.init(inner);
-    const san_seq = vd2.readSequence() catch return null;
-    var dns_list: [32][]const u8 = undefined;
-    var dns_len: usize = 0;
-    var ip_list: [32][]const u8 = undefined;
-    var ip_len: usize = 0;
-    var s2 = asn1.Decoder.init(san_seq);
-    while (dns_len < dns_list.len and ip_len < ip_list.len) {
-        const gn = s2.readTLV() catch break;
-        if (asn1.tagClass(gn.tag) != .context) continue;
+/// Keeps every entry: public CAs issue certificates with a hundred names and
+/// more, so a cap would refuse valid servers (SEC-101). A SAN with neither DNS
+/// names nor addresses yields empty lists, not null: its presence alone rules
+/// out the CN fallback (RFC 6125 §6.4.4).
+fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !SubjectAltName {
+    var outer = asn1.Decoder.init(inner);
+    var names = asn1.Decoder.init(try outer.readSequence());
+    var dns = std.ArrayList([]const u8).empty;
+    defer dns.deinit(alloc);
+    var ip = std.ArrayList([]const u8).empty;
+    defer ip.deinit(alloc);
+    while (names.off < names.buf.len) {
+        const gn = try names.readTLV();
+        if (asn1.tagClass(gn.tag) != .context) return error.UnexpectedTag;
         switch (asn1.tagNumber(gn.tag)) {
             // dNSName [2] IA5String
-            2 => {
-                if (dns_len < dns_list.len) {
-                    dns_list[dns_len] = gn.val;
-                    dns_len += 1;
-                }
-            },
+            2 => try dns.append(alloc, gn.val),
             // iPAddress [7] OCTET STRING (4 bytes IPv4, 16 bytes IPv6)
             7 => {
-                if (ip_len < ip_list.len and (gn.val.len == 4 or gn.val.len == 16)) {
-                    ip_list[ip_len] = gn.val;
-                    ip_len += 1;
-                }
+                if (gn.val.len != 4 and gn.val.len != 16) return error.InvalidAddress;
+                try ip.append(alloc, gn.val);
             },
             else => {},
         }
     }
-    if (dns_len == 0 and ip_len == 0) return null;
-    var out: SubjectAltName = .{ .dns = &.{}, .ip = &.{} };
-    if (dns_len > 0) {
-        const heap_dns = try alloc.alloc([]const u8, dns_len);
-        @memcpy(heap_dns, dns_list[0..dns_len]);
-        out.dns = heap_dns;
-    }
-    if (ip_len > 0) {
-        const heap_ip = alloc.alloc([]const u8, ip_len) catch |e| {
-            if (out.dns.len > 0) alloc.free(out.dns);
-            return e;
-        };
-        @memcpy(heap_ip, ip_list[0..ip_len]);
-        out.ip = heap_ip;
-    }
-    return out;
+    const dns_owned = try dns.toOwnedSlice(alloc);
+    errdefer alloc.free(dns_owned);
+    return .{ .dns = dns_owned, .ip = try ip.toOwnedSlice(alloc) };
 }
 
 /// Parse Basic Constraints extension (OID 2.5.29.19).
 /// Extracts CA flag and optional pathLenConstraint.
 /// RFC 5280 §4.2.1.9
-fn parseExtBasicConstraints(inner: []const u8) ?BasicConstraints {
-    var bd = asn1.Decoder.init(inner);
-    const bc_seq = bd.readSequence() catch return null;
-    var b2 = asn1.Decoder.init(bc_seq);
-    var ca = false;
-    var path_len: ?u32 = null;
-    const tlv_ca = b2.readTLV() catch null;
-    if (tlv_ca) |t| {
-        if (asn1.tagClass(t.tag) == .universal and asn1.tagNumber(t.tag) == 1 and t.val.len >= 1)
-            ca = (t.val[0] != 0);
-        const tlv_pl = b2.readTLV() catch null;
-        if (tlv_pl) |pl| {
-            if (asn1.tagClass(pl.tag) == .universal and asn1.tagNumber(pl.tag) == 2) {
-                var v: u32 = 0;
-                for (pl.val) |bb| v = (v << 8) | bb;
-                path_len = v;
-            }
-        }
+fn parseExtBasicConstraints(inner: []const u8) !BasicConstraints {
+    var outer = asn1.Decoder.init(inner);
+    var body = asn1.Decoder.init(try outer.readSequence());
+    var out = BasicConstraints{};
+    if (body.off == body.buf.len) return out;
+    var field = try body.readTLV();
+    if (field.tag == 0x01) {
+        if (field.val.len != 1) return error.InvalidBoolean;
+        out.ca = switch (field.val[0]) {
+            0x00 => false, // DER omits the default, but some CAs encode it
+            0xFF => true,
+            else => return error.InvalidBoolean,
+        };
+        if (body.off == body.buf.len) return out;
+        field = try body.readTLV();
     }
-    return .{ .ca = ca, .path_len = path_len };
+    if (field.tag != 0x02) return error.UnexpectedTag;
+    out.path_len = try countFromInteger(field.val);
+    try expectEnd(&body);
+    return out;
 }
 
 /// Parse Key Usage extension (OID 2.5.29.15).
 /// Extracts the key usage bit string as a u16 bitmask (MSB-first).
 /// RFC 5280 §4.2.1.3
-fn parseExtKeyUsage(inner: []const u8) ?KeyUsage {
+fn parseExtKeyUsage(inner: []const u8) !KeyUsage {
     var kd = asn1.Decoder.init(inner);
-    const bits = kd.readBitString() catch return null;
+    const bits = try kd.readBitString();
     var mask: u16 = 0;
     if (bits.len >= 1) {
         mask |= @as(u16, bits[0]) << 8;
@@ -865,9 +888,9 @@ fn parseExtKeyUsage(inner: []const u8) ?KeyUsage {
 /// Parse Extended Key Usage extension (OID 2.5.29.37).
 /// Extracts serverAuth, clientAuth, and OCSPSigning purpose flags.
 /// RFC 5280 §4.2.1.12
-fn parseExtExtKeyUsage(inner: []const u8) ?ExtKeyUsage {
+fn parseExtExtKeyUsage(inner: []const u8) !ExtKeyUsage {
     var ed2 = asn1.Decoder.init(inner);
-    const seq2 = ed2.readSequence() catch return null;
+    const seq2 = try ed2.readSequence();
     var e2 = asn1.Decoder.init(seq2);
     var server_auth = false;
     var client_auth = false;
@@ -878,76 +901,93 @@ fn parseExtExtKeyUsage(inner: []const u8) ?ExtKeyUsage {
     const id_kp_server_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }; // 1.3.6.1.5.5.7.3.1
     const id_kp_client_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }; // 1.3.6.1.5.5.7.3.2 (SEC-031)
     const id_kp_ocsp_signing = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }; // 1.3.6.1.5.5.7.3.9
-    while (true) {
-        const oid2 = e2.readOID() catch break;
+    const any_eku = [_]u8{ 0x55, 0x1D, 0x25, 0x00 }; // 2.5.29.37.0
+    var any = false;
+    while (e2.off < e2.buf.len) {
+        const oid2 = try e2.readOID();
+        if (asn1.oidEqual(oid2, &any_eku)) any = true;
         if (asn1.oidEqual(oid2, &id_kp_server_auth)) server_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_client_auth)) client_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_ocsp_signing)) ocsp_signing = true;
     }
-    return .{ .server_auth = server_auth, .client_auth = client_auth, .ocsp_signing = ocsp_signing };
+    return .{ .server_auth = server_auth, .client_auth = client_auth, .ocsp_signing = ocsp_signing, .any = any };
 }
 
-/// Parse Name Constraints extension (OID 2.5.29.30).
-/// Extracts permitted and excluded DNS name subtrees.
-/// RFC 5280 §4.2.1.10
+/// Parse Name Constraints extension (OID 2.5.29.30), RFC 5280 §4.2.1.10.
+/// Keeps every subtree; anything that cannot be represented is an error, so a
+/// constraint is never dropped silently. Null when there are no subtrees.
 fn parseExtNameConstraints(alloc: std.mem.Allocator, inner: []const u8) !?NameConstraints {
-    var ncd = asn1.Decoder.init(inner);
-    const nc_seq = ncd.readSequence() catch return null;
-    var nc_dec = asn1.Decoder.init(nc_seq);
+    return parseNameConstraints(alloc, inner) catch |e| switch (e) {
+        error.OutOfMemory => e,
+        else => error.InvalidNameConstraints,
+    };
+}
 
-    var permitted: [32][]const u8 = undefined;
-    var permitted_len: usize = 0;
-    var excluded: [32][]const u8 = undefined;
-    var excluded_len: usize = 0;
+fn parseNameConstraints(alloc: std.mem.Allocator, inner: []const u8) !?NameConstraints {
+    const List = std.ArrayList([]const u8);
+    const Subtrees = struct { dns: List = .empty, ip: List = .empty, dn: List = .empty };
+    var sides = [_]Subtrees{ .{}, .{} }; // permitted, excluded
+    defer for (&sides) |*side| {
+        side.dns.deinit(alloc);
+        side.ip.deinit(alloc);
+        side.dn.deinit(alloc);
+    };
+    var nc = NameConstraints{};
+    errdefer nc.deinit(alloc);
 
-    while (true) {
-        const subtree_tlv = nc_dec.readTLV() catch break;
-        if (asn1.tagClass(subtree_tlv.tag) != .context) continue;
-        const tag_num = asn1.tagNumber(subtree_tlv.tag);
-
-        // [0] IMPLICIT SEQUENCE OF GeneralSubtree (permitted)
-        // [1] IMPLICIT SEQUENCE OF GeneralSubtree (excluded)
-        if (tag_num == 0 or tag_num == 1) {
-            var st_dec = asn1.Decoder.init(subtree_tlv.val);
-            while (true) {
-                const gs_seq = st_dec.readSequence() catch break;
-                var gs_dec = asn1.Decoder.init(gs_seq);
-                const gn_tlv = gs_dec.readTLV() catch break;
-                // Look for dNSName [2]
-                if (asn1.tagClass(gn_tlv.tag) == .context and asn1.tagNumber(gn_tlv.tag) == 2) {
-                    if (tag_num == 0 and permitted_len < permitted.len) {
-                        permitted[permitted_len] = gn_tlv.val;
-                        permitted_len += 1;
-                    } else if (tag_num == 1 and excluded_len < excluded.len) {
-                        excluded[excluded_len] = gn_tlv.val;
-                        excluded_len += 1;
-                    }
-                }
+    var outer = asn1.Decoder.init(inner);
+    var body = asn1.Decoder.init(try outer.readSequence());
+    while (body.off < body.buf.len) {
+        const list = try body.readTLV();
+        const side = switch (list.tag) {
+            0xA0 => &sides[0], // permittedSubtrees
+            0xA1 => &sides[1], // excludedSubtrees
+            else => return error.UnexpectedTag,
+        };
+        var trees = asn1.Decoder.init(list.val);
+        while (trees.off < trees.buf.len) {
+            var tree = asn1.Decoder.init(try trees.readSequence());
+            const base = try tree.readTLV();
+            // minimum [0] must be its default 0 and maximum [1] absent.
+            while (tree.off < tree.buf.len) {
+                const bound = try tree.readTLV();
+                if (bound.tag != 0x80 or !std.mem.eql(u8, bound.val, &.{0})) return error.UnsupportedSubtreeBounds;
+            }
+            switch (base.tag) {
+                0x82 => try side.dns.append(alloc, base.val),
+                0x87 => {
+                    if (base.val.len != 8 and base.val.len != 32) return error.InvalidAddressRange;
+                    try side.ip.append(alloc, base.val);
+                },
+                0xA4 => {
+                    var dn = asn1.Decoder.init(base.val);
+                    _ = try dn.readSequence();
+                    try side.dn.append(alloc, base.val);
+                },
+                else => {
+                    if (asn1.tagClass(base.tag) != .context) return error.UnexpectedTag;
+                    nc.unsupported_forms |= generalNameBit(asn1.tagNumber(base.tag));
+                },
             }
         }
     }
 
-    if (permitted_len > 0 or excluded_len > 0) {
-        var permitted_dns: []const []const u8 = &[_][]const u8{};
-        if (permitted_len > 0) {
-            const heap_p = try alloc.alloc([]const u8, permitted_len);
-            @memcpy(heap_p, permitted[0..permitted_len]);
-            permitted_dns = heap_p;
-        }
+    nc.permitted_dns = try sides[0].dns.toOwnedSlice(alloc);
+    nc.excluded_dns = try sides[1].dns.toOwnedSlice(alloc);
+    nc.permitted_ip = try sides[0].ip.toOwnedSlice(alloc);
+    nc.excluded_ip = try sides[1].ip.toOwnedSlice(alloc);
+    nc.permitted_dn = try sides[0].dn.toOwnedSlice(alloc);
+    nc.excluded_dn = try sides[1].dn.toOwnedSlice(alloc);
 
-        var excluded_dns: []const []const u8 = &[_][]const u8{};
-        if (excluded_len > 0) {
-            const heap_e = try alloc.alloc([]const u8, excluded_len);
-            @memcpy(heap_e, excluded[0..excluded_len]);
-            excluded_dns = heap_e;
-        }
+    const subtrees = nc.permitted_dns.len + nc.excluded_dns.len + nc.permitted_ip.len +
+        nc.excluded_ip.len + nc.permitted_dn.len + nc.excluded_dn.len;
+    if (subtrees == 0 and nc.unsupported_forms == 0) return null;
+    return nc;
+}
 
-        return .{
-            .permitted_dns = permitted_dns,
-            .excluded_dns = excluded_dns,
-        };
-    }
-    return null;
+/// Bit for a GeneralName choice number in `NameConstraints.unsupported_forms`.
+fn generalNameBit(form: u8) u32 {
+    return @as(u32, 1) << @as(u5, @truncate(form));
 }
 
 /// Parse the certificatePolicies extension value (OID 2.5.29.32).
@@ -958,14 +998,14 @@ fn parseExtNameConstraints(alloc: std.mem.Allocator, inner: []const u8) !?NameCo
 /// ignoring policyQualifiers. Returns null when no policies are present.
 fn parseExtCertificatePolicies(alloc: std.mem.Allocator, inner: []const u8) !?CertificatePolicies {
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF PolicyInformation
+    const seq = try d.readSequence(); // SEQUENCE OF PolicyInformation
     var it = asn1.Decoder.init(seq);
     var buf: [32][]const u8 = undefined;
     var n: usize = 0;
-    while (true) {
-        const pinfo = it.readSequence() catch break; // PolicyInformation SEQUENCE
+    while (it.off < it.buf.len) {
+        const pinfo = try it.readSequence(); // PolicyInformation SEQUENCE
         var pd = asn1.Decoder.init(pinfo);
-        const oid = pd.readOID() catch continue; // policyIdentifier
+        const oid = try pd.readOID(); // policyIdentifier
         if (n < buf.len) {
             buf[n] = oid;
             n += 1;
@@ -987,21 +1027,21 @@ fn parseExtCertificatePolicies(alloc: std.mem.Allocator, inner: []const u8) !?Ce
 /// into `inner`). Returns null when no URIs are found.
 fn parseExtCrlDistributionPoints(alloc: std.mem.Allocator, inner: []const u8) !?CrlDistributionPoints {
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF DistributionPoint
+    const seq = try d.readSequence(); // SEQUENCE OF DistributionPoint
     var it = asn1.Decoder.init(seq);
     var buf: [32][]const u8 = undefined;
     var n: usize = 0;
-    while (true) {
-        const dp = it.readTLV() catch break; // DistributionPoint SEQUENCE (tag 0x30)
-        var dpd = asn1.Decoder.init(dp.val);
-        const dp0 = dpd.readTLV() catch continue; // distributionPoint [0] (0xA0) OPTIONAL
+    while (it.off < it.buf.len) {
+        var dpd = asn1.Decoder.init(try it.readSequence()); // DistributionPoint
+        if (dpd.buf.len == 0) continue; // every field is OPTIONAL
+        const dp0 = try dpd.readTLV(); // distributionPoint [0] (0xA0) OPTIONAL
         if (dp0.tag != 0xA0) continue;
         var nd = asn1.Decoder.init(dp0.val); // DistributionPointName CHOICE
-        const fullname = nd.readTLV() catch continue;
+        const fullname = try nd.readTLV();
         if (fullname.tag != 0xA0) continue; // fullName [0]; nameRelativeToCRLIssuer [1] unsupported
         var gd = asn1.Decoder.init(fullname.val); // GeneralNames
-        while (true) {
-            const gn = gd.readTLV() catch break;
+        while (gd.off < gd.buf.len) {
+            const gn = try gd.readTLV();
             if (gn.tag == 0x86 and n < buf.len) { // [6] uniformResourceIdentifier
                 buf[n] = gn.val;
                 n += 1;
@@ -1024,17 +1064,17 @@ fn parseExtAuthorityInfoAccess(alloc: std.mem.Allocator, inner: []const u8) !?Au
     const oid_ocsp = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01 }; // 1.3.6.1.5.5.7.48.1
     const oid_caissuers = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02 }; // 1.3.6.1.5.5.7.48.2
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF AccessDescription
+    const seq = try d.readSequence(); // SEQUENCE OF AccessDescription
     var it = asn1.Decoder.init(seq);
     var ob: [16][]const u8 = undefined;
     var on: usize = 0;
     var cb: [16][]const u8 = undefined;
     var cn: usize = 0;
-    while (true) {
-        const ad = it.readSequence() catch break; // AccessDescription SEQUENCE
+    while (it.off < it.buf.len) {
+        const ad = try it.readSequence(); // AccessDescription SEQUENCE
         var add = asn1.Decoder.init(ad);
-        const method = add.readOID() catch continue; // accessMethod
-        const loc = add.readTLV() catch continue; // accessLocation GeneralName
+        const method = try add.readOID(); // accessMethod
+        const loc = try add.readTLV(); // accessLocation GeneralName
         if (loc.tag == 0x86) { // uniformResourceIdentifier
             if (std.mem.eql(u8, method, &oid_ocsp) and on < ob.len) {
                 ob[on] = loc.val;
@@ -1065,11 +1105,12 @@ fn parseExtAuthorityInfoAccess(alloc: std.mem.Allocator, inner: []const u8) !?Au
 /// Parse the inhibitAnyPolicy extension value (OID 2.5.29.54).
 ///
 /// RFC 5280 §4.2.1.14: inhibitAnyPolicy ::= SkipCerts (INTEGER). Returns the
-/// SkipCerts value (clamped to u32) or null on a malformed/oversized integer.
-fn parseExtInhibitAnyPolicy(inner: []const u8) ?u32 {
+/// SkipCerts value, saturated to u32.
+fn parseExtInhibitAnyPolicy(inner: []const u8) !u32 {
     var d = asn1.Decoder.init(inner);
-    const v = d.readInteger() catch return null;
-    return std.math.cast(u32, v);
+    const skip_certs = try d.readTLV();
+    if (skip_certs.tag != 0x02) return error.UnexpectedTag;
+    return countFromInteger(skip_certs.val);
 }
 
 /// Parse Policy Constraints (OID 2.5.29.36) and Policy Mappings (OID 2.5.29.33).
@@ -1081,58 +1122,34 @@ const PolicyExtResult = struct {
 };
 
 fn parseExtPolicyMappings(alloc: std.mem.Allocator, inner: []const u8) !?PolicyMappings {
-    var pmd = asn1.Decoder.init(inner);
-    const pm_seq = pmd.readSequence() catch return null;
-    var pm_dec = asn1.Decoder.init(pm_seq);
-
-    var mappings: [16]PolicyMapping = undefined;
-    var mappings_len: usize = 0;
-
-    while (mappings_len < mappings.len) {
-        const mapping_seq = pm_dec.readSequence() catch break;
-        var map_dec = asn1.Decoder.init(mapping_seq);
-
-        const issuer_policy = map_dec.readOID() catch break;
-        const subject_policy = map_dec.readOID() catch break;
-
-        mappings[mappings_len] = .{
-            .issuer_policy = issuer_policy,
-            .subject_policy = subject_policy,
-        };
-        mappings_len += 1;
+    var outer = asn1.Decoder.init(inner);
+    var seq = asn1.Decoder.init(try outer.readSequence());
+    var mappings = std.ArrayList(PolicyMapping).empty;
+    defer mappings.deinit(alloc);
+    while (seq.off < seq.buf.len) {
+        var pair = asn1.Decoder.init(try seq.readSequence());
+        const issuer_policy = try pair.readOID();
+        const subject_policy = try pair.readOID();
+        try mappings.append(alloc, .{ .issuer_policy = issuer_policy, .subject_policy = subject_policy });
     }
-
-    if (mappings_len > 0) {
-        const heap_mappings = try alloc.alloc(PolicyMapping, mappings_len);
-        @memcpy(heap_mappings, mappings[0..mappings_len]);
-        return .{ .mappings = heap_mappings };
-    }
-    return null;
+    if (mappings.items.len == 0) return null;
+    return .{ .mappings = try mappings.toOwnedSlice(alloc) };
 }
 
-fn parseExtPolicyConstraints(inner: []const u8) ?PolicyConstraints {
+fn parseExtPolicyConstraints(inner: []const u8) !?PolicyConstraints {
     var pcd = asn1.Decoder.init(inner);
-    const pc_seq = pcd.readSequence() catch return null;
+    const pc_seq = try pcd.readSequence();
     var pc_dec = asn1.Decoder.init(pc_seq);
 
     var req_exp_policy: ?u32 = null;
     var inh_pol_map: ?u32 = null;
 
-    while (true) {
-        const field_tlv = pc_dec.readTLV() catch break;
-        if (asn1.tagClass(field_tlv.tag) != .context) continue;
-        const tag_num = asn1.tagNumber(field_tlv.tag);
-
-        // requireExplicitPolicy [0] SkipCerts
-        // inhibitPolicyMapping [1] SkipCerts
-        if (tag_num == 0 or tag_num == 1) {
-            var skip_certs: u32 = 0;
-            for (field_tlv.val) |b| skip_certs = (skip_certs << 8) | b;
-            if (tag_num == 0) {
-                req_exp_policy = skip_certs;
-            } else {
-                inh_pol_map = skip_certs;
-            }
+    while (pc_dec.off < pc_dec.buf.len) {
+        const field_tlv = try pc_dec.readTLV();
+        switch (field_tlv.tag) {
+            0x80 => req_exp_policy = try countFromInteger(field_tlv.val), // requireExplicitPolicy [0]
+            0x81 => inh_pol_map = try countFromInteger(field_tlv.val), // inhibitPolicyMapping [1]
+            else => return error.UnexpectedTag,
         }
     }
 
@@ -1202,8 +1219,8 @@ fn parseExtPolicyConstraints(inner: []const u8) ?PolicyConstraints {
 /// - Zero-copy: All slices in Certificate reference the input `der` buffer
 /// - Shallow Subject parsing: Only extracts Common Name (CN), ignores O/OU/C/etc
 /// - SAN filtering: Only extracts dNSName entries (GeneralName [2]), ignores others
-/// - Extension limit: SubjectAltName limited to 8 DNS names (array allocation)
-/// - OID matching: Uses suffix matching for extension OIDs (last N bytes)
+/// - Extension limit: at most 32 extensions; SubjectAltName entries are not limited
+/// - Malformed extensions: an extension processed here that does not decode rejects the certificate
 ///
 /// ## Security Considerations
 /// This function only parses the certificate structure. It does NOT:
@@ -1219,6 +1236,8 @@ fn parseExtPolicyConstraints(inner: []const u8) ?PolicyConstraints {
 /// SEQUENCE, TBS slice capture, outer signature algorithm/value extraction,
 /// and result construction.
 const TbsHeaderInfo = struct {
+    /// AlgorithmIdentifier content of the inner signature field.
+    sig_algo: []const u8,
     serial_bytes: []const u8,
 };
 
@@ -1237,10 +1256,9 @@ fn parseTbsHeader(ti: *asn1.Decoder) !TbsHeaderInfo {
     if (!(asn1.tagClass(serial_tlv.tag) == .universal and asn1.tagNumber(serial_tlv.tag) == 2))
         return error.UnexpectedTag;
 
-    // Skip signature algorithm (AlgorithmIdentifier) inside TBS.
-    _ = try ti.readSequence();
+    const sig_algo = try ti.readSequence();
 
-    return .{ .serial_bytes = serial_tlv.val };
+    return .{ .serial_bytes = serial_tlv.val, .sig_algo = sig_algo };
 }
 
 const IssuerValidityInfo = struct {
@@ -1369,6 +1387,7 @@ fn parseSpki(ti: *asn1.Decoder, tbs_seq: []const u8) ![]const u8 {
 
 const ParsedExtensions = struct {
     san: ?SubjectAltName,
+    san_der: []const u8,
     basic: ?BasicConstraints,
     ku: ?KeyUsage,
     eku: ?ExtKeyUsage,
@@ -1404,6 +1423,7 @@ const ParsedExtensions = struct {
 fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExtensions {
     var out: ParsedExtensions = .{
         .san = null,
+        .san_der = &.{},
         .basic = null,
         .ku = null,
         .eku = null,
@@ -1423,10 +1443,7 @@ fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExte
         if (san.dns.len > 0) alloc.free(san.dns);
         if (san.ip.len > 0) alloc.free(san.ip);
     };
-    errdefer if (out.name_constraints) |nc| {
-        if (nc.permitted_dns.len > 0) alloc.free(nc.permitted_dns);
-        if (nc.excluded_dns.len > 0) alloc.free(nc.excluded_dns);
-    };
+    errdefer if (out.name_constraints) |nc| nc.deinit(alloc);
     errdefer if (out.policy_mappings) |pm| {
         if (pm.mappings.len > 0) alloc.free(pm.mappings);
     };
@@ -1450,119 +1467,108 @@ fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExte
     var seen_oids: [MAX_X509_EXTENSIONS][]const u8 = undefined;
     var seen_count: usize = 0;
 
-    while (true) {
-        const tlv = ti.readTLV() catch break;
-        if (asn1.tagClass(tlv.tag) != .context) continue;
-        const tag_no = asn1.tagNumber(tlv.tag);
-        // Skip issuerUniqueID [1] and subjectUniqueID [2]
-        if (tag_no == 1 or tag_no == 2) continue;
-        if (!asn1.isConstructed(tlv.tag)) continue;
+    while (ti.off < ti.buf.len) {
+        const tlv = try ti.readTLV();
+        switch (tlv.tag) {
+            0x81, 0x82 => continue, // issuerUniqueID [1], subjectUniqueID [2]
+            0xA3 => {},
+            else => return error.UnexpectedTag,
+        }
 
         var ed = asn1.Decoder.init(tlv.val);
-        const exts_seq = ed.readSequence() catch continue;
-        var exd = asn1.Decoder.init(exts_seq);
-        while (true) {
-            const ext = exd.readSequence() catch break;
-            var one = asn1.Decoder.init(ext);
-            const oid = one.readOID() catch continue;
+        var exd = asn1.Decoder.init(try ed.readSequence());
+        try expectEnd(&ed);
+        while (exd.off < exd.buf.len) {
+            const ext = try parseExtensionEntry(try exd.readSequence());
 
             // SEC-079: reject duplicates before the OID dispatcher
             // allocates anything — this both honours RFC 5280 §4.2 and
             // closes the SEC-NEW-E errdefer leak (an overwrite would
             // strand the previously-allocated slice).
             for (seen_oids[0..seen_count]) |prev_oid| {
-                if (std.mem.eql(u8, prev_oid, oid)) return error.DuplicateExtension;
+                if (std.mem.eql(u8, prev_oid, ext.oid)) return error.DuplicateExtension;
             }
             if (seen_count >= MAX_X509_EXTENSIONS) return error.TooManyExtensions;
-            seen_oids[seen_count] = oid;
+            seen_oids[seen_count] = ext.oid;
             seen_count += 1;
 
-            // SEC-075: Parse optional critical BOOLEAN (DEFAULT FALSE).
-            // RFC 5280 §4.1: Extension ::= SEQUENCE {
-            //   extnID OBJECT IDENTIFIER,
-            //   critical BOOLEAN DEFAULT FALSE,
-            //   extnValue OCTET STRING
-            // }
-            var critical: bool = false;
-            const tlv1 = one.readTLV() catch continue;
-
-            // If tlv1 is BOOLEAN (tag 0x01), read critical then extnValue.
-            // Otherwise tlv1 IS extnValue; critical defaults to FALSE.
-            var ext_val_raw: []const u8 = undefined;
-            if (tlv1.tag == 0x01) {
-                if (tlv1.val.len != 1) return error.InvalidExtensionCritical;
-                critical = switch (tlv1.val[0]) {
-                    0x00 => false,
-                    0xFF => true,
-                    else => return error.InvalidExtensionCritical, // DER requires 0x00 or 0xFF
-                };
-                const tlv2 = one.readTLV() catch return error.InvalidExtensionValue;
-                ext_val_raw = tlv2.val;
-            } else {
-                ext_val_raw = tlv1.val;
-            }
-
-            const inner = unwrapExtnValueToBytes(ext_val_raw);
-
-            var handled = false;
-            if (oid.len >= 3 and oid[0] == 0x55 and oid[1] == 0x1d) {
-                switch (oid[2]) {
-                    0x11 => {
-                        out.san = try parseExtSan(alloc, inner);
-                        handled = true;
-                    },
-                    0x13 => {
-                        out.basic = parseExtBasicConstraints(inner);
-                        handled = true;
-                    },
-                    0x0f => {
-                        out.ku = parseExtKeyUsage(inner);
-                        handled = true;
-                    },
-                    0x25 => {
-                        out.eku = parseExtExtKeyUsage(inner);
-                        handled = true;
-                    },
-                    0x1e => {
-                        out.name_constraints = try parseExtNameConstraints(alloc, inner);
-                        handled = true;
-                    },
-                    0x21 => {
-                        out.policy_mappings = try parseExtPolicyMappings(alloc, inner);
-                        handled = true;
-                    },
-                    0x24 => {
-                        out.policy_constraints = parseExtPolicyConstraints(inner);
-                        handled = true;
-                    },
-                    0x20 => {
-                        out.certificate_policies = try parseExtCertificatePolicies(alloc, inner);
-                        handled = true;
-                    },
-                    0x1f => {
-                        out.crl_distribution_points = try parseExtCrlDistributionPoints(alloc, inner);
-                        handled = true;
-                    },
-                    0x36 => {
-                        out.inhibit_any_policy = parseExtInhibitAnyPolicy(inner);
-                        handled = true;
-                    },
-                    else => {},
-                }
-            } else if (oid.len == 8 and std.mem.eql(u8, oid, &[_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 })) {
-                // id-pe-authorityInfoAccess (1.3.6.1.5.5.7.1.1) — id-pe, not id-ce.
-                out.authority_info_access = try parseExtAuthorityInfoAccess(alloc, inner);
-                handled = true;
-            }
+            const handled = parseKnownExtension(alloc, &out, ext.oid, ext.value) catch |e| switch (e) {
+                error.OutOfMemory, error.InvalidNameConstraints => return e,
+                else => return error.InvalidExtensionValue,
+            };
 
             // SEC-075: RFC 5280 §4.2 MUST reject critical unknown extensions.
-            if (critical and !handled) {
-                return error.UnknownCriticalExtension;
-            }
+            if (ext.critical and !handled) return error.UnknownCriticalExtension;
         }
     }
 
     return out;
+}
+
+const ExtensionEntry = struct { oid: []const u8, critical: bool, value: []const u8 };
+
+/// Split one Extension, given its SEQUENCE content (RFC 5280 §4.1):
+///   SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+fn parseExtensionEntry(entry: []const u8) !ExtensionEntry {
+    var d = asn1.Decoder.init(entry);
+    const oid = try d.readOID();
+    var critical = false;
+    var field = try d.readTLV();
+    if (field.tag == 0x01) {
+        if (field.val.len != 1) return error.InvalidExtensionCritical;
+        critical = switch (field.val[0]) {
+            0x00 => false,
+            0xFF => true,
+            else => return error.InvalidExtensionCritical, // DER requires 0x00 or 0xFF
+        };
+        field = try d.readTLV();
+    }
+    if (field.tag != 0x04) return error.InvalidExtensionValue;
+    try expectEnd(&d);
+    return .{ .oid = oid, .critical = critical, .value = field.val };
+}
+
+/// Decode an extension this library processes into `out`. Returns false for
+/// any other extension. A value that does not decode in full is an error:
+/// reading it as absent would drop the restriction it carries.
+fn parseKnownExtension(alloc: std.mem.Allocator, out: *ParsedExtensions, oid: []const u8, value: []const u8) !bool {
+    // id-pe-authorityInfoAccess (1.3.6.1.5.5.7.1.1) — id-pe, not id-ce.
+    const oid_aia = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 };
+    if (asn1.oidEqual(oid, &oid_aia)) {
+        try expectOneValue(value);
+        out.authority_info_access = try parseExtAuthorityInfoAccess(alloc, value);
+        return true;
+    }
+    // id-ce: 2.5.29.x
+    if (oid.len != 3 or oid[0] != 0x55 or oid[1] != 0x1d) return false;
+    switch (oid[2]) {
+        0x11, 0x13, 0x0f, 0x25, 0x1e, 0x21, 0x24, 0x20, 0x1f, 0x36 => try expectOneValue(value),
+        else => return false,
+    }
+    switch (oid[2]) {
+        0x11 => {
+            out.san = try parseExtSan(alloc, value);
+            out.san_der = value;
+        },
+        0x13 => out.basic = try parseExtBasicConstraints(value),
+        0x0f => out.ku = try parseExtKeyUsage(value),
+        0x25 => out.eku = try parseExtExtKeyUsage(value),
+        0x1e => out.name_constraints = try parseExtNameConstraints(alloc, value),
+        0x21 => out.policy_mappings = try parseExtPolicyMappings(alloc, value),
+        0x24 => out.policy_constraints = try parseExtPolicyConstraints(value),
+        0x20 => out.certificate_policies = try parseExtCertificatePolicies(alloc, value),
+        0x1f => out.crl_distribution_points = try parseExtCrlDistributionPoints(alloc, value),
+        0x36 => out.inhibit_any_policy = try parseExtInhibitAnyPolicy(value),
+        else => unreachable,
+    }
+    return true;
+}
+
+/// Error unless `value` is exactly one TLV.
+fn expectOneValue(value: []const u8) !void {
+    var d = asn1.Decoder.init(value);
+    _ = try d.readTLV();
+    try expectEnd(&d);
 }
 
 pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
@@ -1592,27 +1598,20 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
     const tbs_bytes = cert_seq[tbs_start..tbs_end];
     ci.off = tbs_end;
 
-    // PERF-017: Extract outer signatureAlgorithm OID and signatureValue.
-    var outer_sig_algo_oid: []const u8 = &[_]u8{};
-    var outer_sig_value: []const u8 = &[_]u8{};
-    {
-        const saved_off = ci.off;
-        if (ci.readSequence()) |sa_seq| {
-            var sa_dec = asn1.Decoder.init(sa_seq);
-            if (sa_dec.readOID()) |oid| {
-                outer_sig_algo_oid = oid;
-            } else |_| {}
-        } else |_| {
-            ci.off = saved_off;
-        }
-        if (ci.readBitString()) |sig_bits| {
-            outer_sig_value = sig_bits;
-        } else |_| {}
-    }
+    // PERF-017 / PERF-214: signatureAlgorithm OID and signatureValue. Both are
+    // mandatory, so chain validation never has to parse the certificate again.
+    const outer_sig_algo = try ci.readSequence();
+    var sa_dec = asn1.Decoder.init(outer_sig_algo);
+    const outer_sig_algo_oid = try sa_dec.readOID();
+    const outer_sig_value = try ci.readBitString();
+    if (outer_sig_value.len == 0) return error.Truncated;
 
     var ti = asn1.Decoder.init(tbs_seq);
 
     const hdr_info = try parseTbsHeader(&ti);
+    // RFC 5280 §4.1.1.2: both MUST be the same, parameters included. Only the
+    // inner one is covered by the signature.
+    if (!std.mem.eql(u8, hdr_info.sig_algo, outer_sig_algo)) return error.SignatureAlgorithmMismatch;
     const iv_info = try parseIssuerValidity(&ti, tbs_seq);
     const subj_info = try parseSubjectAndCN(&ti, tbs_seq);
     const spki_bytes = try parseSpki(&ti, tbs_seq);
@@ -1625,6 +1624,7 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
         .serial_number = hdr_info.serial_bytes,
         .subject = .{ .cn = subj_info.cn },
         .san = ext.san,
+        .san_der = ext.san_der,
         .basic = ext.basic,
         .ku = ext.ku,
         .eku = ext.eku,
@@ -1869,6 +1869,29 @@ pub fn checkNameConstraints(name: []const u8, constraints: NameConstraints) bool
     return true; // Name satisfies constraints (or no constraints present)
 }
 
+fn matchesIpConstraint(ip: []const u8, constraint: []const u8) bool {
+    if (constraint.len != ip.len * 2) return false;
+    for (ip, constraint[0..ip.len], constraint[ip.len..]) |octet, net, mask| {
+        if ((octet ^ net) & mask != 0) return false;
+    }
+    return true;
+}
+
+/// Like `checkNameConstraints`, for an IP address in network byte order
+/// (4 or 16 bytes). When only one address family is permitted, the other is
+/// not (RFC 5280 §4.2.1.10: both are the iPAddress name form).
+pub fn checkIpNameConstraints(ip: []const u8, constraints: NameConstraints) bool {
+    if (constraints.permitted_ip.len == 0 and constraints.excluded_ip.len == 0) return true;
+    if (ip.len != 4 and ip.len != 16) return false;
+    for (constraints.excluded_ip) |excluded| {
+        if (matchesIpConstraint(ip, excluded)) return false;
+    }
+    for (constraints.permitted_ip) |permitted| {
+        if (matchesIpConstraint(ip, permitted)) return true;
+    }
+    return constraints.permitted_ip.len == 0;
+}
+
 /// Match a server name against certificate identity (SAN or CN with wildcard support).
 ///
 /// Validates that a DNS hostname matches the certificate's identity by checking:
@@ -1922,12 +1945,8 @@ fn ipLiteralBytes(name: []const u8, buf: *[16]u8) ?[]const u8 {
 }
 
 pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
-    // RFC 6125 §6.4.1 / RFC 2818: when the reference identity is an IP literal,
-    // match it against iPAddress SANs. Without this, a peer dialed by IP (e.g. a
-    // Raft cluster member) failed verification even with a correct IP SAN
-    // (GAP-0838). This is additive: on no IP-SAN match we fall through to the
-    // legacy dNSName/CN matching so existing self-signed certs that carry the
-    // address only in the CN (no SAN) keep verifying as before.
+    // RFC 2818 §3.1: an IP address matches iPAddress SANs only (GAP-0838).
+    // Falling back to DNS names let "*.0.2.1" match 192.0.2.1.
     var ip_buf: [16]u8 = undefined;
     if (ipLiteralBytes(name, &ip_buf)) |want| {
         if (cert.san) |san| {
@@ -1935,6 +1954,7 @@ pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
                 if (std.mem.eql(u8, ip, want)) return true;
             }
         }
+        return false;
     }
     // Case-insensitive match per RFC 4343; wildcard support for leading label.
     if (cert.san) |san| {
@@ -2060,8 +2080,11 @@ fn oidIsEd25519(oid: []const u8) bool {
 fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) ?bool {
     // ML-DSA (PQC): provider-only; raw SPKI public key.
     if (sigmod.oidIsMlDsa(algo_oid)) |alg| {
+        // Decode the whole SPKI: given raw key bytes, the provider first tries to
+        // decode them as an SPKI of any type, which would drop the ML-DSA binding.
         const parsed = sigmod.parseMlDsaSpki(issuer_spki_der) catch return false;
-        var kp = fips_cb.Sig.KeyPair.fromPublicBytes(sigmod.policySigAlg(alg), parsed.raw_pubkey) catch return false;
+        if (parsed.alg != alg) return false;
+        var kp = fips_cb.Sig.KeyPair.fromPublicBytes(sigmod.policySigAlg(alg), issuer_spki_der) catch return false;
         defer kp.deinit();
         fips_cb.Sig.verify(sigmod.policySigAlg(alg), &kp, tbs, sig_der) catch return false;
         return true;
@@ -2267,6 +2290,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 ///    - Path length constraints enforced (RFC 5280 §4.2.1.9)
 /// 4. **Chain Signature Verification**:
 ///    - Each certificate's signature verified by the next certificate's SPKI
+///    - Each certificate's issuer name matches the next one's subject (`namesMatch`)
 ///    - Root certificate is self-signed (verified by its own SPKI)
 /// 5. **Root Trust Validation**:
 ///    - Root must have BasicConstraints with cA=TRUE
@@ -2285,12 +2309,16 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `EmptyChain`: chain_der has no certificates
 /// - `NotYetValid`/`Expired`: Certificate validity period violation
 /// - `NameMismatch`: Server name doesn't match leaf certificate identity
-/// - `EkuNotAllowed`: Leaf certificate missing id-kp-serverAuth
+/// - `EkuNotAllowed`: The leaf's or an intermediate's EKU lacks the purpose
 /// - `KuNotAllowed`: Leaf certificate missing digitalSignature bit in KeyUsage
 /// - `BasicConstraints`: CA certificate missing required basicConstraints
 /// - `PathLenExceeded`: Intermediate cert violates path length constraint
-/// - `SignatureParse`: Malformed certificate signature
 /// - `BadSignature`: Certificate signature verification failed
+/// - `InvalidNameConstraints`: Malformed nameConstraints extension
+/// - `NameConstraintsViolation`: A name is outside its issuers' constraints
+/// - `UnsupportedNameConstraint`: A name's form is constrained but not evaluated here
+/// - `NameConstraintsTooComplex`: Too many names times subtrees to check
+/// - `IssuerNameMismatch`: A certificate's issuer is not the subject of the next one
 /// - `UntrustedRoot`: Root SPKI rejected by trust store callback
 ///
 /// ## RFC References
@@ -2405,6 +2433,14 @@ fn validateEku(certs: []Certificate, server_name: []const u8, eku_purpose: EkuPu
     if (certs[0].eku) |eku| {
         if (!checkEkuPurpose(eku, eku_purpose)) return error.EkuNotAllowed;
     }
+    // An intermediate with an extKeyUsage may only issue for those purposes.
+    // The last certificate is the trust anchor: RFC 5280 §6.1.1(d) takes a
+    // name and a key from it, not its extKeyUsage.
+    if (certs.len < 3) return;
+    for (certs[1 .. certs.len - 1]) |ca| {
+        const eku = ca.eku orelse continue;
+        if (!eku.any and !checkEkuPurpose(eku, eku_purpose)) return error.EkuNotAllowed;
+    }
 }
 
 /// QUAL-338: Validate BasicConstraints + KeyUsage + validity for leaf
@@ -2435,18 +2471,19 @@ fn validateBasicConstraintsAndKu(
     // Intermediates must be CA and within pathLenConstraint; per-cert
     // validity is checked inside the same loop iteration so error
     // priority matches the pre-refactor behaviour.
+    // RFC 5280 §6.1.4(l): self-issued certificates do not count. The anchor's
+    // own limit is optional to enforce (§6.2); it is enforced, as in OpenSSL.
+    var subordinate_cas: u32 = 0;
     var i: usize = 1;
     while (i < certs.len) : (i += 1) {
         const c = certs[i];
         // BasicConstraints CA required for all but leaf
         if (c.basic) |b| {
             if (!b.ca) return error.BasicConstraints;
-            if (i != certs.len - 1) {
-                if (b.path_len) |pl| {
-                    const subordinate_cas: u32 = @intCast(i - 1);
-                    if (subordinate_cas > pl) return error.PathLenExceeded;
-                }
+            if (b.path_len) |pl| {
+                if (subordinate_cas > pl) return error.PathLenExceeded;
             }
+            if (!namesMatch(c.subject_der, c.issuer_der)) subordinate_cas += 1;
         } else return error.BasicConstraints;
         if (c.ku) |ku| {
             // CA certificates MUST assert keyCertSign when KeyUsage present (RFC 5280 §4.2.1.3)
@@ -2456,71 +2493,234 @@ fn validateBasicConstraintsAndKu(
     }
 }
 
+/// Upper bound on name-against-subtree comparisons for one chain. It runs on
+/// unauthenticated input, and a certificate can carry thousands of each.
+const max_name_constraint_checks: usize = 250_000;
+
 /// QUAL-338: Enforce Name Constraints across the chain
-/// (RFC 5280 §4.2.1.10, §6.1.4).
+/// (RFC 5280 §4.2.1.10, §6.1.3(b)-(c), §6.1.4(g)).
 ///
-/// PERF-213 / PERF-221 / PERF-222: Single-pass accumulation — hoist
-/// `ArrayList` capacity outside the outer loop and reuse the backing
-/// storage across positions. The union of issuer constraints at any
-/// position is a subset of the grand total across the chain, so
-/// pre-summing gives a tight capacity bound.
-fn validateNameConstraints(
-    alloc: std.mem.Allocator,
-    certs: []Certificate,
-    is_single_self_signed: bool,
-) !void {
+/// Every certificate is checked against each issuer above it separately. That
+/// is the intersection of the permitted subtrees and the union of the excluded
+/// ones, so an intermediate can narrow its issuer's constraints, never widen
+/// them. Self-issued intermediates (CA key rollover) are exempt.
+fn validateNameConstraints(certs: []const Certificate, is_single_self_signed: bool) !void {
     if (is_single_self_signed) return;
-
-    var total_permitted: usize = 0;
-    var total_excluded: usize = 0;
-    for (certs) |c| {
-        if (c.name_constraints) |nc| {
-            total_permitted += nc.permitted_dns.len;
-            total_excluded += nc.excluded_dns.len;
-        }
-    }
-
-    var accumulated_permitted = try std.ArrayList([]const u8).initCapacity(alloc, total_permitted);
-    defer accumulated_permitted.deinit(alloc);
-    var accumulated_excluded = try std.ArrayList([]const u8).initCapacity(alloc, total_excluded);
-    defer accumulated_excluded.deinit(alloc);
-
-    var i: usize = 0;
-    while (i < certs.len) : (i += 1) {
-        const cert = &certs[i];
-
-        // Reuse buffers without releasing their backing storage.
-        accumulated_permitted.clearRetainingCapacity();
-        accumulated_excluded.clearRetainingCapacity();
-
-        var issuer_idx = i + 1;
-        while (issuer_idx < certs.len) : (issuer_idx += 1) {
-            if (certs[issuer_idx].name_constraints) |nc| {
-                // Safe: capacity is the grand total across the chain.
-                accumulated_permitted.appendSliceAssumeCapacity(nc.permitted_dns);
-                accumulated_excluded.appendSliceAssumeCapacity(nc.excluded_dns);
-            }
-        }
-
-        if (accumulated_permitted.items.len > 0 or accumulated_excluded.items.len > 0) {
-            const constraints = NameConstraints{
-                .permitted_dns = accumulated_permitted.items,
-                .excluded_dns = accumulated_excluded.items,
+    var budget: usize = max_name_constraint_checks;
+    for (certs, 0..) |*cert, i| {
+        if (i != 0 and namesMatch(cert.subject_der, cert.issuer_der)) continue;
+        for (certs[i + 1 ..]) |*issuer| {
+            const nc = issuer.name_constraints orelse continue;
+            checkCertNames(cert, i == 0, nc, &budget) catch |e| switch (e) {
+                error.NameConstraintsTooComplex, error.UnsupportedNameConstraint => return e,
+                // A name that cannot be decoded cannot be shown to be allowed.
+                else => return error.NameConstraintsViolation,
             };
-
-            if (cert.san) |san| {
-                for (san.dns) |dns_name| {
-                    if (!checkNameConstraints(dns_name, constraints)) {
-                        return error.NameConstraintsViolation;
-                    }
-                }
-            } else if (cert.subject.cn) |cn| {
-                if (!checkNameConstraints(cn, constraints)) {
-                    return error.NameConstraintsViolation;
-                }
-            }
         }
     }
+}
+
+fn checkCertNames(cert: *const Certificate, is_leaf: bool, nc: NameConstraints, budget: *usize) !void {
+    // An empty subject (30 00) is not a name.
+    if (cert.subject_der.len > 2) try checkGeneralName(4, cert.subject_der, nc, budget);
+
+    var has_email = false;
+    if (cert.san_der.len > 0) {
+        var outer = asn1.Decoder.init(cert.san_der);
+        var names = asn1.Decoder.init(try outer.readSequence());
+        while (names.off < names.buf.len) {
+            const gn = try names.readTLV();
+            if (asn1.tagClass(gn.tag) != .context) return error.UnexpectedTag;
+            // By tag number, as parseExtSan does, so both see the same names.
+            const form = asn1.tagNumber(gn.tag);
+            if (form == 1) has_email = true;
+            try checkGeneralName(form, gn.val, nc, budget);
+        }
+    }
+    // matchDnsName falls back to the leaf's CN when `san` is null. The CN of a
+    // CA is never used as a host name.
+    if (is_leaf and cert.san == null) {
+        if (cert.subject.cn) |cn| try checkGeneralName(2, cn, nc, budget);
+    }
+    // RFC 5280 §4.2.1.10: without an rfc822Name, email constraints apply to
+    // emailAddress attributes in the subject.
+    if (!has_email and nc.unsupported_forms & generalNameBit(1) != 0 and try hasEmailAttribute(cert.subject_der)) {
+        return error.UnsupportedNameConstraint;
+    }
+}
+
+/// Check one GeneralName, given by its choice number and content, against `nc`.
+fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
+    if (nc.unsupported_forms & generalNameBit(form) != 0) return error.UnsupportedNameConstraint;
+    const cost = nc.permitted_dns.len + nc.excluded_dns.len + nc.permitted_ip.len +
+        nc.excluded_ip.len + nc.permitted_dn.len + nc.excluded_dn.len;
+    if (cost > budget.*) return error.NameConstraintsTooComplex;
+    budget.* -= cost;
+
+    const allowed = switch (form) {
+        2 => blk: {
+            // Callers may read an IP literal out of a DNS name themselves.
+            var ip_buf: [16]u8 = undefined;
+            if (ipLiteralBytes(value, &ip_buf)) |ip| {
+                if (!checkIpNameConstraints(ip, nc)) break :blk false;
+            }
+            // "*.example.com" also stands for an excluded "host.example.com".
+            for (nc.excluded_dns) |excluded| {
+                if (wildcardMatch(excluded, value)) break :blk false;
+            }
+            break :blk checkNameConstraints(value, nc);
+        },
+        7 => checkIpNameConstraints(value, nc),
+        4 => try checkDirectoryName(value, nc),
+        else => true,
+    };
+    if (!allowed) return error.NameConstraintsViolation;
+}
+
+fn checkDirectoryName(name_der: []const u8, nc: NameConstraints) !bool {
+    for (nc.excluded_dn) |excluded| {
+        if (try nameWithin(name_der, excluded)) return false;
+    }
+    for (nc.permitted_dn) |permitted| {
+        if (try nameWithin(name_der, permitted)) return true;
+    }
+    return nc.permitted_dn.len == 0;
+}
+
+/// Whether the RDNs of `subtree_der` are the leading RDNs of `name_der`.
+fn nameWithin(name_der: []const u8, subtree_der: []const u8) !bool {
+    var outer_name = asn1.Decoder.init(name_der);
+    var outer_tree = asn1.Decoder.init(subtree_der);
+    var name = asn1.Decoder.init(try outer_name.readSequence());
+    var tree = asn1.Decoder.init(try outer_tree.readSequence());
+    while (try nextRdn(&tree)) |want| {
+        const have = (try nextRdn(&name)) orelse return false;
+        if (!try rdnsMatch(have, want)) return false;
+    }
+    return true;
+}
+
+fn hasEmailAttribute(name_der: []const u8) !bool {
+    // pkcs-9-emailAddress: 1.2.840.113549.1.9.1
+    const oid_email = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01 };
+    var outer = asn1.Decoder.init(name_der);
+    var name = asn1.Decoder.init(try outer.readSequence());
+    while (try nextRdn(&name)) |rdn| {
+        var attrs = asn1.Decoder.init(rdn);
+        while (try nextNameAttr(&attrs)) |attr| {
+            if (asn1.oidEqual(attr.oid, &oid_email)) return true;
+        }
+    }
+    return false;
+}
+
+/// ASN.1 string types whose ASCII content is compared by RFC 5280 §7.1:
+/// UTF8String, PrintableString, TeletexString, IA5String, VisibleString.
+fn isTextTag(tag: u8) bool {
+    return switch (tag) {
+        0x0C, 0x13, 0x14, 0x16, 0x1A => true,
+        else => false,
+    };
+}
+
+/// Yields a string's bytes with leading and trailing spaces removed, runs of
+/// spaces reduced to one, and ASCII letters in lower case.
+const FoldedText = struct {
+    rest: []const u8,
+
+    fn init(s: []const u8) FoldedText {
+        return .{ .rest = std.mem.trim(u8, s, " ") };
+    }
+
+    fn next(self: *FoldedText) ?u8 {
+        if (self.rest.len == 0) return null;
+        const c = self.rest[0];
+        self.rest = if (c == ' ') std.mem.trimStart(u8, self.rest, " ") else self.rest[1..];
+        return toLowerAscii(c);
+    }
+};
+
+fn attrValuesMatch(a_tag: u8, a: []const u8, b_tag: u8, b: []const u8) bool {
+    if (a_tag == b_tag and std.mem.eql(u8, a, b)) return true;
+    if (!isTextTag(a_tag) or !isTextTag(b_tag)) return false;
+    var ia = FoldedText.init(a);
+    var ib = FoldedText.init(b);
+    while (ia.next()) |ca| {
+        const cb = ib.next() orelse return false;
+        if (ca != cb) return false;
+        // The same non-ASCII byte means different characters in different types.
+        if (ca >= 0x80 and a_tag != b_tag) return false;
+    }
+    return ib.next() == null;
+}
+
+const NameAttr = struct { oid: []const u8, tag: u8, value: []const u8 };
+
+/// Next AttributeTypeAndValue of an RDN, or null at its end.
+fn nextNameAttr(d: *asn1.Decoder) !?NameAttr {
+    if (d.off >= d.buf.len) return null;
+    var seq = asn1.Decoder.init(try d.readSequence());
+    const oid = try seq.readOID();
+    const value = try seq.readTLV();
+    return .{ .oid = oid, .tag = value.tag, .value = value.val };
+}
+
+/// Compare two RelativeDistinguishedNames (SET contents), in any order.
+fn rdnsMatch(a: []const u8, b: []const u8) !bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    // Real RDNs hold one or two attributes; the bound keeps matching cheap.
+    var b_attrs: [16]NameAttr = undefined;
+    var b_len: usize = 0;
+    var bd = asn1.Decoder.init(b);
+    while (try nextNameAttr(&bd)) |attr| : (b_len += 1) {
+        if (b_len == b_attrs.len) return error.TooManyNameAttributes;
+        b_attrs[b_len] = attr;
+    }
+    var used = [_]bool{false} ** b_attrs.len;
+    var a_len: usize = 0;
+    var ad = asn1.Decoder.init(a);
+    while (try nextNameAttr(&ad)) |attr| : (a_len += 1) {
+        for (b_attrs[0..b_len], used[0..b_len]) |other, *taken| {
+            if (taken.* or !std.mem.eql(u8, attr.oid, other.oid)) continue;
+            if (!attrValuesMatch(attr.tag, attr.value, other.tag, other.value)) continue;
+            taken.* = true;
+            break;
+        } else return false;
+    }
+    return a_len == b_len;
+}
+
+fn nextRdn(d: *asn1.Decoder) !?[]const u8 {
+    if (d.off >= d.buf.len) return null;
+    const tlv = try d.readTLV();
+    if (tlv.tag != 0x31) return error.UnexpectedTag;
+    return tlv.val;
+}
+
+/// Compare two DER-encoded Names (RFC 5280 §7.1).
+///
+/// Equal encodings match. Otherwise the names match when they have the same
+/// RDNs in the same order and every attribute value is equal ignoring ASCII
+/// case, insignificant spaces and the string type. §7.1 requires this, and CAs
+/// do re-encode their name (PrintableString in the issued certificate,
+/// UTF8String in their own), so comparing the encodings alone would reject
+/// valid chains. Non-ASCII text and other value types must be byte-equal.
+/// Malformed names match only when their encodings are equal.
+pub fn namesMatch(a_der: []const u8, b_der: []const u8) bool {
+    if (std.mem.eql(u8, a_der, b_der)) return true;
+    return namesMatchNormalised(a_der, b_der) catch false;
+}
+
+fn namesMatchNormalised(a_der: []const u8, b_der: []const u8) !bool {
+    var outer_a = asn1.Decoder.init(a_der);
+    var outer_b = asn1.Decoder.init(b_der);
+    var a = asn1.Decoder.init(try outer_a.readSequence());
+    var b = asn1.Decoder.init(try outer_b.readSequence());
+    while (try nextRdn(&a)) |rdn_a| {
+        const rdn_b = (try nextRdn(&b)) orelse return false;
+        if (!try rdnsMatch(rdn_a, rdn_b)) return false;
+    }
+    return (try nextRdn(&b)) == null;
 }
 
 /// QUAL-338: Walk the signature chain, verifying each certificate's
@@ -2530,13 +2730,11 @@ fn validateNameConstraints(
 /// PERF-016: Trust-store resolution is hoisted out of the walk so the
 /// override / global-store lookup runs once per chain.
 ///
-/// PERF-017: Prefer the `sig_algo_oid` / `sig_value` fields that were
-/// populated by `parseCert`; fall back to a full `parseCertSignature`
-/// only if those fields are empty (defensive path for older parses).
+/// PERF-017: Uses the `sig_algo_oid` / `sig_value` fields that `parseCert`
+/// always fills in.
 fn validateSignatureChain(
     alloc: std.mem.Allocator,
     certs: []Certificate,
-    chain_der: []const []const u8,
     trust_store_override: ?TrustStore,
 ) !void {
     const resolved_trust_store: ?TrustStore = trust_store_override orelse getTrustStore();
@@ -2545,20 +2743,13 @@ fn validateSignatureChain(
     while (i < certs.len) : (i += 1) {
         const issuer_index: usize = if (i + 1 < certs.len) i + 1 else i; // root self-signed
         const issuer_spki = certs[issuer_index].spki;
-        const algo_oid = if (certs[i].sig_algo_oid.len > 0)
-            certs[i].sig_algo_oid
-        else blk: {
-            const parsed_sig = parseCertSignature(chain_der[i]) catch return error.SignatureParse;
-            break :blk parsed_sig.algo_oid;
-        };
-        const sig_der = if (certs[i].sig_value.len > 0)
-            certs[i].sig_value
-        else blk: {
-            const parsed_sig = parseCertSignature(chain_der[i]) catch return error.SignatureParse;
-            break :blk parsed_sig.sig_der;
-        };
-        const ok = verifyCertSig(issuer_spki, certs[i].tbs, algo_oid, sig_der, alloc);
+        const ok = verifyCertSig(issuer_spki, certs[i].tbs, certs[i].sig_algo_oid, certs[i].sig_value, alloc);
         if (!ok) return error.BadSignature;
+        // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
+        // last certificate is the trust anchor and has no issuer in the path.
+        if (issuer_index != i and !namesMatch(certs[i].issuer_der, certs[issuer_index].subject_der)) {
+            return error.IssuerNameMismatch;
+        }
         if (i == certs.len - 1) {
             // Root must be CA and trusted if trust store provided
             if (certs[i].basic) |b| {
@@ -2576,7 +2767,6 @@ fn validateSignatureChain(
 fn runChainChecks(
     alloc: std.mem.Allocator,
     certs: []Certificate,
-    chain_der: []const []const u8,
     now_unix: i64,
     server_name: []const u8,
     eku_purpose: EkuPurpose,
@@ -2587,7 +2777,7 @@ fn runChainChecks(
     // pre-refactor failure priority (leaf validity -> name/EKU ->
     // BasicConstraints+KU+intermediate validity -> name constraints ->
     // signature chain + anchor trust).
-    const is_single_self_signed = chain_der.len == 1 and
+    const is_single_self_signed = certs.len == 1 and
         std.mem.eql(u8, certs[0].subject_der, certs[0].issuer_der);
 
     try validateLeafValidity(certs, now_unix);
@@ -2596,8 +2786,8 @@ fn runChainChecks(
     // single self-signed certs.
     try validateEku(certs, server_name, eku_purpose);
     try validateBasicConstraintsAndKu(certs, now_unix, is_single_self_signed);
-    try validateNameConstraints(alloc, certs, is_single_self_signed);
-    try validateSignatureChain(alloc, certs, chain_der, trust_store_override);
+    try validateNameConstraints(certs, is_single_self_signed);
+    try validateSignatureChain(alloc, certs, trust_store_override);
 }
 
 /// PERF-016: Extended validateChain that accepts an optional pre-resolved TrustStore.
@@ -2634,7 +2824,7 @@ pub fn validateChainEx(alloc: std.mem.Allocator, chain_der: []const []const u8, 
         }
     }
 
-    try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+    try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
 }
 
 /// PERF-207: Like `validateChainEx`, but returns the parsed leaf certificate
@@ -2701,7 +2891,7 @@ pub fn validateChainReturnParsed(
     }
 
     if (insecure == .secure) {
-        try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+        try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
     }
 
     // Success: caller takes the leaf; free intermediate + root.
@@ -2731,6 +2921,45 @@ pub const LeafAndIssuer = struct {
         if (self.issuer) |*iss| iss.deinit(alloc);
     }
 };
+
+/// Index of the trust anchor in `anchors` that issued `child`, or null when no
+/// anchor has the issuer's name.
+///
+/// Several anchors can share a name, for example after a CA renewed its key or
+/// its certificate. Then the one that is valid at `now_unix` and whose key
+/// verifies `child` is chosen, preferably a self-issued one because the path
+/// ends there. If none qualifies, the first match is returned; validating the
+/// path then fails.
+///
+/// Each signature check takes one from `checks_left`, and none is made at zero.
+/// Share one counter across a path so that a peer cannot multiply the work.
+pub fn findIssuingAnchor(
+    alloc: std.mem.Allocator,
+    child: *const Certificate,
+    anchors: []const Certificate,
+    now_unix: i64,
+    checks_left: *usize,
+) ?usize {
+    var first: ?usize = null;
+    var several = false;
+    for (anchors, 0..) |a, i| {
+        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        if (first == null) first = i else several = true;
+    }
+    if (!several) return first;
+
+    var cross_signed: ?usize = null;
+    for (anchors, 0..) |*a, i| {
+        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        checkValidity(now_unix, a) catch continue;
+        if (checks_left.* == 0) break;
+        checks_left.* -= 1;
+        if (!verifyCertSig(a.spki, child.tbs, child.sig_algo_oid, child.sig_value, alloc)) continue;
+        if (std.mem.eql(u8, a.subject_der, a.issuer_der)) return i;
+        if (cross_signed == null) cross_signed = i;
+    }
+    return cross_signed orelse first;
+}
 
 /// PERF-262: Like `validateChainReturnParsed`, but also hands back the parsed
 /// issuer (`chain_der[1]`) so the OCSP-staple validator does not re-parse it
@@ -2773,7 +3002,7 @@ pub fn validateChainReturnLeafAndIssuer(
     }
 
     if (insecure == .secure) {
-        try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+        try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
     }
 
     // Success: transfer leaf (and issuer, if any) to the caller; free the rest.
@@ -3015,8 +3244,8 @@ test "parseExtAuthorityInfoAccess: buckets OCSP and caIssuers URIs" {
 test "parseExtInhibitAnyPolicy: decodes SkipCerts INTEGER" {
     const zero = [_]u8{ 0x02, 0x01, 0x00 };
     const five = [_]u8{ 0x02, 0x01, 0x05 };
-    try std.testing.expectEqual(@as(?u32, 0), parseExtInhibitAnyPolicy(&zero));
-    try std.testing.expectEqual(@as(?u32, 5), parseExtInhibitAnyPolicy(&five));
+    try std.testing.expectEqual(@as(u32, 0), try parseExtInhibitAnyPolicy(&zero));
+    try std.testing.expectEqual(@as(u32, 5), try parseExtInhibitAnyPolicy(&five));
 }
 
 test "parseExtensionsBlock: dispatches certificatePolicies, CRLDP, AIA, inhibitAnyPolicy" {

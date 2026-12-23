@@ -86,22 +86,33 @@ pub const ExtHandler = struct {
     build: *const fn (ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void,
 };
 
+/// The non-empty list, prefixed by its 16-bit length, that is all of `data`.
+fn listBody(data: []const u8) error{MalformedExtensions}![]const u8 {
+    if (data.len <= 2 or helpers.readU16(data[0..2]) != data.len - 2) return error.MalformedExtensions;
+    return data[2..];
+}
+
 // ============================================================================
 // server_name (RFC 6066 §3) — SNI hostname
 // ============================================================================
 
 fn parseServerName(ctx: *ParseCtx, data: []const u8) anyerror!void {
-    if (data.len >= 5) {
-        const list_len = helpers.readU16(data[0..2]);
-        if (list_len > 0 and data.len >= 5) {
-            const name_type = data[2];
-            if (name_type == 0) { // host_name
-                const name_len = helpers.readU16(data[3..5]);
-                if (5 + name_len <= data.len) {
-                    ctx.ch.server_name = data[5 .. 5 + name_len];
-                }
-            }
-        }
+    const names = try listBody(data);
+    var pos: usize = 0;
+    while (pos < names.len) {
+        // Every name type starts with a 16-bit length (RFC 6066 §3), so an
+        // unknown one can be skipped but not have a wrong length.
+        if (names.len - pos < 3) return error.MalformedExtensions;
+        const name_type = names[pos];
+        const name_len: usize = helpers.readU16(names[pos + 1 ..][0..2]);
+        pos += 3;
+        if (name_len > names.len - pos) return error.MalformedExtensions;
+        const name = names[pos..][0..name_len];
+        pos += name_len;
+        if (name_type != 0) continue; // not a host_name
+        // HostName<1..2^16-1>, and at most one name of each type.
+        if (name.len == 0 or ctx.ch.server_name != null) return error.MalformedExtensions;
+        ctx.ch.server_name = name;
     }
 }
 
@@ -180,29 +191,22 @@ fn buildSupportedGroups(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.
 // ============================================================================
 
 fn parseSignatureAlgorithms(ctx: *ParseCtx, data: []const u8) anyerror!void {
-    if (data.len >= 2) {
-        const algs_len = helpers.readU16(data[0..2]);
-        if (2 + algs_len <= data.len) {
-            var algs = try std.ArrayList(core_types.SignatureScheme).initCapacity(ctx.alloc, 8);
-            defer algs.deinit(ctx.alloc);
+    const list = try listBody(data);
+    if (list.len % 2 != 0) return error.MalformedExtensions;
+    var algs = try std.ArrayList(core_types.SignatureScheme).initCapacity(ctx.alloc, 8);
+    defer algs.deinit(ctx.alloc);
 
-            var a_pos: usize = 2;
-            while (a_pos + 2 <= 2 + algs_len) : (a_pos += 2) {
-                const alg = helpers.readU16(data[a_pos .. a_pos + 2]);
-                // SEC-057: Only accept values that are actual enum tags.
-                // The prior 0x0401..0x080b range check admitted ~2034 values
-                // not in the exhaustive SignatureScheme enum, causing
-                // @enumFromInt to panic on malicious input.
-                if (std.enums.fromInt(core_types.SignatureScheme, alg)) |scheme| {
-                    try algs.append(ctx.alloc, scheme);
-                }
-            }
-
-            if (algs.items.len > 0) {
-                ctx.ch.signature_algorithms = try algs.toOwnedSlice(ctx.alloc);
-            }
+    var pos: usize = 0;
+    while (pos < list.len) : (pos += 2) {
+        // SEC-057: Only accept values that are actual enum tags.
+        // The prior 0x0401..0x080b range check admitted ~2034 values
+        // not in the exhaustive SignatureScheme enum, causing
+        // @enumFromInt to panic on malicious input.
+        if (std.enums.fromInt(core_types.SignatureScheme, helpers.readU16(list[pos..][0..2]))) |scheme| {
+            try algs.append(ctx.alloc, scheme);
         }
     }
+    if (algs.items.len > 0) ctx.ch.signature_algorithms = try algs.toOwnedSlice(ctx.alloc);
 }
 
 fn buildSignatureAlgorithms(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
@@ -303,7 +307,7 @@ fn parseCookie(ctx: *ParseCtx, data: []const u8) anyerror!void {
 fn buildCookie(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
     const params = ctx.params;
     const ck = params.cookie orelse return;
-    if (ck.len > std.math.maxInt(u16)) return error.CookieTooLarge;
+    if (ck.len > std.math.maxInt(u16) - 2) return error.CookieTooLarge;
     // RFC 8446 §4.2.2 wire format: ext_type(2) | ext_data_len(2) | inner_len(2) | cookie_bytes.
     const inner_len: u16 = @intCast(ck.len);
     const ext_data_len: u16 = inner_len + 2;
@@ -320,30 +324,20 @@ fn buildCookie(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator
 // ============================================================================
 
 fn parseAlpn(ctx: *ParseCtx, data: []const u8) anyerror!void {
-    if (data.len >= 2) {
-        const list_len = helpers.readU16(data[0..2]);
-        if (2 + list_len <= data.len) {
-            var alpn_list = try std.ArrayList([]const u8).initCapacity(ctx.alloc, 4);
-            defer alpn_list.deinit(ctx.alloc);
+    const list = try listBody(data);
+    var names = try std.ArrayList([]const u8).initCapacity(ctx.alloc, 4);
+    defer names.deinit(ctx.alloc);
 
-            var a_pos: usize = 2;
-            while (a_pos < 2 + list_len) {
-                if (a_pos >= data.len) break;
-                const proto_len = data[a_pos];
-                a_pos += 1;
-                if (a_pos + proto_len <= data.len) {
-                    try alpn_list.append(ctx.alloc, data[a_pos .. a_pos + proto_len]);
-                    a_pos += proto_len;
-                } else {
-                    break;
-                }
-            }
-
-            if (alpn_list.items.len > 0) {
-                ctx.ch.alpn_list = try alpn_list.toOwnedSlice(ctx.alloc);
-            }
-        }
+    var pos: usize = 0;
+    while (pos < list.len) {
+        const name_len: usize = list[pos];
+        pos += 1;
+        // RFC 7301 §3.1: "Empty strings MUST NOT be included".
+        if (name_len == 0 or name_len > list.len - pos) return error.MalformedExtensions;
+        try names.append(ctx.alloc, list[pos..][0..name_len]);
+        pos += name_len;
     }
+    ctx.ch.alpn_list = try names.toOwnedSlice(ctx.alloc);
 }
 
 fn buildAlpn(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
@@ -422,7 +416,7 @@ fn buildPskKeyExchangeModes(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.
 
 fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (data.len < 2) return error.TooShort;
-    const identities_len = helpers.readU16(data[0..2]);
+    const identities_len: usize = helpers.readU16(data[0..2]);
     if (identities_len + 2 > data.len) return error.TooShort;
 
     var identities = try std.ArrayList(PskIdentity).initCapacity(ctx.alloc, 2);
@@ -432,7 +426,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     const identities_end = 2 + identities_len;
     while (id_pos < identities_end) {
         if (id_pos + 2 > identities_end) return error.TooShort;
-        const identity_len = helpers.readU16(data[id_pos .. id_pos + 2]);
+        const identity_len: usize = helpers.readU16(data[id_pos .. id_pos + 2]);
         id_pos += 2;
         if (id_pos + identity_len > identities_end) return error.TooShort;
         const identity_bytes = data[id_pos .. id_pos + identity_len];
@@ -448,7 +442,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (id_pos != identities_end) return error.TooShort;
 
     if (id_pos + 2 > data.len) return error.TooShort;
-    const binders_len = helpers.readU16(data[id_pos .. id_pos + 2]);
+    const binders_len: usize = helpers.readU16(data[id_pos .. id_pos + 2]);
     id_pos += 2;
     if (id_pos + binders_len > data.len) return error.TooShort;
 
@@ -458,7 +452,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     var binder_pos: usize = 0;
     while (binder_pos < binders_len) {
         if (binder_pos >= binders_len) return error.TooShort;
-        const binder_len = data[id_pos + binder_pos];
+        const binder_len: usize = data[id_pos + binder_pos];
         binder_pos += 1;
         if (binder_pos + binder_len > binders_len) return error.TooShort;
         const binder_slice = data[id_pos + binder_pos .. id_pos + binder_pos + binder_len];
@@ -498,6 +492,7 @@ fn buildPreSharedKey(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.All
     try out.appendSlice(alloc, &.{ 0x00, 0x00 }); // placeholder for ext length
 
     // Identities list: list_len(2) + identity_len(2) + identity + ticket_age(4)
+    if (identity.len > std.math.maxInt(u16) - 6) return error.ClientHelloTooLarge;
     const identity_len: u16 = @intCast(identity.len);
     const identities_list_len: u16 = 2 + identity_len + 4;
     try out.appendSlice(alloc, &.{ @intCast(identities_list_len >> 8), @intCast(identities_list_len & 0xff) });

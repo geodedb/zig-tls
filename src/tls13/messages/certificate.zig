@@ -178,7 +178,7 @@ pub fn parseCertificate(
     if (data.len < 4) return error.TooShort;
 
     var pos: usize = 0;
-    const ctx_len = data[pos];
+    const ctx_len: usize = data[pos];
     pos += 1;
     if (pos + ctx_len > data.len) return error.TooShort;
     const context = data[pos .. pos + ctx_len];
@@ -205,7 +205,7 @@ pub fn parseCertificate(
         pos += cert_len;
 
         if (pos + 2 > list_end) return error.MalformedCertificateList;
-        const ext_len = helpers.readU16(data[pos .. pos + 2]);
+        const ext_len: usize = helpers.readU16(data[pos .. pos + 2]);
         pos += 2;
         if (pos + ext_len > list_end) return error.MalformedCertificateList;
         const ext_slice = data[pos .. pos + ext_len];
@@ -221,7 +221,7 @@ pub fn parseCertificate(
         var ext_pos: usize = 0;
         while (ext_pos + 4 <= ext_len) {
             const ext_type = helpers.readU16(ext_slice[ext_pos .. ext_pos + 2]);
-            const ext_size = helpers.readU16(ext_slice[ext_pos + 2 .. ext_pos + 4]);
+            const ext_size: usize = helpers.readU16(ext_slice[ext_pos + 2 .. ext_pos + 4]);
             ext_pos += 4;
             if (ext_pos + ext_size > ext_len) return error.MalformedCertificateList;
             const ext_value = ext_slice[ext_pos .. ext_pos + ext_size];
@@ -245,7 +245,7 @@ pub fn parseCertificate(
                 },
                 0x0012 => { // signed_certificate_timestamp (RFC 6962 §3.3)
                     if (ext_value.len < 2) return error.MalformedSctList;
-                    const sct_vec_len = helpers.readU16(ext_value[0..2]);
+                    const sct_vec_len: usize = helpers.readU16(ext_value[0..2]);
                     if (sct_vec_len == 0 or sct_vec_len + 2 != ext_value.len) return error.MalformedSctList;
                     sct_list = ext_value[2 .. 2 + sct_vec_len];
                 },

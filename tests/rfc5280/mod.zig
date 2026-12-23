@@ -48,6 +48,13 @@ pub const section_4_certificate_structure = @import("section_4_certificate_struc
 pub const section_4_2_extensions = @import("section_4_2_extensions.zig");
 pub const section_5_crl = @import("section_5_crl.zig");
 pub const section_6_path_validation = @import("section_6_path_validation.zig");
+pub const malformed_extensions = @import("malformed_extensions.zig");
+pub const name_chaining = @import("name_chaining.zig");
+pub const name_constraints = @import("name_constraints.zig");
+pub const anchor_choice = @import("anchor_choice.zig");
+pub const issuer_key_type = @import("issuer_key_type.zig");
+pub const path_restrictions = @import("path_restrictions.zig");
+pub const subject_alt_name = @import("subject_alt_name.zig");
 
 test {
     std.testing.refAllDecls(@This());

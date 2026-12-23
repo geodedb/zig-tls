@@ -57,7 +57,10 @@ const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
 const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
 
-pub const RecordError = plaintext_mod.RecordError;
+/// Record errors plus a failure of the crypto backend itself. Only the FIPS
+/// backend can report `CryptoBackendFailure`. It says nothing about the peer's
+/// data, so treat it as an internal error and close the connection.
+pub const RecordError = plaintext_mod.RecordError || error{CryptoBackendFailure};
 
 /// TLS 1.3 AEAD cipher suites supported by this implementation.
 ///
@@ -194,12 +197,32 @@ pub const AeadCipher = struct {
     /// The IV must be derived from the key schedule, never reused across
     /// different traffic secrets. Each record uses a unique nonce derived
     /// by XORing this base IV with the sequence number.
+    ///
+    /// Returning the cipher by value lets the compiler keep temporary copies of
+    /// the key in the caller's stack frame. Use `initInPlace` to avoid them.
     pub fn init(
         suite: CipherSuite,
         key: []const u8,
         iv: []const u8,
         limits_override: ?AeadUsageLimits,
     ) RecordError!AeadCipher {
+        var cipher: AeadCipher = undefined;
+        // The result is returned by copy, so this one would stay on the stack.
+        defer crypto.secureZero(u8, std.mem.asBytes(&cipher));
+        try cipher.initInPlace(suite, key, iv, limits_override);
+        return cipher;
+    }
+
+    /// Same as `init`, but writes the key straight into `self`, so that no
+    /// other copy of it is made. `self` is unchanged on error. Any previous key
+    /// in `self` is overwritten.
+    pub fn initInPlace(
+        self: *AeadCipher,
+        suite: CipherSuite,
+        key: []const u8,
+        iv: []const u8,
+        limits_override: ?AeadUsageLimits,
+    ) RecordError!void {
         const spec = suiteSpec(suite);
         // SEC/FIPS: ChaCha20-Poly1305 record protection is forbidden under
         // -Dfips=true (FIPS-140-3 allows only AES-GCM). Task 6 also removes
@@ -213,34 +236,22 @@ pub const AeadCipher = struct {
             return RecordError.InvalidIvLength;
 
         const limits = limits_override orelse spec.default_limits;
-        const key_material = switch (suite) {
-            .TLS_AES_128_GCM_SHA256 => blk: {
-                var arr: [Aes128Gcm.key_length]u8 = undefined;
-                @memcpy(arr[0..], key[0..Aes128Gcm.key_length]);
-                break :blk KeyMaterial{ .aes128 = arr };
-            },
-            .TLS_AES_256_GCM_SHA384 => blk: {
-                var arr: [Aes256Gcm.key_length]u8 = undefined;
-                @memcpy(arr[0..], key[0..Aes256Gcm.key_length]);
-                break :blk KeyMaterial{ .aes256 = arr };
-            },
-            .TLS_CHACHA20_POLY1305_SHA256 => blk: {
-                var arr: [ChaCha20Poly1305.key_length]u8 = undefined;
-                @memcpy(arr[0..], key[0..ChaCha20Poly1305.key_length]);
-                break :blk KeyMaterial{ .chacha20 = arr };
-            },
-        };
-
-        var cipher = AeadCipher{
+        self.* = .{
             .suite = suite,
-            .key_material = key_material,
-            .base_iv = [_]u8{0} ** MaxNonceLength,
+            .key_material = switch (suite) {
+                .TLS_AES_128_GCM_SHA256 => .{ .aes128 = @splat(0) },
+                .TLS_AES_256_GCM_SHA384 => .{ .aes256 = @splat(0) },
+                .TLS_CHACHA20_POLY1305_SHA256 => .{ .chacha20 = @splat(0) },
+            },
+            .base_iv = @splat(0),
             .nonce_len = @intCast(spec.nonce_len),
             .tag_len = @intCast(spec.tag_len),
             .usage = .{ .encrypted = 0, .auth_failures = 0, .limits = limits },
         };
-        @memcpy(cipher.base_iv[0..spec.nonce_len], iv);
-        return cipher;
+        switch (self.key_material) {
+            inline else => |*dest| @memcpy(dest, key),
+        }
+        @memcpy(self.base_iv[0..spec.nonce_len], iv);
     }
 
     /// Seal (encrypt) plaintext into a caller-provided output buffer.
@@ -259,6 +270,7 @@ pub const AeadCipher = struct {
     /// ## Errors
     /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required
     /// - `BufferTooSmall`: Output buffer is smaller than plaintext.len + tag_len
+    /// - `CryptoBackendFailure`: The FIPS provider failed; `out` must not be sent
     ///
     /// ## RFC References
     /// - RFC 8446 §5.2 - AEAD-Encrypt(write_key, nonce, additional_data, plaintext)
@@ -300,37 +312,37 @@ pub const AeadCipher = struct {
 
         // RFC 5116 - AEAD encryption: ciphertext || tag = AEAD-Encrypt(key, nonce, plaintext, aad)
         switch (self.key_material) {
-            .aes128 => |key| {
+            .aes128 => |*key| {
                 if (comptime cb.fips_enabled) {
                     var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
-                    cb.Aead.seal(.aes_128_gcm, &key, nonce_full[0..Aes128Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch unreachable;
+                    cb.Aead.seal(.aes_128_gcm, key, nonce_full[0..Aes128Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch return RecordError.CryptoBackendFailure;
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 } else {
                     var nonce_arr: [Aes128Gcm.nonce_length]u8 = undefined;
                     @memcpy(nonce_arr[0..], nonce_full[0..Aes128Gcm.nonce_length]);
                     var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
-                    Aes128Gcm.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key);
+                    Aes128Gcm.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key.*);
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 }
             },
-            .aes256 => |key| {
+            .aes256 => |*key| {
                 if (comptime cb.fips_enabled) {
                     var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
-                    cb.Aead.seal(.aes_256_gcm, &key, nonce_full[0..Aes256Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch unreachable;
+                    cb.Aead.seal(.aes_256_gcm, key, nonce_full[0..Aes256Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch return RecordError.CryptoBackendFailure;
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 } else {
                     var nonce_arr: [Aes256Gcm.nonce_length]u8 = undefined;
                     @memcpy(nonce_arr[0..], nonce_full[0..Aes256Gcm.nonce_length]);
                     var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
-                    Aes256Gcm.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key);
+                    Aes256Gcm.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key.*);
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 }
             },
-            .chacha20 => |key| {
+            .chacha20 => |*key| {
                 var nonce_arr: [ChaCha20Poly1305.nonce_length]u8 = undefined;
                 @memcpy(nonce_arr[0..], nonce_full[0..ChaCha20Poly1305.nonce_length]);
                 var tag_arr: [ChaCha20Poly1305.tag_length]u8 = undefined;
-                ChaCha20Poly1305.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key);
+                ChaCha20Poly1305.encrypt(ct, &tag_arr, plaintext, aad, nonce_arr, key.*);
                 @memcpy(tag_slice, tag_arr[0..tag_len]);
             },
         }
@@ -410,6 +422,7 @@ pub const AeadCipher = struct {
     /// - `BufferTooSmall`: Output buffer is smaller than ciphertext.len - tag_len
     /// - `AuthenticationFailed`: Tag verification failed (tampering or wrong key/nonce/AAD)
     /// - `AeadLimitExceeded`: Integrity limit reached after too many auth failures
+    /// - `CryptoBackendFailure`: The FIPS provider failed; `out` is wiped
     ///
     /// ## RFC References
     /// - RFC 8446 §5.2 - AEAD-Decrypt(write_key, nonce, additional_data, ciphertext)
@@ -451,18 +464,22 @@ pub const AeadCipher = struct {
 
         // RFC 5116 - AEAD decryption: plaintext = AEAD-Decrypt(key, nonce, ciphertext, tag, aad)
         switch (self.key_material) {
-            .aes128 => |key| {
+            .aes128 => |*key| {
                 if (comptime cb.fips_enabled) {
-                    cb.Aead.open(.aes_128_gcm, &key, nonce_full[0..Aes128Gcm.nonce_length], aad, ct, tag_buf[0..Aes128Gcm.tag_length], pt_out) catch |err| switch (err) {
+                    cb.Aead.open(.aes_128_gcm, key, nonce_full[0..Aes128Gcm.nonce_length], aad, ct, tag_buf[0..Aes128Gcm.tag_length], pt_out) catch |err| switch (err) {
                         error.AuthFailed => return self.onAuthFailure(),
-                        else => unreachable,
+                        else => {
+                            // The backend may have written unverified plaintext.
+                            crypto.secureZero(u8, pt_out);
+                            return RecordError.CryptoBackendFailure;
+                        },
                     };
                 } else {
                     var nonce_arr: [Aes128Gcm.nonce_length]u8 = undefined;
                     @memcpy(nonce_arr[0..], nonce_full[0..Aes128Gcm.nonce_length]);
                     var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
                     @memcpy(tag_arr[0..], tag_buf[0..Aes128Gcm.tag_length]);
-                    Aes128Gcm.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key) catch |err| {
+                    Aes128Gcm.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key.*) catch |err| {
                         switch (err) {
                             // RFC 8446 §5.2 - Authentication failure indicates tampering
                             AuthenticationError.AuthenticationFailed => return self.onAuthFailure(),
@@ -470,30 +487,34 @@ pub const AeadCipher = struct {
                     };
                 }
             },
-            .aes256 => |key| {
+            .aes256 => |*key| {
                 if (comptime cb.fips_enabled) {
-                    cb.Aead.open(.aes_256_gcm, &key, nonce_full[0..Aes256Gcm.nonce_length], aad, ct, tag_buf[0..Aes256Gcm.tag_length], pt_out) catch |err| switch (err) {
+                    cb.Aead.open(.aes_256_gcm, key, nonce_full[0..Aes256Gcm.nonce_length], aad, ct, tag_buf[0..Aes256Gcm.tag_length], pt_out) catch |err| switch (err) {
                         error.AuthFailed => return self.onAuthFailure(),
-                        else => unreachable,
+                        else => {
+                            // The backend may have written unverified plaintext.
+                            crypto.secureZero(u8, pt_out);
+                            return RecordError.CryptoBackendFailure;
+                        },
                     };
                 } else {
                     var nonce_arr: [Aes256Gcm.nonce_length]u8 = undefined;
                     @memcpy(nonce_arr[0..], nonce_full[0..Aes256Gcm.nonce_length]);
                     var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
                     @memcpy(tag_arr[0..], tag_buf[0..Aes256Gcm.tag_length]);
-                    Aes256Gcm.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key) catch |err| {
+                    Aes256Gcm.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key.*) catch |err| {
                         switch (err) {
                             AuthenticationError.AuthenticationFailed => return self.onAuthFailure(),
                         }
                     };
                 }
             },
-            .chacha20 => |key| {
+            .chacha20 => |*key| {
                 var nonce_arr: [ChaCha20Poly1305.nonce_length]u8 = undefined;
                 @memcpy(nonce_arr[0..], nonce_full[0..ChaCha20Poly1305.nonce_length]);
                 var tag_arr: [ChaCha20Poly1305.tag_length]u8 = undefined;
                 @memcpy(tag_arr[0..], tag_buf[0..ChaCha20Poly1305.tag_length]);
-                ChaCha20Poly1305.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key) catch |err| {
+                ChaCha20Poly1305.decrypt(pt_out, ct, tag_arr, aad, nonce_arr, key.*) catch |err| {
                     switch (err) {
                         AuthenticationError.AuthenticationFailed => return self.onAuthFailure(),
                     }
@@ -1374,4 +1395,75 @@ test "sealBuf and openBuf - empty plaintext" {
 
     var opened: [0]u8 = undefined;
     try decipher.openBuf(&opened, 0, aad, &sealed);
+}
+
+// The FIPS backend refuses an AAD longer than maxInt(c_int) before it reads any
+// of it, which gives a deterministic backend failure without fault injection.
+test "a FIPS backend failure is an error, not undefined behaviour" {
+    if (comptime !cb.fips_enabled) return error.SkipZigTest;
+    var small = [_]u8{0} ** 32;
+    const refused_aad = @as([*]const u8, &small)[0 .. @as(usize, math.maxInt(c_int)) + 1];
+    const iv = [_]u8{0x22} ** 12;
+    const key = [_]u8{0x11} ** 32;
+
+    inline for (.{ .{ CipherSuite.TLS_AES_128_GCM_SHA256, 16 }, .{ CipherSuite.TLS_AES_256_GCM_SHA384, 32 } }) |case| {
+        var cipher = try AeadCipher.init(case[0], key[0..case[1]], &iv, null);
+        defer cipher.wipe();
+
+        var sealed: [4 + 16]u8 = undefined;
+        try testing.expectError(error.CryptoBackendFailure, cipher.sealBuf(&sealed, 0, refused_aad, "data"));
+        try testing.expectEqual(@as(u64, 0), cipher.usage.encrypted);
+
+        try cipher.sealBuf(&sealed, 0, "", "data");
+        var opened = [_]u8{0xAA} ** 4;
+        try testing.expectError(error.CryptoBackendFailure, cipher.openBuf(&opened, 0, refused_aad, &sealed));
+        // Not a forgery, so it does not count towards the integrity limit, and
+        // no unverified plaintext may be left behind.
+        try testing.expectEqual(@as(u64, 0), cipher.usage.auth_failures);
+        try testing.expectEqualSlices(u8, &([_]u8{0} ** 4), &opened);
+    }
+}
+
+// Key copies in dead stack frames survive `wipe()`. The caller's own cipher is
+// wiped before the scan, so any key bytes found were left by the initialiser.
+var residue_key: [32]u8 = undefined;
+const residue_depth = 32 * 1024;
+
+noinline fn clearDeadStack() void {
+    var filler: [residue_depth]u8 = undefined;
+    crypto.secureZero(u8, &filler);
+}
+
+noinline fn initAndDiscard(suite: CipherSuite, key: []const u8, iv: []const u8) RecordError!void {
+    var cipher: AeadCipher = undefined;
+    defer crypto.secureZero(u8, std.mem.asBytes(&cipher));
+    try cipher.initInPlace(suite, key, iv, null);
+    std.mem.doNotOptimizeAway(&cipher);
+}
+
+test "initInPlace leaves no copy of the key on the stack" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    for (&residue_key, 0..) |*byte, i| byte.* = @truncate(0xA7 +% i *% 0x3B);
+    const iv = [_]u8{0x22} ** 12;
+
+    for ([_]CipherSuite{ .TLS_AES_128_GCM_SHA256, .TLS_AES_256_GCM_SHA384, .TLS_CHACHA20_POLY1305_SHA256 }) |suite| {
+        if (cb.fips_enabled and suite == .TLS_CHACHA20_POLY1305_SHA256) continue;
+        clearDeadStack();
+        try initAndDiscard(suite, residue_key[0..suiteSpec(suite).key_len], &iv);
+        // Scan the dead frames below this one. No calls until the scan is
+        // done, since a call would overwrite them.
+        var copies: usize = 0;
+        const top = asm (""
+            : [sp] "={rsp}" (-> usize),
+        );
+        var address = top - residue_depth / 2;
+        while (address < top) : (address += 1) {
+            const bytes: [*]const volatile u8 = @ptrFromInt(address);
+            var matched: usize = 0;
+            while (matched < 16 and bytes[matched] == residue_key[matched]) matched += 1;
+            if (matched == 16) copies += 1;
+        }
+        try testing.expectEqual(@as(usize, 0), copies);
+    }
 }
