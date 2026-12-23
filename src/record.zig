@@ -116,13 +116,13 @@ test "RFC 8446 §5.1 - TLSPlaintext maximum fragment size" {
     @memset(&large_fragment, 0xAA);
 
     // Exactly at the limit should succeed
-    const encoded = try encodePlaintext(allocator, .application_data, &large_fragment);
+    const encoded = try encodePlaintext(allocator, .handshake, &large_fragment);
     defer allocator.free(encoded);
     try expectEqual(5 + max_plaintext_fragment, encoded.len);
 
     // One byte over should fail
     var oversized: [max_plaintext_fragment + 1]u8 = undefined;
-    try expectError(RecordError.FragmentTooLarge, encodePlaintext(allocator, .application_data, &oversized));
+    try expectError(RecordError.FragmentTooLarge, encodePlaintext(allocator, .handshake, &oversized));
 }
 
 // RFC 8446 §5.1: Empty fragment is valid
