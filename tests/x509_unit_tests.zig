@@ -1109,8 +1109,6 @@ fn selfSigned(der: []const u8, outer: []const u8) !bool {
 }
 
 test "RSA-PSS certificate: a salt shorter than the digest verifies" {
-    // The pinned fips release cannot verify an explicit salt length.
-    if (build_options.fips) return error.SkipZigTest;
     const none = @embedFile("test_certs/rsa_pss_sha256_salt0.der");
     try std.testing.expect(try selfSigned(none, none));
     const omitted = @embedFile("test_certs/rsa_pss_sha256_salt20.der"); // DEFAULT 20

@@ -94,8 +94,8 @@ Each of these can refuse a peer that was accepted before:
 These accept valid peers that were refused:
 
 - RSA-PSS signatures on certificates, CRLs and OCSP responses may use SHA-384 or
-  SHA-512, or a salt shorter than the digest. The FIPS build still needs a salt
-  as long as the digest. SHA-1 and longer salts stay refused.
+  SHA-512, or a salt shorter than the digest. SHA-1 and longer salts stay
+  refused.
 - Certificates with more than 32 subject alternative names (SEC-101).
 - Chains whose CA encodes its name differently in its own certificate.
 - With several trust anchors of the same name, the one that signed the chain is
