@@ -91,8 +91,9 @@ pub const CertificateList = struct {
     sig_der: []const u8,
     /// The whole CRL DER (caller-owned; must outlive this struct).
     raw: []const u8,
-    /// The CRL or one of its entries has a critical extension. This module
-    /// processes none, so it must not decide from this CRL (RFC 5280 §5.2, §5.3).
+    /// The CRL or one of its entries has a critical extension, or one that
+    /// limits what the CRL covers, critical or not. This module processes none,
+    /// so it must not decide from this CRL (RFC 5280 §5.2, §5.3).
     has_unhandled_critical_extension: bool = false,
 
     /// Parse a DER-encoded `CertificateList`.
@@ -159,31 +160,30 @@ pub const CertificateList = struct {
         };
 
         // Remaining optional fields: nextUpdate Time, revokedCertificates
-        // SEQUENCE, crlExtensions [0]. Branch on tag.
+        // SEQUENCE, crlExtensions [0].
         var next_update_unix: ?i64 = null;
         var revoked = std.ArrayList(RevokedCert).empty;
         errdefer revoked.deinit(alloc);
-        var critical = false;
+        var unsupported = false;
 
-        while (t.off < t.buf.len) {
-            const tlv = try t.readTLV();
-            if (isTimeTag(tlv.tag)) {
-                // nextUpdate (only valid before revokedCertificates).
-                next_update_unix = x509.parseDerTime(tlv.val) catch return CrlError.Malformed;
-            } else if (asn1.tagClass(tlv.tag) == .universal and asn1.tagNumber(tlv.tag) == 16 and asn1.isConstructed(tlv.tag)) {
-                // revokedCertificates ::= SEQUENCE OF SEQUENCE { serial, date, ... }
-                if (try parseRevoked(alloc, tlv.val, &revoked)) critical = true;
-            } else if (asn1.tagClass(tlv.tag) == .context and asn1.tagNumber(tlv.tag) == 0) {
-                // crlExtensions [0] EXPLICIT, the last field.
-                var ext = asn1.Decoder.init(tlv.val);
-                if (try hasCriticalExtension(try ext.readSequence())) critical = true;
-                break;
-            } else {
-                // Stopping here instead could skip the revoked list and make
-                // every certificate look good.
-                return CrlError.UnexpectedTag;
-            }
-        }
+        // Each at most once and in this order. Anything else is an error: a
+        // list that is skipped would make every certificate in it look good.
+        var next = try nextField(&t);
+        if (next) |tlv| if (isTimeTag(tlv.tag)) {
+            next_update_unix = x509.parseDerTime(tlv.val) catch return CrlError.Malformed;
+            next = try nextField(&t);
+        };
+        if (next) |tlv| if (tlv.tag == 0x30) {
+            // revokedCertificates ::= SEQUENCE OF SEQUENCE { serial, date, ... }
+            if (try parseRevoked(alloc, tlv.val, &revoked)) unsupported = true;
+            next = try nextField(&t);
+        };
+        if (next) |tlv| if (tlv.tag == 0xA0) {
+            var ext = asn1.Decoder.init(tlv.val); // crlExtensions [0] EXPLICIT
+            if (try hasUnsupportedExtension(try ext.readSequence())) unsupported = true;
+            next = try nextField(&t);
+        };
+        if (next != null) return CrlError.UnexpectedTag;
 
         const sig = try x509.parseCertSignature(der); // same outer shape as a cert
 
@@ -196,7 +196,7 @@ pub const CertificateList = struct {
             .algo_oid = sig.algo_oid,
             .sig_der = sig.sig_der,
             .raw = der,
-            .has_unhandled_critical_extension = critical,
+            .has_unhandled_critical_extension = unsupported,
         };
     }
 
@@ -219,12 +219,20 @@ pub const CertificateList = struct {
     }
 };
 
+const Field = struct { tag: u8, val: []const u8 };
+
+fn nextField(dec: *asn1.Decoder) !?Field {
+    if (dec.off >= dec.buf.len) return null;
+    const tlv = try dec.readTLV();
+    return .{ .tag = tlv.tag, .val = tlv.val };
+}
+
 /// Parse a `revokedCertificates` SEQUENCE OF content (`seq_content`) into
 /// `out`. Each entry is `SEQUENCE { userCertificate INTEGER, revocationDate
-/// Time, crlEntryExtensions OPTIONAL }`. Returns whether any entry has a
-/// critical extension.
+/// Time, crlEntryExtensions OPTIONAL }`. Returns whether any entry has an
+/// unsupported extension.
 fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.ArrayList(RevokedCert)) !bool {
-    var critical = false;
+    var unsupported = false;
     var dec = asn1.Decoder.init(seq_content);
     while (dec.off < dec.buf.len) {
         const entry_tlv = try dec.readTLV();
@@ -244,19 +252,28 @@ fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.Arr
         const rev_date = x509.parseDerTime(date_tlv.val) catch return CrlError.Malformed;
 
         // crlEntryExtensions OPTIONAL.
-        if (e.off < e.buf.len and try hasCriticalExtension(try e.readSequence())) critical = true;
+        if (e.off < e.buf.len and try hasUnsupportedExtension(try e.readSequence())) unsupported = true;
         try out.append(alloc, .{ .serial = serial_tlv.val, .revocation_date_unix = rev_date });
     }
-    return critical;
+    return unsupported;
 }
 
-/// True if any Extension in the content of an `Extensions` SEQUENCE is marked
-/// critical: `SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, ... }`.
-fn hasCriticalExtension(exts: []const u8) !bool {
+/// Extensions that limit what a CRL or entry covers: deltaCRLIndicator,
+/// issuingDistributionPoint and certificateIssuer (RFC 5280 §5.2.4, §5.2.5,
+/// §5.3.3). They must be critical, but a CA may get that wrong.
+const limiting_extensions = [_][3]u8{ .{ 0x55, 0x1D, 27 }, .{ 0x55, 0x1D, 28 }, .{ 0x55, 0x1D, 29 } };
+
+/// True if the content of an `Extensions` SEQUENCE has an extension that is
+/// marked critical or is one of `limiting_extensions`:
+/// `SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, ... }`.
+fn hasUnsupportedExtension(exts: []const u8) !bool {
     var dec = asn1.Decoder.init(exts);
     while (dec.off < dec.buf.len) {
         var ext = asn1.Decoder.init(try dec.readSequence());
-        _ = try ext.readOID();
+        const oid = try ext.readOID();
+        for (&limiting_extensions) |*limiting| {
+            if (asn1.oidEqual(oid, limiting)) return true;
+        }
         const next = try ext.readTLV();
         if (next.tag != 0x01) continue; // no BOOLEAN: not critical
         if (next.val.len != 1) return CrlError.Malformed;
@@ -321,8 +338,8 @@ const max_clock_skew_secs: i64 = 300;
 ///      (CWE-441 / CWE-863).
 ///   2. Signature: `issuer` MUST be allowed to sign CRLs (RFC 5280 §6.3.3(f),
 ///      else `CrlIssuerNotAuthorized`) and MUST have signed this one (else
-///      `CrlBadSignature`). A critical extension makes the CRL unusable
-///      (`CrlUnsupported`).
+///      `CrlBadSignature`). A critical extension, or a mark of a delta
+///      or partitioned CRL, makes it unusable (`CrlUnsupported`).
 ///   3. Freshness (RFC 5280 §5.1.2.4-5):
 ///        - reject a `thisUpdate` more than `max_clock_skew_secs` in the future
 ///          (`CrlStale`);
