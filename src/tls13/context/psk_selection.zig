@@ -25,6 +25,7 @@ const key_derivation_mod = @import("../key_derivation.zig");
 const handshake_state_mod = @import("../handshake_state.zig");
 const messages_mod = @import("../messages.zig");
 const early_data = @import("early_data.zig");
+const tls13_full = @import("tls13_full");
 // fips-exempt: non-security — constant-time comparison primitives, not crypto algorithms.
 const timing_safe = std.crypto.timing_safe;
 
@@ -40,9 +41,9 @@ pub const ClientHelloPskIdentityView = handshake_state_mod.ClientHelloPskIdentit
 /// cast it back to their concrete type inside the shim.
 pub const TicketLookupFn = *const fn (ctx: *anyopaque, identity: []const u8) ?[]const u8;
 
-/// How many of the client's PSK identities the server looks at (SEC-100).
-/// Clients offer one or two.
-pub const max_considered_identities = 16;
+/// How many of the client's PSK identities the server looks at (SEC-100). The
+/// parser keeps no more.
+pub const max_considered_identities = tls13_full.PreSharedKey.max_psk_identities;
 
 /// Callback that describes a ticket whose PSK was found, or null if nothing
 /// more is known about it.
@@ -55,6 +56,9 @@ pub const PskInput = struct {
     offered_identities: []const ClientHelloPskIdentityView,
     /// HMAC binders (one per identity, same order).
     offered_binders: []const []const u8,
+    /// Length of all binders in `ch_raw`, each with its length byte, if
+    /// `offered_binders` leaves some out.
+    all_binders_len: ?usize = null,
     /// psk_key_exchange_modes extension contents (RFC 8446 §4.2.9). MUST be
     /// present when PSK is offered; otherwise caller is expected to pass null.
     psk_key_exchange_modes: ?[]const u8,
@@ -239,11 +243,12 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
 
             // 2. Calculate truncated ClientHello for binder verification (RFC 8446 §4.2.11.2)
             // The transcript for binder computation is the ClientHello truncated before the binders list.
-            // Calculate binders length (each binder is 1-byte length + binder bytes)
-            var binders_len: usize = 0;
-            for (input.offered_binders) |b| {
-                binders_len += 1 + b.len;
-            }
+            const binders_len = input.all_binders_len orelse len: {
+                // Each binder is a length byte and its content.
+                var sum: usize = 0;
+                for (input.offered_binders) |b| sum += 1 + b.len;
+                break :len sum;
+            };
 
             // Validate we have enough bytes for truncation
             // binders_len + 2 = binders list length (2 bytes) + binder entries

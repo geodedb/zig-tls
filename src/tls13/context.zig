@@ -2336,6 +2336,7 @@ pub const Context = struct {
         const input = psk_selection_mod.PskInput{
             .offered_identities = psk_ext.identities,
             .offered_binders = psk_ext.binders,
+            .all_binders_len = psk_ext.binders_len,
             .psk_key_exchange_modes = ch_view.psk_key_exchange_modes,
             .ch_raw = ch_view.raw,
             .hash_kind = self.hash_kind,
