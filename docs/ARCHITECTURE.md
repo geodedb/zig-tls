@@ -15,6 +15,7 @@ src/
 │   │   ├── alpn_selection.zig
 │   │   ├── cert_handlers.zig
 │   │   ├── cipher_negotiation.zig
+│   │   ├── early_data.zig  # 0-RTT conditions, ticket age
 │   │   ├── hello_retry.zig
 │   │   ├── key_update.zig
 │   │   ├── peer_flight.zig # Legal order of the peer's messages
@@ -48,6 +49,7 @@ src/
 │   ├── plaintext.zig       # TLSPlaintext/TLSInnerPlaintext
 │   └── aead.zig            # AEAD cipher operations
 ├── x509.zig                # Certificate parsing and validation
+├── x509_pss.zig            # RSASSA-PSS parameters of a signature
 ├── sig.zig                 # CertificateVerify signing and verification
 ├── crypto_backend.zig      # Crypto seam: std_shim or the fips package
 ├── std_shim.zig            # std.crypto backend (default)
@@ -58,7 +60,7 @@ src/
 ├── entropy.zig             # Fail-closed RNG helper (SEC-074)
 ├── zero_rtt.zig            # 0-RTT anti-replay support (shipped)
 ├── ocsp.zig                # OCSP stapling
-├── crl.zig                 # CRL parsing and checking (standalone module)
+├── crl.zig                 # CRL parsing and checking (Config.crls_der)
 ├── sct.zig                 # Signed Certificate Timestamps
 ├── observability.zig       # Span calls; permanent no-op
 ├── observability_init.zig  # Unused while observability is off
@@ -66,7 +68,7 @@ src/
 ├── varint.zig              # QUIC/TLS variable-length integer codec
 ├── byteorder.zig           # Endianness helpers (big-endian writers)
 ├── quic_logger.zig         # Structured logger for QUIC/TLS events
-├── tls13_full.zig          # Full-message builders for TLS 1.3 flights
+├── tls13_full.zig          # Re-exports the message parsers and builders
 ├── rfc_compliance_test.zig # Aggregate RFC-compliance tests
 └── quic_transport_params.zig # QUIC transport parameter encoding
 ```
@@ -118,7 +120,7 @@ QUIC uses distinct encryption levels that map to handshake stages:
 
 | Level | Messages | Keys Derived From |
 |-------|----------|-------------------|
-| `Initial` | ClientHello, ServerHello | DCID (fixed algorithm) |
+| `Initial` | ClientHello, ServerHello. The 0-RTT traffic secret is also delivered at this level | DCID (fixed algorithm); 0-RTT: PSK |
 | `Handshake` | EncryptedExtensions, Certificate, CertificateVerify, Finished | ECDHE shared secret |
 | `Application` | 1-RTT data | Handshake completion |
 
@@ -228,15 +230,19 @@ pub fn validateChain(
 
 Validation steps:
 
-1. Parse all certificates in chain
-2. Check leaf validity period (notBefore/notAfter)
+1. Parse all certificates in chain; unknown critical extensions are refused
+2. Check validity period of every certificate (notBefore/notAfter)
 3. Verify server_name matches the SAN, or the CN if there is no SAN
-4. Check ExtendedKeyUsage (serverAuth or clientAuth)
-5. Check KeyUsage (digitalSignature)
-6. Verify intermediate CAs have BasicConstraints CA=true
-7. Enforce path length constraints
-8. Verify signatures along chain
-9. Validate root against trust store
+4. Check ExtendedKeyUsage of the leaf and the intermediates (serverAuth or clientAuth)
+5. Check KeyUsage (leaf: digitalSignature, CAs: keyCertSign)
+6. Verify that the other certificates have BasicConstraints CA=true
+7. Enforce path length and name constraints
+8. Refuse a chain that requires an explicit certificate policy
+9. Verify signatures along chain, and that issuer and subject names match
+10. Validate root against trust store
+
+The handshake then checks the stapled OCSP response, the CRLs in
+`Config.crls_der` and the SCTs, as configured (`tls13/context/cert_handlers.zig`).
 
 ## Data Flow
 
@@ -398,10 +404,15 @@ RFC 8446 Section 5.5 limits enforced:
 ### Certificate Validation
 
 - Validity period checked against current time
-- Server name (SNI) matched against SAN/CN
-- Chain signatures verified
-- Path constraints enforced
-- Trust anchor validation via callback
+- Server name matched against the SAN; against the CN only if the certificate
+  has no SAN extension, and never for an IP address
+- Chain signatures verified, and each issuer name compared with the subject of
+  the next certificate
+- Path length and name constraints enforced
+- Trust anchors: whole certificates in `Config.trusted_ca_der`, or a callback
+  that sees only the key (`x509.setTrustStore`)
+- Revocation: off by default; the leaf is checked with `Config.crls_der` and
+  `Config.require_ocsp`
 
 ### Anti-Replay (0-RTT)
 
@@ -415,12 +426,13 @@ RFC 8446 Section 5.5 limits enforced:
 
 ### Unit Tests
 
-Per-module tests in source files:
+Per-module tests in source files. The modules import each other by name, so
+`zig test <file>` does not work; use the build steps:
 
 ```bash
-zig test src/key_schedule.zig
-zig test src/record.zig
-zig test src/x509.zig
+zig build test          # all of them
+zig build test-tls13    # one area; `zig build --help` lists the steps
+zig build test-x509
 ```
 
 ### RFC Test Vectors

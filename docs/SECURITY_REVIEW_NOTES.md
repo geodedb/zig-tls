@@ -35,15 +35,15 @@
     GAP-0145) replaced the bypassable `EnumSet` with a fixed-size raw-`u16` seen-list that
     rejects duplicates *before* enum mapping, so unknown duplicates are now rejected with
     `error.DuplicateExtension`. Verified at:
-    - `src/tls13/messages/client_hello.zig:359-384` (raw-`u16` `seen_extensions`, dup check at `:377-379`).
-    - `src/tls13/messages/encrypted_extensions.zig:222-245` (dup check at `:239-241`).
-    - `src/tls13/messages/certificate_request.zig:202-219` (dup check at `:213-215`).
-    - `src/tls13/messages/certificate.zig:217-234` (per Certificate-entry, dup check at `:228-230`).
-    - The HelloRetryRequest extension loop is likewise gated (GAP-0144): `src/tls13/context/hello_retry.zig:109-126`, tested in `tests/security/gap0144_hrr_dup_ext.zig`.
+    - `src/tls13/messages/client_hello.zig` (raw-`u16` `seen_extensions`).
+    - `src/tls13/messages/encrypted_extensions.zig`.
+    - `src/tls13/messages/certificate_request.zig`.
+    - `src/tls13/messages/certificate.zig` (per Certificate-entry).
+    - The HelloRetryRequest extension loop is likewise gated (GAP-0144): `src/tls13/context/hello_retry.zig`, tested in `tests/security/gap0144_hrr_dup_ext.zig`.
 - **Action (doc reconciliation, 2026-06-10):** Marked RESOLVED with the citations above.
   - **ID collision note:** The "SEC-101 (#350)" identifier recorded for this finding collides
     with the already-assigned **SEC-101 (#347)** in `docs/SECURITY_GAP_ANALYSIS.md` (the
-    `parseExtSan` dNSName SAN-truncation drift item, still Open). When re-filing, allocate a
+    `parseExtSan` dNSName SAN-truncation drift item, closed on 2026-12-22). When re-filing, allocate a
     distinct unused SEC-* ID (e.g. the next free number) instead of reusing SEC-101.
 
 ### 3. CI/CD & Pipeline Review
