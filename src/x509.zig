@@ -142,6 +142,9 @@ fn enforceInsecureBuildGate(mode: InsecureValidation) void {
 /// The trust store callback is invoked ONLY for self-signed root certificates
 /// after signature verification succeeds. The callback must implement appropriate
 /// trust policy (e.g., match against known root SPKI hashes).
+///
+/// The callback decides about a key only and must trust only the keys of
+/// unconstrained roots; see `setTrustStore`.
 pub const TrustStore = struct {
     /// Callback to check if a root certificate's SPKI is trusted.
     ///
@@ -204,6 +207,11 @@ var g_trust_store_state: TrustStoreState = .{};
 /// RFC 5280 §6.1.1 - Trust anchor information
 ///
 /// ## Security Considerations
+/// The callback decides about a key only. It must trust only the keys of roots
+/// without name constraints or a path length; for everything else, use
+/// `Config.trusted_ca_der`. The holder of a trusted key can sign a new root with
+/// it, under any name and without the limits of the original certificate.
+///
 /// Without a trust store, validateChain() will reject all chains unless
 /// `InsecureValidation.testing_only_i_know_what_i_am_doing` is used (SEC-077).
 /// Always set a trust store in production.
@@ -1752,6 +1760,10 @@ fn endsWithAsciiCI(hay: []const u8, suf: []const u8) bool {
     return true;
 }
 
+fn trimTrailingDots(s: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, s, ".");
+}
+
 fn containsDot(s: []const u8) bool {
     for (s) |c| if (c == '.') return true;
     return false;
@@ -1795,7 +1807,12 @@ fn wildcardMatch(host: []const u8, pattern: []const u8) bool {
 /// matchesNameConstraint("sub.example.com", "example.com")  // true (subdomain, RFC 5280 subtree)
 /// matchesNameConstraint("notexample.com", "example.com")   // false (no dot boundary)
 /// ```
-pub fn matchesNameConstraint(name: []const u8, constraint: []const u8) bool {
+///
+/// Trailing dots are ignored in both. RFC 5280 does not allow them, but a relying
+/// party might read "x.example.com." as the same host.
+pub fn matchesNameConstraint(name_as_given: []const u8, constraint_as_given: []const u8) bool {
+    const name = trimTrailingDots(name_as_given);
+    const constraint = trimTrailingDots(constraint_as_given);
     // Constraint with leading dot: subdomain matching
     // SEC-033: Use case-insensitive comparison per RFC 5280 §4.2.1.10
     // and RFC 4343 (DNS case insensitivity).
@@ -1874,6 +1891,19 @@ pub fn checkNameConstraints(name: []const u8, constraints: NameConstraints) bool
     return true; // Name satisfies constraints (or no constraints present)
 }
 
+/// ::ffff:0:0/96, the IPv4-mapped IPv6 addresses (RFC 4291 §2.5.5.2).
+const ipv4_mapped_prefix = [_]u8{0} ** 10 ++ [_]u8{0xFF} ** 2;
+
+/// Whether `constraint` holds only IPv4-mapped addresses, `ip` among them.
+fn matchesMappedConstraint(ip: []const u8, constraint: []const u8) bool {
+    if (ip.len != 4 or constraint.len != 32) return false;
+    if (!std.mem.allEqual(u8, constraint[16..28], 0xFF)) return false;
+    var mapped: [16]u8 = undefined;
+    mapped[0..12].* = ipv4_mapped_prefix;
+    mapped[12..16].* = ip[0..4].*;
+    return matchesIpConstraint(&mapped, constraint);
+}
+
 fn matchesIpConstraint(ip: []const u8, constraint: []const u8) bool {
     if (constraint.len != ip.len * 2) return false;
     for (ip, constraint[0..ip.len], constraint[ip.len..]) |octet, net, mask| {
@@ -1885,11 +1915,17 @@ fn matchesIpConstraint(ip: []const u8, constraint: []const u8) bool {
 /// Like `checkNameConstraints`, for an IP address in network byte order
 /// (4 or 16 bytes). When only one address family is permitted, the other is
 /// not (RFC 5280 §4.2.1.10: both are the iPAddress name form).
+///
+/// An IPv4-mapped IPv6 address reaches the IPv4 host, so it must be allowed as
+/// either. Likewise, excluded subtrees of mapped addresses exclude IPv4 ones.
 pub fn checkIpNameConstraints(ip: []const u8, constraints: NameConstraints) bool {
     if (constraints.permitted_ip.len == 0 and constraints.excluded_ip.len == 0) return true;
     if (ip.len != 4 and ip.len != 16) return false;
+    if (ip.len == 16 and std.mem.startsWith(u8, ip, &ipv4_mapped_prefix)) {
+        if (!checkIpNameConstraints(ip[12..], constraints)) return false;
+    }
     for (constraints.excluded_ip) |excluded| {
-        if (matchesIpConstraint(ip, excluded)) return false;
+        if (matchesIpConstraint(ip, excluded) or matchesMappedConstraint(ip, excluded)) return false;
     }
     for (constraints.permitted_ip) |permitted| {
         if (matchesIpConstraint(ip, permitted)) return true;
@@ -1949,7 +1985,11 @@ fn ipLiteralBytes(name: []const u8, buf: *[16]u8) ?[]const u8 {
     return null;
 }
 
-pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
+/// One trailing dot of `reference` is ignored, as in SNI (RFC 6066 §3). A
+/// certificate name with a trailing dot matches nothing.
+pub fn matchDnsName(cert: *const Certificate, reference: []const u8) bool {
+    const name = if (std.mem.endsWith(u8, reference, ".")) reference[0 .. reference.len - 1] else reference;
+    if (name.len == 0 or name[name.len - 1] == '.') return false;
     // RFC 2818 §3.1: an IP address matches iPAddress SANs only (GAP-0838).
     // Falling back to DNS names let "*.0.2.1" match 192.0.2.1.
     var ip_buf: [16]u8 = undefined;
@@ -2590,12 +2630,13 @@ fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *u
         2 => blk: {
             // Callers may read an IP literal out of a DNS name themselves.
             var ip_buf: [16]u8 = undefined;
-            if (ipLiteralBytes(value, &ip_buf)) |ip| {
+            const host = trimTrailingDots(value);
+            if (ipLiteralBytes(host, &ip_buf)) |ip| {
                 if (!checkIpNameConstraints(ip, nc)) break :blk false;
             }
             // "*.example.com" also stands for an excluded "host.example.com".
             for (nc.excluded_dns) |excluded| {
-                if (wildcardMatch(excluded, value)) break :blk false;
+                if (wildcardMatch(trimTrailingDots(excluded), host)) break :blk false;
             }
             break :blk checkNameConstraints(value, nc);
         },

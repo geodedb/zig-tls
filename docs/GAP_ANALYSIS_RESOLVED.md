@@ -5,6 +5,34 @@
 
 ---
 
+## Certificate review (2026-12-23)
+
+### SEC-105: Trust anchors recognised by their key alone [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** With `Config.trusted_ca_der` the path must end in a listed certificate, byte
+  for byte. The trust store callback still sees only a key (SEC-109, accepted).
+- **Evidence:** `src/tls13/context/cert_handlers.zig` (`validateWithAnchors`) and its tests
+- **Resolved date:** 2026-12-23
+
+### SEC-106, SEC-107: Names that escaped name constraints [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** Constraints ignore trailing dots, and an IPv4-mapped IPv6 address must also be
+  allowed as IPv4. A server name may end in a dot; a certificate name with one matches nothing.
+- **Evidence:** `src/x509.zig`; tests in `tests/rfc5280/name_constraints.zig` and
+  `tests/rfc5280/subject_alt_name.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-108: Unused bits read as key usages [CLOSED]
+
+- **Category:** Security / Input Validation
+- **Resolution:** `asn1.Decoder.readBitString` refuses unused bits that are not zero.
+- **Evidence:** `src/asn1.zig`; test in `tests/rfc5280/malformed_extensions.zig`
+- **Resolved date:** 2026-12-23
+
+---
+
 ## Handshake protocol fixes (2026-12-22)
 
 SEC-050, SEC-054 and SEC-055 were checked again and are still fixed; their

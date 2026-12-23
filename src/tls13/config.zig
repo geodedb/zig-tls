@@ -426,16 +426,24 @@ pub const Config = struct {
 
     /// Per-connection trust anchors: DER-encoded CA certificate(s) the client
     /// trusts for THIS connection when verifying the peer's chain. Used instead
-    /// of (or in addition to) the process-global trust store so a caller can
+    /// of the process-global trust store so a caller can
     /// pin a specific CA per connection without affecting other TLS clients in
     /// the same process.
     ///
-    /// When set, peer-chain validation (a) treats each of these certs as a
-    /// trusted root by SPKI, and (b) appends any missing anchor to the
+    /// When set, peer-chain validation (a) requires the path to end in one of
+    /// these certificates, compared as a whole and not by key, and (b) appends any missing anchor to the
     /// presented chain so a peer that sends only its leaf (no intermediates /
     /// root) still builds a complete path to the anchor. This is what makes a
     /// CA-issued cluster peer cert verify when the server presents leaf-only
     /// (geode GAP-0838: GEODE_CLUSTER_CA_CERT plumbed here).
+    ///
+    /// A presented CA certificate with the name and key of a listed one, such as
+    /// a cross-signed or renewed copy, is replaced by the listed one. A peer
+    /// whose own certificate is self-signed must send a listed certificate.
+    ///
+    /// A path ends only at a self-signed certificate. To list a sub-CA, list its
+    /// root as well; the name constraints, path length and validity of both then
+    /// apply. The root alone is enough if peers send the sub-CA.
     ///
     /// **Role:** Client (verifying the server's certificate) and Server
     /// (verifying a client certificate when `request_client_cert` is set;
