@@ -267,6 +267,9 @@ const context = @import("context.zig");
 /// QUIC integration callback hooks.
 pub const Callbacks = context.Callbacks;
 
+/// What became of 0-RTT; see `Context.early_data`.
+pub const EarlyDataStatus = @import("context/early_data.zig").Status;
+
 /// What a server recorded about a ticket; returned by `Callbacks.on_ticket_info`.
 pub const TicketInfo = @import("context/early_data.zig").TicketInfo;
 

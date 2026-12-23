@@ -702,6 +702,16 @@ pub const Context = struct {
     // clients and servers that do not use 0-RTT.
     anti_replay: ?*zero_rtt_mod.AntiReplayWindow = null,
 
+    /// What became of 0-RTT (RFC 8446 §4.2.10). Final on the server once its
+    /// flight is queued, on the client once EncryptedExtensions was processed.
+    /// A client that finds `.accepted` must also find the cipher suite and ALPN
+    /// protocol of the connection the ticket came from.
+    early_data: early_data_mod.Status = .not_offered,
+    /// Server, .tls mode: bytes of early data that may still arrive.
+    early_data_remaining: u32 = 0,
+    /// Server, .tls mode: EndOfEarlyData has to come before anything else.
+    awaiting_end_of_early_data: bool = false,
+
     // Observability seam (otel). One span per handshake. Started in
     // `init`, ended on success in `bumpPhaseAfterFinished`, or as a
     // failure in `deinit` if `obs_span_ended` is still false (handshake
@@ -1062,7 +1072,7 @@ pub const Context = struct {
 
         // RFC 9001 §4.1.3: no new data at a level the peer has left behind. A
         // fragment would otherwise sit in the buffer unnoticed.
-        if (data.len != 0 and @intFromEnum(level) < @intFromEnum(peer_flight_mod.receiveLevel(self.peer_flight))) {
+        if (data.len != 0 and !self.awaiting_end_of_early_data and @intFromEnum(level) < @intFromEnum(peer_flight_mod.receiveLevel(self.peer_flight))) {
             return HandshakeError.UnexpectedMessage;
         }
 
@@ -1079,6 +1089,8 @@ pub const Context = struct {
         const needed_capacity = stream.inbound.items.len + data.len;
         try stream.inbound.ensureTotalCapacity(self.allocator, needed_capacity);
         try stream.inbound.appendSlice(self.allocator, data);
+
+        if (self.awaiting_end_of_early_data) return self.receiveEndOfEarlyData(level, stream);
 
         // Process all complete messages in buffer
         while (true) {
@@ -1166,6 +1178,43 @@ pub const Context = struct {
             // GAP-0140: RFC 8446 §4.6 messages follow a completed handshake.
             if (level == .Application and self.phase == .application_ready) self.phase = .post_handshake;
         }
+    }
+
+    /// RFC 8446 §4.5: the client ends its early data with EndOfEarlyData, the
+    /// last message protected with the 0-RTT key, and sends the rest of its
+    /// flight at the Handshake level.
+    fn receiveEndOfEarlyData(self: *Context, level: EncryptionLevel, stream: *CryptoBuffer) !void {
+        const received = stream.data();
+        if (received.len == 0) return;
+        const expected = &early_data_mod.end_of_early_data;
+        if (level != .Initial or received.len > expected.len or !std.mem.eql(u8, received, expected[0..received.len])) {
+            return HandshakeError.UnexpectedMessage;
+        }
+        if (received.len < expected.len) return; // more to come
+        self.transcripts.handshake.update(expected);
+        stream.consume(expected.len);
+        self.awaiting_end_of_early_data = false;
+        self.secrets.slot(.Initial, .recv).clear();
+    }
+
+    /// Account for `len` bytes of early data the record layer has decrypted
+    /// (content without padding and AEAD tag; RFC 8446 §4.2.10). Call it before
+    /// passing the data on, on a server in .tls mode.
+    ///
+    /// More than the ticket and `Config.zero_rtt_limits` allow is fatal: the
+    /// context queues an unexpected_message alert, terminates and returns
+    /// `HandshakeError.UnexpectedMessage`. So does early data that was not
+    /// accepted or arrives after EndOfEarlyData. In .quic mode there is nothing
+    /// to do: the transport limits early data (RFC 9001 §4.6.1).
+    pub fn recordEarlyData(self: *Context, len: usize) !void {
+        if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
+        if (self.config.transport_mode == .quic) return;
+        if (!self.awaiting_end_of_early_data or len > self.early_data_remaining) {
+            self.sendFatalAlert(.unexpected_message) catch {};
+            self.abortHandshake();
+            return HandshakeError.UnexpectedMessage;
+        }
+        self.early_data_remaining -= @intCast(len);
     }
 
     /// Produce outbound CRYPTO payload for the given encryption level when available.
@@ -2353,6 +2402,7 @@ pub const Context = struct {
         return server_flight_builders.buildEncryptedExtensionsMsg(self.scratch_arena.allocator(), .{
             .alpn = self.negotiated_alpn,
             .quic_transport_parameters = server_tp,
+            .early_data = self.early_data == .accepted,
         });
     }
 
@@ -2414,6 +2464,7 @@ pub const Context = struct {
     /// always safe: the handshake goes on as 1-RTT.
     fn acceptsEarlyData(self: *Context, neg: *const ServerNegotiationResult) bool {
         if (!neg.ch_view.early_data or !self.config.enable_early_data) return false;
+        if (self.config.zero_rtt_limits.max_early_data_size == 0) return false;
         // RFC 8446 §4.2.10: early data is protected with the first offered PSK
         // and is never accepted after a HelloRetryRequest. Without a selected
         // PSK the early secret is a public constant.
@@ -2469,7 +2520,15 @@ pub const Context = struct {
         const transcript_after_sh = self.transcripts.handshake.finalize(self.hash_kind);
 
         // --- 0-RTT early data handling ---
+        if (neg.ch_view.early_data) self.early_data = .rejected;
         if (self.acceptsEarlyData(neg)) {
+            self.early_data = .accepted;
+            if (self.config.transport_mode == .tls) {
+                const configured = self.config.zero_rtt_limits.max_early_data_size;
+                const issued = if (neg.ticket) |info| info.max_early_data_size else null;
+                self.early_data_remaining = @min(configured, issued orelse configured);
+                self.awaiting_end_of_early_data = true;
+            }
             const early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(self.hash_kind, &neg.early_secret, ch_only_hash.slice());
             try self.installTrafficSecret(.Initial, .recv, early_traffic_secret);
             traceHandshake("Server: Installed 0-RTT early traffic secret for receiving\n", .{});
@@ -2632,8 +2691,10 @@ pub const Context = struct {
         const payload = a.encode();
         const level: EncryptionLevel = switch (self.phase) {
             .initial => .Initial,
+            // A client with Handshake keys has had an answer to its hello; what
+            // it may still have queued at Initial is EndOfEarlyData.
             .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
-                self.streams.buffer(.Initial).outbound.items.len == 0) .Handshake else .Initial,
+                (self.config.role == .Client or self.streams.buffer(.Initial).outbound.items.len == 0)) .Handshake else .Initial,
             .application_ready, .post_handshake, .terminated => .Application,
         };
         if (level != .Application) {
@@ -2734,6 +2795,13 @@ pub const Context = struct {
         const has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
         const has_any_psk = has_resumption_psk or has_external_psk;
         const using_external_psk = has_external_psk and !has_resumption_psk;
+        // RFC 8446 §4.2.10: a client MUST NOT offer 0-RTT again after a retry.
+        const offers_early_data = !retry and has_resumption_psk and self.config.enable_early_data;
+        if (offers_early_data) {
+            self.early_data = .offered;
+        } else if (self.early_data == .offered) {
+            self.early_data = .rejected;
+        }
 
         // SAFETY: .? on external_psk_identity is guarded by has_external_psk which
         // checks external_psk_identity != null; using_external_psk implies has_external_psk.
@@ -2763,7 +2831,7 @@ pub const Context = struct {
             .server_name = self.config.server_name,
             .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
             .cookie = cookie,
-            .include_early_data = !retry and has_resumption_psk and self.config.enable_early_data,
+            .include_early_data = offers_early_data,
             .include_psk = has_any_psk,
             .psk_identity = psk_identity,
             // RFC 8446 §4.2.11.1: age in milliseconds plus ticket_age_add, mod 2^32.
@@ -2830,7 +2898,7 @@ pub const Context = struct {
             // holds the COMPLETE ClientHello (prefix + binders).
             self.transcripts.handshake.update(msg[truncated_len..]);
 
-            if (!retry and self.config.enable_early_data) {
+            if (offers_early_data) {
                 // R7-01: RFC 8446 §7.1 — client_early_traffic_secret is derived
                 // over Transcript-Hash(complete ClientHello), INCLUDING the PSK
                 // binders, to match the server (which folds the full CH). The
@@ -3037,6 +3105,13 @@ pub const Context = struct {
     fn sendClientFinished(self: *Context) !void {
         const slot = self.secrets.slot(.Handshake, .send);
         if (!slot.valid) return HandshakeError.UnexpectedMessage;
+
+        // RFC 8446 §4.5: over TLS records, end accepted early data first. The
+        // embedder protects this message with the 0-RTT key: it is the only
+        // thing a client queues at Initial after its hello.
+        if (self.early_data == .accepted and self.config.transport_mode == .tls) {
+            try self.appendOutbound(.Initial, &early_data_mod.end_of_early_data, true);
+        }
 
         // RFC 8446 §4.4.2: Client sends Certificate + CertificateVerify before Finished
         // if the server sent a CertificateRequest
@@ -3633,6 +3708,15 @@ pub const Context = struct {
             }
             self.negotiated_alpn = alpn_copy;
             self.negotiated_alpn_owned = true;
+        }
+
+        // RFC 8446 §4.2: the server may only confirm early data we offered, and
+        // §4.2.10: only together with the PSK that protects it.
+        if (parsed.early_data) {
+            if (self.early_data != .offered or self.peer_authentication != .psk) return HandshakeError.ForbiddenExtension;
+            self.early_data = .accepted;
+        } else if (self.early_data == .offered) {
+            self.early_data = .rejected;
         }
 
         // Notify QUIC layer of handshake metadata

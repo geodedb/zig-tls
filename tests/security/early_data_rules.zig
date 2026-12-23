@@ -297,3 +297,74 @@ test "early data: the server insists on EndOfEarlyData, once and alone" {
         try testing.expect(!server.secrets.slot(.Handshake, .recv).valid);
     }
 }
+
+test "early data: over TLS records the server counts it against the limit" {
+    const start_with = struct {
+        fn limit(peer: *Accepted, configured: u32, issued: ?u32) !void {
+            try peer.start();
+            errdefer peer.deinit();
+            // start() accepted with the defaults; accept again with these limits.
+            const arena = peer.arena_state.allocator();
+            peer.server.deinit();
+            peer.store = .{};
+            var config = earlyServerConfig(.tls, &peer.store);
+            config.zero_rtt_limits = .{ .max_early_data_size = configured };
+            Described.info = fixtures.fresh_ticket;
+            Described.info.max_early_data_size = issued;
+            peer.server = try Context.init(config, .{ .on_ticket_lookup = fixtures.lookupTicket, .on_ticket_info = Described.describe });
+            peer.client.flight.transcript = .{};
+            try peer.server.processCrypto(.Initial, try peer.client.clientHello(early_hello));
+            _ = try poll(arena, &peer.server, .Initial);
+            _ = try poll(arena, &peer.server, .Handshake);
+        }
+    }.limit;
+    for ([_]struct { u32, ?u32 }{ .{ 2000, null }, .{ 2000, 0xffff_ffff }, .{ 16384, 2000 } }) |limits| {
+        var peer: Accepted = .{ .arena_state = .init(testing.allocator) };
+        try start_with(&peer, limits[0], limits[1]);
+        defer peer.deinit();
+        try testing.expectEqual(tls13.EarlyDataStatus.accepted, peer.server.early_data);
+        try peer.server.recordEarlyData(1500);
+        try peer.server.recordEarlyData(500);
+        try testing.expectError(error.UnexpectedMessage, peer.server.recordEarlyData(1));
+        try testing.expectEqual(tls13.HandshakePhase.terminated, peer.server.phase);
+        try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(peer.arena_state.allocator(), &peer.server, .Handshake));
+    }
+}
+
+test "early data: none may arrive after EndOfEarlyData" {
+    var peer: Accepted = .{ .arena_state = .init(testing.allocator) };
+    try peer.start();
+    defer peer.deinit();
+    try peer.server.recordEarlyData(1);
+    try peer.server.processCrypto(.Initial, &end_of_early_data);
+    try testing.expectError(error.UnexpectedMessage, peer.server.recordEarlyData(1));
+}
+
+test "early data: the client learns whether it was accepted" {
+    const Case = struct { store: bool, retry: bool, expected: tls13.EarlyDataStatus };
+    for ([_]Case{
+        .{ .store = true, .retry = false, .expected = .accepted },
+        .{ .store = false, .retry = false, .expected = .rejected },
+        .{ .store = true, .retry = true, .expected = .rejected },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var client = try Context.init(earlyClientConfig(.quic), .{});
+        defer client.deinit();
+        if (case.retry) {
+            try client.startClientHandshake();
+            var script = hostile.Server.init(arena);
+            try client.processCrypto(.Initial, try script.helloRetryRequest(try poll(arena, &client, .Initial)));
+            try testing.expectEqual(case.expected, client.early_data);
+            continue;
+        }
+        var store = fixtures.ReplayStore{};
+        var server = try Context.init(fixtures.earlyDataServerConfig(if (case.store) &store else null), fixtures.early_data_callbacks);
+        defer server.deinit();
+        try fixtures.relay(arena, &client, &server);
+        try testing.expectEqual(case.expected, client.early_data);
+        try testing.expectEqual(case.expected, server.early_data);
+        try testing.expect(client.handshakeComplete() and server.handshakeComplete());
+    }
+}

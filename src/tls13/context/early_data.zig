@@ -48,6 +48,22 @@ pub const TicketInfo = struct {
     }
 };
 
+/// What became of 0-RTT on a connection.
+pub const Status = enum {
+    /// The client did not offer it.
+    not_offered,
+    /// Client only: offered, no answer from the server yet.
+    offered,
+    accepted,
+    /// The client offered it and the server did not accept: early data was not
+    /// delivered and the client has to send it again.
+    rejected,
+};
+
+/// RFC 8446 §4.5: ends 0-RTT over TLS records. QUIC does not use it (RFC 9001
+/// §8.3), so it is not part of `messages.HsType`.
+pub const end_of_early_data = [_]u8{ 5, 0, 0, 0 };
+
 pub const Refusal = enum { ticket_unknown, cipher_suite, alpn, ticket_age, not_allowed };
 
 /// Why 0-RTT must be refused for `ticket`, or null if nothing speaks against
