@@ -41,6 +41,14 @@ pub const ocsp_dg_leaf_key = @embedFile("test_certs/ocsp_dg_leaf_key.der");
 pub const ocsp_dg_direct = @embedFile("test_certs/ocsp_dg_direct.der");
 pub const ocsp_dg_imposter = @embedFile("test_certs/ocsp_dg_imposter.der");
 
+// Unusual OCSP responses and CRLs (gen_revocation_cases.py).
+pub const rv_ca = @embedFile("test_certs/rv_ca.der");
+pub const rv_leaf = @embedFile("test_certs/rv_leaf.der");
+pub const rv_crl_delta = @embedFile("test_certs/rv_crl_delta.der");
+pub const rv_crl_idp = @embedFile("test_certs/rv_crl_idp.der");
+pub const rv_crl_ext_first = @embedFile("test_certs/rv_crl_ext_first.der");
+pub const rv_crl_two_lists = @embedFile("test_certs/rv_crl_two_lists.der");
+
 // SCT verification in a handshake (gen_sct_handshake.py).
 pub const sct_hs_ca = @embedFile("test_certs/sct_hs_ca.der");
 pub const sct_hs_leaf = @embedFile("test_certs/sct_hs_leaf.der");
