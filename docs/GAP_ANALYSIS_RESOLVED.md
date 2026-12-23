@@ -116,6 +116,24 @@
   `tests/rfc5280/name_chaining.zig`, `tests/x509_unit_tests.zig`
 - **Resolved date:** 2026-12-23
 
+### QUAL-398: Tests that could not fail [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** 170 tests in files that import the library compared their own constants, the
+  standard library or lengths fixed by a type, or only checked that two results differ. Rewritten where the rule had no other test,
+  deleted where it had or where the library does not do what they described. New known answers:
+  Finished, PSK binders, traffic secret update, QUIC v2 keys, RFC 9001 Appendix A.5.
+- **Evidence:** `tests/rfc8446/`, `tests/rfc9001/`, `tests/ocsp_unit_tests.zig`; changed rows and
+  notes in `docs/RFC_COVERAGE.md`
+- **Resolved date:** 2026-12-23
+
+### QUAL-399: No test of a chain under a long RSA key [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** Chains under RSA CAs of 3072 and 4096 bits, signed with PKCS#1 v1.5 and PSS.
+- **Evidence:** `tests/rfc5280/rsa_issuer_sizes.zig`
+- **Resolved date:** 2026-12-23
+
 ---
 
 ## Third handshake review (2026-12-23)
@@ -151,7 +169,7 @@ The rest of SEC-149 is closed by SEC-163 (signature checks) and SEC-170.
 | PERF-265 | A server copied every PSK identity and binder of a ClientHello, up to 0.7 MB, though it uses 16 | Performance, P3 | Both lists are checked to the end, 16 entries are kept | `tests/security/sec098_psk_cardinality.zig`, `tests/security/protocol_rules.zig` |
 | PERF-266 | A name of a form without a constraint cost nothing in the budget for name constraints | Performance, P3 | 16 for every name | `tests/rfc5280/name_constraints.zig` |
 | QUAL-396 | Documentation said that the root may always be left out, though `x509.setTrustStore` needs it; also wrong statements about cipher suites, QUIC keys and the ClientHello builder | Documentation, Medium | Corrected | `tests/client_chain_tests.zig` |
-| QUAL-397 | Two tests for RFC 9001 §5.3 did not call the library | Tests, Low | Removed; packet protection belongs to the transport | - |
+| QUAL-397 | Two tests for RFC 9001 §5.3 did not call the library | Tests, Low | Replaced by the known answers of Appendix A.5; packet protection belongs to the transport | `tests/rfc9001/section_5_packet_protection.zig` |
 
 ## Own certificates that cannot sign (2026-12-23)
 
@@ -236,7 +254,7 @@ entries are under "Phase 10 Closures".
   too long to echo, is an error since 0.1.32.
 - **Resolved date:** 2026-12-22
 
-## Scope decisions for RFC 9001 §5.4 and §5.5 (2026-12-22)
+## Scope decisions for RFC 9001 §5.4 and §5.8 (2026-12-22)
 
 Documentation only. Moved from `docs/GAP_ANALYSIS.md`; the evidence below is as
 recorded there.
@@ -257,7 +275,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `type::feature`, `priority::low`, `status::wishlist`, `component::record`
 - **Created:** 2026-04-21
-- **Resolution:** §5.5 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.8 (cited here as §5.5) is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ### GAP-0142: RFC 9001 §5.4 Header Protection — formal scope decision missing [RESOLVED]
@@ -279,7 +297,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark §5.4 out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `severity::low`, `priority::low`, `type::docs`, `status::wishlist`
 - **Created:** 2026-04-27
-- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ## Conformance-suite reality pass (2026-06-10)

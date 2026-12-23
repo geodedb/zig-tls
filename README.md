@@ -203,15 +203,14 @@ The project includes comprehensive conformance tests to ensure compatibility wit
 
 ### BoringSSL Conformance
 
-- HKDF-Extract and HKDF-Expand parity
+- HKDF-Extract and HKDF-Expand-Label parity
 - QUIC initial secret derivation (RFC 9001)
-- AEAD cipher compatibility
 - Alert code mapping
 
 ### OpenSSL 3.x Conformance
 
-- EVP API compatibility
-- Cipher suite availability
+- Records protected with AES-GCM and ChaCha20-Poly1305
+- Signatures of certificates and CertificateVerify
 - Hash function parity
 - Key update procedures
 

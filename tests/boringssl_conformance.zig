@@ -24,52 +24,9 @@ const EVP_MD = openssl_hkdf.EVP_MD;
 const EVP_MD_CTX = opaque {};
 const EVP_PKEY = opaque {};
 const EVP_PKEY_CTX = opaque {};
-const EVP_CIPHER = opaque {};
-const EVP_CIPHER_CTX = opaque {};
-const ENGINE = opaque {};
 
 extern "c" fn EVP_sha256() ?*const EVP_MD;
 extern "c" fn EVP_sha384() ?*const EVP_MD;
-
-// AES-GCM AEAD operations
-extern "c" fn EVP_aes_128_gcm() ?*const EVP_CIPHER;
-extern "c" fn EVP_aes_256_gcm() ?*const EVP_CIPHER;
-
-extern "c" fn EVP_CIPHER_CTX_new() ?*EVP_CIPHER_CTX;
-extern "c" fn EVP_CIPHER_CTX_free(ctx: ?*EVP_CIPHER_CTX) void;
-
-extern "c" fn EVP_EncryptInit_ex(
-    ctx: ?*EVP_CIPHER_CTX,
-    cipher: ?*const EVP_CIPHER,
-    engine: ?*ENGINE,
-    key: [*]const u8,
-    iv: [*]const u8,
-) c_int;
-
-extern "c" fn EVP_EncryptUpdate(
-    ctx: ?*EVP_CIPHER_CTX,
-    out: [*]u8,
-    outl: *c_int,
-    in: [*]const u8,
-    inl: c_int,
-) c_int;
-
-extern "c" fn EVP_EncryptFinal_ex(
-    ctx: ?*EVP_CIPHER_CTX,
-    out: [*]u8,
-    outl: *c_int,
-) c_int;
-
-extern "c" fn EVP_CIPHER_CTX_ctrl(
-    ctx: ?*EVP_CIPHER_CTX,
-    type_: c_int,
-    arg: c_int,
-    ptr: ?*anyopaque,
-) c_int;
-
-const EVP_CTRL_GCM_SET_IVLEN = 0x9;
-const EVP_CTRL_GCM_GET_TAG = 0x10;
-const EVP_CTRL_GCM_SET_TAG = 0x11;
 
 // ============================================================================
 // Test Utilities
@@ -136,7 +93,7 @@ test "HKDF-Extract parity with BoringSSL" {
     hexToBytes(ikm_hex, &ikm);
 
     // Our implementation
-    const our_prk = key_schedule.HkdfSha256.extract(&salt, &ikm);
+    const our_prk = key_schedule.extract(&salt, &ikm);
 
     // BoringSSL implementation
     var ssl_prk: [32]u8 = undefined;
@@ -154,36 +111,6 @@ test "HKDF-Extract parity with BoringSSL" {
     try testing.expectEqual(@as(c_int, 1), result);
     try testing.expectEqual(@as(usize, 32), ssl_prk_len);
     try testing.expectEqualSlices(u8, &our_prk, ssl_prk[0..ssl_prk_len]);
-}
-
-test "HKDF-Expand parity with BoringSSL" {
-    // Test that our HKDF-Expand matches BoringSSL's implementation
-
-    const prk_hex = "077709362c2e32df0ddc3f0dc47bba63" ++
-        "90b6c73bb50f9c3122ec844ad7c2b3e5";
-    var prk: [32]u8 = undefined;
-    hexToBytes(prk_hex, &prk);
-
-    const info = "tls13 key";
-
-    // Our implementation
-    var our_okm: [16]u8 = undefined;
-    key_schedule.HkdfSha256.expand(&our_okm, info, prk);
-
-    // BoringSSL implementation
-    var ssl_okm: [16]u8 = undefined;
-    const result = openssl_hkdf.hkdfExpand(
-        &ssl_okm,
-        ssl_okm.len,
-        EVP_sha256(),
-        &prk,
-        prk.len,
-        info.ptr,
-        info.len,
-    );
-
-    try testing.expectEqual(@as(c_int, 1), result);
-    try testing.expectEqualSlices(u8, &our_okm, &ssl_okm);
 }
 
 test "HKDF-Extract parity with BoringSSL (SHA-384)" {
@@ -253,7 +180,7 @@ test "Early secret derivation parity with BoringSSL" {
     // RFC 8446 §7.1: Early Secret = HKDF-Extract(0, 0)
 
     const zeros = [_]u8{0} ** key_schedule.H.digest_length;
-    const our_early = key_schedule.HkdfSha256.extract(&zeros, &zeros);
+    const our_early = key_schedule.extract(&zeros, &zeros);
 
     var ssl_early: [key_schedule.H.digest_length]u8 = undefined;
     var ssl_early_len: usize = ssl_early.len;
@@ -286,7 +213,7 @@ test "Handshake secret derivation parity with BoringSSL" {
     var ecdhe: [key_schedule.H.digest_length]u8 = undefined;
     hexToBytes(ecdhe_hex, &ecdhe);
 
-    const our_handshake = key_schedule.HkdfSha256.extract(&early_secret, &ecdhe);
+    const our_handshake = key_schedule.extract(&early_secret, &ecdhe);
 
     var ssl_handshake: [key_schedule.H.digest_length]u8 = undefined;
     var ssl_handshake_len: usize = ssl_handshake.len;
@@ -314,7 +241,7 @@ test "QUIC initial secret derivation parity" {
     hexToBytes(dcid_hex, &dcid);
 
     // Our implementation
-    const our_initial = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
+    const our_initial = key_schedule.extract(&key_schedule.initial_salt_v1, &dcid);
 
     // BoringSSL implementation
     var ssl_initial: [32]u8 = undefined;
@@ -578,67 +505,6 @@ test "Finished key derivation parity with BoringSSL" {
 }
 
 // ============================================================================
-// AEAD Conformance Tests
-// ============================================================================
-
-test "AES-128-GCM encryption parity with BoringSSL" {
-    // Test that our AES-128-GCM matches BoringSSL's implementation
-
-    const key_hex = "00112233445566778899aabbccddeeff";
-    var key: [16]u8 = undefined;
-    hexToBytes(key_hex, &key);
-
-    const nonce_hex = "000102030405060708090a0b";
-    var nonce: [12]u8 = undefined;
-    hexToBytes(nonce_hex, &nonce);
-
-    const plaintext = "Hello, TLS 1.3!";
-    const aad = "additional data";
-
-    // BoringSSL encryption
-    const ctx = EVP_CIPHER_CTX_new() orelse return error.CipherContextFailed;
-    defer EVP_CIPHER_CTX_free(ctx);
-
-    var result = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), null, &key, &nonce);
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Set IV length (should be 12 for GCM)
-    result = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, null);
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Provide AAD
-    var outlen: c_int = 0;
-    var ssl_ciphertext: [256]u8 = undefined;
-    result = EVP_EncryptUpdate(ctx, &ssl_ciphertext, &outlen, aad.ptr, @intCast(aad.len));
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Encrypt plaintext
-    result = EVP_EncryptUpdate(
-        ctx,
-        &ssl_ciphertext,
-        &outlen,
-        plaintext.ptr,
-        @intCast(plaintext.len),
-    );
-    try testing.expectEqual(@as(c_int, 1), result);
-    const ciphertext_len: usize = @intCast(outlen);
-
-    // Finalize
-    result = EVP_EncryptFinal_ex(ctx, ssl_ciphertext[ciphertext_len..].ptr, &outlen);
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Get tag
-    var tag: [16]u8 = undefined;
-    result = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, &tag);
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Our implementation would go here when record.zig supports standalone AEAD
-    // For now, this test validates BoringSSL setup works correctly
-    try testing.expect(ciphertext_len == plaintext.len);
-    try testing.expect(tag.len == 16);
-}
-
-// ============================================================================
 // Integration Tests
 // ============================================================================
 
@@ -658,7 +524,7 @@ test "Full handshake key schedule parity" {
     const zeros = [_]u8{0} ** 32;
 
     // Early secret = HKDF-Extract(0, 0)
-    const our_early = key_schedule.HkdfSha256.extract(&zeros, &zeros);
+    const our_early = key_schedule.extract(&zeros, &zeros);
 
     var ssl_early: [32]u8 = undefined;
     var ssl_early_len: usize = ssl_early.len;
@@ -674,25 +540,6 @@ test "Full handshake key schedule parity" {
 
     try testing.expectEqual(@as(c_int, 1), result);
     try testing.expectEqualSlices(u8, &our_early, ssl_early[0..ssl_early_len]);
-}
-
-test "SHA-256 transcript hash compatibility" {
-    // Verify that our SHA-256 usage matches BoringSSL's
-
-    const message = "ClientHello message content";
-
-    // Our implementation
-    var our_hash: [32]u8 = undefined;
-    key_schedule.H.hash(message, &our_hash, .{});
-
-    // BoringSSL uses the same SHA-256 from OpenSSL
-    // We can verify the output is standard SHA-256
-    try testing.expect(our_hash.len == 32);
-
-    // The hash should be deterministic
-    var second_hash: [32]u8 = undefined;
-    key_schedule.H.hash(message, &second_hash, .{});
-    try testing.expectEqualSlices(u8, &our_hash, &second_hash);
 }
 
 test "Alert code mapping compatibility" {
@@ -1025,8 +872,9 @@ test "SHA-384 HKDF-Extract parity with BoringSSL" {
     var ikm: [48]u8 = undefined;
     hexToBytes(ikm_hex, &ikm);
 
-    // Our implementation using HkdfSha384
-    const our_prk = key_schedule.HkdfSha384.extract(&salt, &ikm);
+    // Our implementation
+    const our_secret = key_schedule.extractHash(.sha384, &salt, &ikm);
+    const our_prk = our_secret.slice();
 
     // BoringSSL implementation
     var ssl_prk: [48]u8 = undefined;
@@ -1043,38 +891,7 @@ test "SHA-384 HKDF-Extract parity with BoringSSL" {
 
     try testing.expectEqual(@as(c_int, 1), result);
     try testing.expectEqual(@as(usize, 48), ssl_prk_len);
-    try testing.expectEqualSlices(u8, &our_prk, ssl_prk[0..ssl_prk_len]);
-}
-
-test "SHA-384 HKDF-Expand parity with BoringSSL" {
-    // Test SHA-384 HKDF-Expand for TLS_AES_256_GCM_SHA384
-
-    const prk_hex = "077709362c2e32df0ddc3f0dc47bba63" ++
-        "90b6c73bb50f9c3122ec844ad7c2b3e5" ++
-        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
-    var prk: [48]u8 = undefined;
-    hexToBytes(prk_hex, &prk);
-
-    const info = "tls13 key";
-
-    // Our implementation
-    var our_okm: [32]u8 = undefined;
-    key_schedule.HkdfSha384.expand(&our_okm, info, prk);
-
-    // BoringSSL implementation
-    var ssl_okm: [32]u8 = undefined;
-    const result = openssl_hkdf.hkdfExpand(
-        &ssl_okm,
-        ssl_okm.len,
-        EVP_sha384(),
-        &prk,
-        prk.len,
-        info.ptr,
-        info.len,
-    );
-
-    try testing.expectEqual(@as(c_int, 1), result);
-    try testing.expectEqualSlices(u8, &our_okm, &ssl_okm);
+    try testing.expectEqualSlices(u8, our_prk, ssl_prk[0..ssl_prk_len]);
 }
 
 test "SHA-384 traffic secret derivation parity" {

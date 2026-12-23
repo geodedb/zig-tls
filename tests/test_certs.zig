@@ -131,3 +131,11 @@ pub const rvp_ocsp_sha256_salt32 = @embedFile("test_certs/rvp_ocsp_sha256_salt32
 pub const rvp_ocsp_sha384_revoked = @embedFile("test_certs/rvp_ocsp_sha384_revoked.der");
 pub const rvp_ocsp_sha384_salt48 = @embedFile("test_certs/rvp_ocsp_sha384_salt48.der");
 pub const rvp_ocsp_sha512_salt64 = @embedFile("test_certs/rvp_ocsp_sha512_salt64.der");
+
+// Chains under RSA CAs of 3072 and 4096 bits (gen_rsa_issuers.sh).
+pub const rsa_issuer3072_ca = @embedFile("test_certs/rsa_issuer3072_ca.der");
+pub const rsa_issuer3072_pkcs1 = @embedFile("test_certs/rsa_issuer3072_pkcs1.der");
+pub const rsa_issuer3072_pss = @embedFile("test_certs/rsa_issuer3072_pss.der");
+pub const rsa_issuer4096_ca = @embedFile("test_certs/rsa_issuer4096_ca.der");
+pub const rsa_issuer4096_pkcs1 = @embedFile("test_certs/rsa_issuer4096_pkcs1.der");
+pub const rsa_issuer4096_pss = @embedFile("test_certs/rsa_issuer4096_pss.der");

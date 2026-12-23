@@ -41,21 +41,12 @@ extern "c" fn EVP_sha384() ?*const EVP_MD;
 extern "c" fn EVP_sha512() ?*const EVP_MD;
 
 // Cipher functions
-extern "c" fn EVP_aes_128_gcm() ?*const EVP_CIPHER;
-extern "c" fn EVP_aes_256_gcm() ?*const EVP_CIPHER;
 // Note: ChaCha20-Poly1305 may not be available in all OpenSSL builds
 extern "c" fn EVP_chacha20_poly1305() ?*const EVP_CIPHER;
 
 extern "c" fn EVP_CIPHER_CTX_new() ?*EVP_CIPHER_CTX;
 extern "c" fn EVP_CIPHER_CTX_free(ctx: ?*EVP_CIPHER_CTX) void;
 extern "c" fn EVP_EncryptInit_ex(
-    ctx: ?*EVP_CIPHER_CTX,
-    cipher: ?*const EVP_CIPHER,
-    engine: ?*ENGINE,
-    key: [*]const u8,
-    iv: [*]const u8,
-) c_int;
-extern "c" fn EVP_DecryptInit_ex(
     ctx: ?*EVP_CIPHER_CTX,
     cipher: ?*const EVP_CIPHER,
     engine: ?*ENGINE,
@@ -70,14 +61,14 @@ extern "c" fn EVP_CIPHER_CTX_ctrl(
 ) c_int;
 extern "c" fn EVP_EncryptUpdate(
     ctx: ?*EVP_CIPHER_CTX,
-    out: [*]u8,
+    out: ?[*]u8,
     outl: *c_int,
     in: [*]const u8,
     inl: c_int,
 ) c_int;
 extern "c" fn EVP_EncryptFinal_ex(
     ctx: ?*EVP_CIPHER_CTX,
-    out: [*]u8,
+    out: ?[*]u8,
     outl: *c_int,
 ) c_int;
 
@@ -150,7 +141,7 @@ test "HKDF-Extract parity with OpenSSL 3.x" {
     hexToBytes(ikm_hex, &ikm);
 
     // Our implementation
-    const our_prk = key_schedule.HkdfSha256.extract(salt[0..], ikm[0..]);
+    const our_prk = key_schedule.extract(salt[0..], ikm[0..]);
 
     // OpenSSL implementation using HKDF_extract
     var ssl_prk: [32]u8 = undefined;
@@ -170,36 +161,6 @@ test "HKDF-Extract parity with OpenSSL 3.x" {
     try testing.expectEqual(@as(usize, 32), ssl_prk_len);
 
     try testing.expectEqualSlices(u8, &our_prk, &ssl_prk);
-}
-
-test "HKDF-Expand parity with OpenSSL 3.x" {
-    const prk_hex = "077709362c2e32df0ddc3f0dc47bba63" ++
-        "90b6c73bb50f9c3122ec844ad7c2b3e5";
-    var prk: [32]u8 = undefined;
-    hexToBytes(prk_hex, &prk);
-
-    const info = "tls13 key";
-
-    // Our implementation
-    var our_okm: [16]u8 = undefined;
-    key_schedule.HkdfSha256.expand(&our_okm, info, prk);
-
-    // OpenSSL implementation using HKDF_expand
-    var ssl_okm: [16]u8 = undefined;
-
-    const result = openssl_hkdf.hkdfExpand(
-        &ssl_okm,
-        ssl_okm.len,
-        EVP_sha256(),
-        &prk,
-        prk.len,
-        info.ptr,
-        info.len,
-    );
-
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    try testing.expectEqualSlices(u8, &our_okm, &ssl_okm);
 }
 
 // Validate our SHA-384 HKDF-Extract implementation against OpenSSL 3.x
@@ -267,7 +228,7 @@ test "HKDF-Expand-Label parity with OpenSSL 3.x (SHA-384)" {
 
 test "Early secret derivation matches OpenSSL" {
     const zeros = [_]u8{0} ** key_schedule.H.digest_length;
-    const our_early = key_schedule.HkdfSha256.extract(&zeros, &zeros);
+    const our_early = key_schedule.extract(&zeros, &zeros);
 
     var ssl_early: [key_schedule.H.digest_length]u8 = undefined;
     var ssl_early_len: usize = ssl_early.len;
@@ -298,7 +259,7 @@ test "Handshake secret derivation matches OpenSSL" {
     var ecdhe: [key_schedule.H.digest_length]u8 = undefined;
     hexToBytes(ecdhe_hex, &ecdhe);
 
-    const our_handshake = key_schedule.HkdfSha256.extract(&early_secret, &ecdhe);
+    const our_handshake = key_schedule.extract(&early_secret, &ecdhe);
 
     var ssl_handshake: [key_schedule.H.digest_length]u8 = undefined;
     var ssl_handshake_len: usize = ssl_handshake.len;
@@ -326,7 +287,7 @@ test "QUIC initial secrets match OpenSSL" {
     hexToBytes(dcid_hex, &dcid);
 
     // Our implementation
-    const our_initial = key_schedule.HkdfSha256.extract(key_schedule.initial_salt_v1[0..], dcid[0..]);
+    const our_initial = key_schedule.extract(key_schedule.initial_salt_v1[0..], dcid[0..]);
 
     // OpenSSL implementation using HKDF_extract
     var ssl_initial: [32]u8 = undefined;
@@ -416,67 +377,36 @@ test "Traffic secret expansion matches OpenSSL" {
 // AEAD Cipher Conformance
 // ============================================================================
 
-test "AES-128-GCM compatibility with OpenSSL" {
-    // Verify our AES-128-GCM usage matches OpenSSL's implementation
+test "ChaCha20-Poly1305 records match OpenSSL" {
+    // Not approved in a FIPS build, and OpenSSL may lack it.
+    if (tls13.fips_enabled) return error.SkipZigTest;
+    const evp = EVP_chacha20_poly1305() orelse return error.SkipZigTest;
 
-    const key_hex = "feffe9928665731c6d6a8f9467308308";
-    var key: [16]u8 = undefined;
-    hexToBytes(key_hex, &key);
+    const key = [_]u8{0x80} ++ [_]u8{0x9f} ** 31;
+    const iv = "\x07\x00\x00\x00\x40\x41\x42\x43\x44\x45\x46\x47".*;
+    const sequence_number: u64 = 0x0102030405;
+    const plaintext = "a record of the application";
+    const header = "\x17\x03\x03\x00\x2b";
 
-    const iv_hex = "cafebabefacedbaddecaf888";
-    var iv: [12]u8 = undefined;
-    hexToBytes(iv_hex, &iv);
+    var ours = try record.AeadCipher.init(.TLS_CHACHA20_POLY1305_SHA256, &key, &iv, null);
+    defer ours.wipe();
+    const sealed = try ours.seal(testing.allocator, sequence_number, header, plaintext);
+    defer testing.allocator.free(sealed);
 
-    // OpenSSL encryption test
+    // RFC 8446 §5.3: the padded sequence number XOR the IV.
+    var nonce = iv;
+    for (nonce[4..], std.mem.toBytes(std.mem.nativeToBig(u64, sequence_number))) |*n, s| n.* ^= s;
     const ctx = EVP_CIPHER_CTX_new() orelse return error.CipherContextFailed;
     defer EVP_CIPHER_CTX_free(ctx);
-
-    const result = EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), null, &key, &iv);
-    try testing.expectEqual(@as(c_int, 1), result);
-}
-
-// ChaCha20-Poly1305 test with runtime availability detection
-// Some OpenSSL builds (especially older versions) don't include ChaCha20-Poly1305
-test "ChaCha20-Poly1305 compatibility with OpenSSL (if available)" {
-    // Try to get ChaCha20-Poly1305 cipher - will be null if not available
-    const cipher = EVP_chacha20_poly1305();
-    if (cipher == null) {
-        // ChaCha20-Poly1305 not available in this OpenSSL build - skip test
-        std.debug.print("ChaCha20-Poly1305 not available in OpenSSL, skipping test\n", .{});
-        return error.SkipZigTest;
-    }
-
-    // Verify ChaCha20-Poly1305 works with test vectors
-    const key_hex = "808182838485868788898a8b8c8d8e8f" ++
-        "909192939495969798999a9b9c9d9e9f";
-    var key: [32]u8 = undefined;
-    hexToBytes(key_hex, &key);
-
-    const nonce_hex = "070000004041424344454647";
-    var nonce: [12]u8 = undefined;
-    hexToBytes(nonce_hex, &nonce);
-
-    // Create cipher context and test initialization
-    const ctx = EVP_CIPHER_CTX_new() orelse return error.CipherContextFailed;
-    defer EVP_CIPHER_CTX_free(ctx);
-
-    const result = EVP_EncryptInit_ex(ctx, cipher, null, &key, &nonce);
-    try testing.expectEqual(@as(c_int, 1), result);
-
-    // Test encryption/decryption roundtrip
-    const plaintext = "Test ChaCha20-Poly1305";
-    var ciphertext: [128]u8 = undefined;
-    var tag: [16]u8 = undefined;
-    var out_len: c_int = 0;
-
-    // Encrypt
-    _ = EVP_EncryptUpdate(ctx, &ciphertext, &out_len, plaintext.ptr, @intCast(plaintext.len));
-    var final_len: c_int = 0;
-    _ = EVP_EncryptFinal_ex(ctx, ciphertext[@intCast(out_len)..].ptr, &final_len);
-    _ = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, &tag);
-
-    // Verify we produced output
-    try testing.expect(out_len > 0);
+    var theirs: [plaintext.len + 16]u8 = undefined;
+    var len: c_int = 0;
+    try testing.expectEqual(1, EVP_EncryptInit_ex(ctx, evp, null, &key, &nonce));
+    try testing.expectEqual(1, EVP_EncryptUpdate(ctx, null, &len, header, header.len));
+    try testing.expectEqual(1, EVP_EncryptUpdate(ctx, &theirs, &len, plaintext, plaintext.len));
+    try testing.expectEqual(@as(c_int, plaintext.len), len);
+    try testing.expectEqual(1, EVP_EncryptFinal_ex(ctx, theirs[plaintext.len..].ptr, &len));
+    try testing.expectEqual(1, EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, theirs[plaintext.len..].ptr));
+    try testing.expectEqualSlices(u8, &theirs, sealed);
 }
 
 // ============================================================================
@@ -514,13 +444,6 @@ test "SHA-256 hash consistency" {
         hexToBytes(tv.expected_hex, &expected);
         try testing.expectEqualSlices(u8, &expected, &our_hash);
     }
-}
-
-test "SHA-384 hash availability" {
-    // Verify SHA-384 is available for TLS_AES_256_GCM_SHA384
-
-    const md = EVP_sha384();
-    try testing.expect(md != null);
 }
 
 // ============================================================================
@@ -1066,7 +989,8 @@ test "SHA-384 HKDF-Extract parity with OpenSSL 3.x" {
     hexToBytes(ikm_hex, &ikm);
 
     // Our implementation
-    const our_prk = key_schedule.HkdfSha384.extract(salt[0..], ikm[0..]);
+    const our_secret = key_schedule.extractHash(.sha384, salt[0..], ikm[0..]);
+    const our_prk = our_secret.slice();
 
     // OpenSSL implementation
     var ssl_prk: [48]u8 = undefined;
@@ -1084,39 +1008,7 @@ test "SHA-384 HKDF-Extract parity with OpenSSL 3.x" {
 
     try testing.expectEqual(@as(c_int, 1), result);
     try testing.expectEqual(@as(usize, 48), ssl_prk_len);
-    try testing.expectEqualSlices(u8, &our_prk, &ssl_prk);
-}
-
-test "SHA-384 HKDF-Expand parity with OpenSSL 3.x" {
-    // Test SHA-384 for TLS_AES_256_GCM_SHA384
-
-    const prk_hex = "077709362c2e32df0ddc3f0dc47bba63" ++
-        "90b6c73bb50f9c3122ec844ad7c2b3e5" ++
-        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
-    var prk: [48]u8 = undefined;
-    hexToBytes(prk_hex, &prk);
-
-    const info = "tls13 key";
-
-    // Our implementation
-    var our_okm: [32]u8 = undefined;
-    key_schedule.HkdfSha384.expand(&our_okm, info, prk);
-
-    // OpenSSL implementation
-    var ssl_okm: [32]u8 = undefined;
-
-    const result = openssl_hkdf.hkdfExpand(
-        &ssl_okm,
-        ssl_okm.len,
-        EVP_sha384(),
-        &prk,
-        prk.len,
-        info.ptr,
-        info.len,
-    );
-
-    try testing.expectEqual(@as(c_int, 1), result);
-    try testing.expectEqualSlices(u8, &our_okm, &ssl_okm);
+    try testing.expectEqualSlices(u8, our_prk, &ssl_prk);
 }
 
 test "SHA-384 traffic key and IV derivation matches OpenSSL" {

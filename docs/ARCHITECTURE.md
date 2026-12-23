@@ -377,7 +377,7 @@ RFC 9001 §5 belong to the QUIC transport and are out of scope:
 - **Header protection (§5.4).** `key_schedule.deriveKeyIvHp` derives the header
   protection key. Computing the mask and applying it needs the packet's sample
   and its packet number field, which only the transport has.
-- **Retry integrity (§5.5).** The tag is computed over a Retry pseudo-packet
+- **Retry integrity (§5.8).** The tag is computed over a Retry pseudo-packet
   with a fixed, published key. It uses no TLS state or secret.
 
 ## Security Considerations

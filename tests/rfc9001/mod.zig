@@ -6,14 +6,15 @@
 //!
 //! Tests are organized by RFC 9001 section:
 //! - §4: Carrying TLS Messages in QUIC (CRYPTO frames)
-//! - §5: Packet Protection (AEAD, header protection)
-//! - §5.1: Packet Protection Keys (initial secrets, handshake keys, application keys)
-//! - §5.2: Initial Secrets (special handling for Initial packets)
-//! - §5.4: Header Protection
-//! - §6: Key Update
+//! - §5: Packet protection keys, nonce and AAD (known answers of Appendix A.5)
+//! - §5.2: Initial secrets
+//! - §6: Key update
 //! - §8: QUIC-Specific Adjustments to TLS
 //! - §8.2: QUIC Transport Parameters Extension
 //! - Appendix A: Sample Packet Protection
+//!
+//! Header protection (§5.4) and Retry integrity (§5.8) are done by the QUIC
+//! transport. The library only derives the "quic hp" key.
 //!
 //! ## Usage
 //!
@@ -44,8 +45,6 @@ pub const section_4_crypto_frames = @import("section_4_crypto_frames.zig");
 pub const section_8_2_transport_params = @import("section_8_2_transport_params.zig");
 pub const appendix_a_initial_secrets = @import("appendix_a_initial_secrets.zig");
 pub const section_5_packet_protection = @import("section_5_packet_protection.zig");
-pub const section_5_4_header_protection = @import("section_5_4_header_protection.zig");
-pub const section_5_5_retry_integrity = @import("section_5_5_retry_integrity.zig");
 pub const section_6_key_update = @import("section_6_key_update.zig");
 pub const section_9_version_negotiation = @import("section_9_version_negotiation.zig");
 
