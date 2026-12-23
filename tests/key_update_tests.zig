@@ -27,7 +27,7 @@ test "Context.sendKeyUpdate - before handshake complete fails" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -48,7 +48,7 @@ test "Context.sendKeyUpdate - queues message" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -83,7 +83,7 @@ test "Context.sendKeyUpdate - secret rotation" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -122,7 +122,7 @@ test "Context.sendKeyUpdate - both directions" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -159,7 +159,7 @@ test "Context.sendKeyUpdate - RFC 8446 message format" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -202,7 +202,7 @@ test "Context - generation tracking on secret installation" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -240,7 +240,7 @@ test "Context - generation tracking with sendKeyUpdate" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -276,7 +276,7 @@ test "Context - bidirectional generation tracking" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -324,7 +324,7 @@ test "Context - generation tracking across encryption levels" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -362,7 +362,7 @@ test "Context - generation tracking prevents overflow" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -391,7 +391,7 @@ test "Context - generation resets on clear" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -428,7 +428,7 @@ test "Context.checkAndTriggerKeyUpdate - triggers at 90% threshold" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -477,7 +477,7 @@ test "Context.checkAndTriggerKeyUpdate - triggers at 100% threshold" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -508,7 +508,7 @@ test "Context.checkAndTriggerKeyUpdate - multiple thresholds" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -551,7 +551,7 @@ test "Context.checkAndTriggerKeyUpdate - edge cases" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -584,7 +584,7 @@ test "Context.checkAndTriggerKeyUpdate - before handshake complete fails" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -605,7 +605,7 @@ test "Context.checkAndTriggerKeyUpdate - realistic AES-GCM limits" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);
@@ -643,7 +643,7 @@ test "Context.checkAndTriggerKeyUpdate - realistic ChaCha20 limits" {
         .alpn_protocols = &.{"h3"},
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
-        .quic_transport_parameters = &[_]u8{},
+        .transport_mode = .tls,
     };
 
     var ctx = try tls13.Context.init(config, callbacks);

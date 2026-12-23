@@ -218,6 +218,32 @@ test "key update: updating again from on_secret_available sends both messages in
     try testing.expect(!std.mem.eql(u8, NestedUpdate.announced[0].slice(), slot.value.slice()));
 }
 
+test "key update: QUIC never sends one" {
+    // RFC 9001 §6: endpoints MUST NOT send a TLS KeyUpdate; the peer would
+    // close the connection.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server = try Context.init(serverConfig(), .{});
+    defer server.deinit();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try relay(arena, &client, &server);
+    for ([_]*Context{ &client, &server }) |ctx| {
+        _ = try poll(arena, ctx, .Application); // a server's NewSessionTicket
+        const slot = ctx.secrets.slot(.Application, .send);
+        const before = slot.value;
+        try testing.expectError(error.UnexpectedMessage, ctx.sendKeyUpdate(false));
+        try testing.expectError(error.UnexpectedMessage, ctx.sendKeyUpdate(true));
+        try testing.expectError(error.UnexpectedMessage, ctx.checkAndTriggerKeyUpdate(90, 100, 90));
+        try testing.expect(!try ctx.checkAndTriggerKeyUpdate(89, 100, 90));
+        try testing.expectEqualSlices(u8, before.slice(), slot.value.slice());
+        try testing.expectEqualSlices(u8, &.{}, try poll(arena, ctx, .Application));
+        // A refused call is the caller's mistake, not the end of the connection.
+        try testing.expect(ctx.handshakeComplete());
+    }
+}
+
 test "key update: QUIC refuses the message before touching a key" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
