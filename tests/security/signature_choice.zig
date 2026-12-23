@@ -100,3 +100,33 @@ test "signature choice: a server needs a fitting scheme only when it must sign" 
         }
     }
 }
+
+test "signature choice: the scheme follows the certificate's key type" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { cert: []const u8, scheme: @TypeOf(fixtures.clientConfig().supported_signature_schemes[0]) }{
+        .{ .cert = certs.ed25519, .scheme = .ed25519 },
+        .{ .cert = certs.p256, .scheme = .ecdsa_secp256r1_sha256 },
+        .{ .cert = certs.p384, .scheme = .ecdsa_secp384r1_sha384 },
+        .{ .cert = certs.rsa2048, .scheme = .rsa_pss_rsae_sha256 },
+    };
+    // Every case has a scheme of another key type in front of its own.
+    const all: @FieldType(tls13.Config, "supported_signature_schemes") = &.{
+        .rsa_pss_rsae_sha384, .rsa_pss_rsae_sha256, .ecdsa_secp384r1_sha384, .ecdsa_secp256r1_sha256, .ed25519,
+    };
+    for (cases) |case| {
+        var config = mtlsClientConfig();
+        config.client_cert_der = case.cert;
+        config.supported_signature_schemes = all;
+        var client = try Context.init(config, .{});
+        defer client.deinit();
+        try client.startClientHandshake();
+        var server = hostile.Server.init(arena);
+        try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
+        try server.encryptedExtensions();
+        try server.certificateRequestFor(all);
+        try client.processCrypto(.Handshake, try server.flight.take());
+        try testing.expectEqual(case.scheme, client.negotiatedSignatureScheme().?);
+    }
+}
