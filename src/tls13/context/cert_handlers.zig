@@ -46,28 +46,72 @@ const HandshakeError = types.HandshakeError;
 
 pub const Role = enum { client, server };
 
-/// The one scheme this library signs with for the key in `cert_der`, or null if
-/// the certificate cannot be read or its key type is unknown.
-pub fn schemeForCertificate(alloc: std.mem.Allocator, cert_der: []const u8) ?tls13_full.SignatureScheme {
-    const cert = x509.parseCert(alloc, cert_der) catch return null;
+/// Whether this side can send `leaf` and `intermediates` in one Certificate
+/// message: no entry is empty, and with the longest request context the body
+/// fits into the 24-bit length of a handshake message.
+pub fn canSendChain(leaf: []const u8, intermediates: []const []const u8) bool {
+    const max_context_and_list_length = 1 + 255 + 3;
+    // Of each entry: certificate length (3) and extensions length (2).
+    var room: usize = std.math.maxInt(u24) - max_context_and_list_length;
+    if (leaf.len + 5 > room) return false;
+    room -= leaf.len + 5;
+    for (intermediates) |der| {
+        if (der.len == 0 or der.len + 5 > room) return false;
+        room -= der.len + 5;
+    }
+    return true;
+}
+
+/// RFC 8446 §4.4.2: the body of the Certificate message this side sends, `leaf`
+/// first and then `intermediates` in the order given, without extensions. The
+/// caller owns the result.
+pub fn buildOwnCertificate(
+    alloc: std.mem.Allocator,
+    request_context: []const u8,
+    leaf: []const u8,
+    intermediates: []const []const u8,
+) ![]u8 {
+    const entries = try alloc.alloc(tls13_full.CertificateEntryData, 1 + intermediates.len);
+    defer alloc.free(entries);
+    entries[0] = .{ .cert = leaf };
+    for (entries[1..], intermediates) |*entry, der| entry.* = .{ .cert = der };
+    return tls13_full.buildCertificate(alloc, request_context, entries);
+}
+
+pub const OwnKey = union(enum) {
+    /// The one scheme this build signs with for the key.
+    scheme: tls13_full.SignatureScheme,
+    /// This build cannot sign a handshake with a key of this type.
+    unusable,
+    /// The certificate cannot be parsed, so the key type is unknown.
+    unreadable,
+};
+
+/// What this build can sign with for the key in our own certificate.
+pub fn ownKey(alloc: std.mem.Allocator, cert_der: []const u8) error{OutOfMemory}!OwnKey {
+    const cert = x509.parseCert(alloc, cert_der) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .unreadable,
+    };
     defer cert.deinit(alloc);
     // SubjectPublicKeyInfo is SEQUENCE { AlgorithmIdentifier, BIT STRING }.
-    if (cert.spki.len < 2) return null;
+    if (cert.spki.len < 2) return .unreadable;
     const header_len: usize = if (cert.spki[1] < 0x80) 2 else 2 + @as(usize, cert.spki[1] & 0x7f);
-    if (header_len > cert.spki.len) return null;
+    if (header_len > cert.spki.len) return .unreadable;
     for (key_schemes) |known| {
-        if (std.mem.startsWith(u8, cert.spki[header_len..], known.algorithm)) return known.scheme;
+        if (!std.mem.startsWith(u8, cert.spki[header_len..], known.algorithm)) continue;
+        return if (sig.canSign(known.signer)) .{ .scheme = known.scheme } else .unusable;
     }
-    return null;
+    return .unusable;
 }
 
 /// DER AlgorithmIdentifiers (RFC 8410 §3, RFC 5480 §2.1.1, RFC 3279
 /// §2.3.1). ECDSA schemes fix the curve (RFC 8446 §4.2.3).
-const key_schemes = [_]struct { algorithm: []const u8, scheme: tls13_full.SignatureScheme }{
-    .{ .algorithm = "\x30\x05\x06\x03\x2b\x65\x70", .scheme = .ed25519 },
-    .{ .algorithm = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", .scheme = .ecdsa_secp256r1_sha256 },
-    .{ .algorithm = "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", .scheme = .ecdsa_secp384r1_sha384 },
-    .{ .algorithm = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00", .scheme = .rsa_pss_rsae_sha256 },
+const key_schemes = [_]struct { algorithm: []const u8, scheme: tls13_full.SignatureScheme, signer: sig.SigAlg }{
+    .{ .algorithm = "\x30\x05\x06\x03\x2b\x65\x70", .scheme = .ed25519, .signer = .ed25519 },
+    .{ .algorithm = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", .scheme = .ecdsa_secp256r1_sha256, .signer = .ecdsa_secp256r1_sha256 },
+    .{ .algorithm = "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", .scheme = .ecdsa_secp384r1_sha384, .signer = .ecdsa_secp384r1_sha384 },
+    .{ .algorithm = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00", .scheme = .rsa_pss_rsae_sha256, .signer = .rsa_pss_sha256 },
 };
 
 /// Owned storage for a parsed certificate chain.
@@ -244,19 +288,9 @@ pub fn verifyCertVerifySignature(
     if (!verified) return HandshakeError.InvalidSignature;
 }
 
-/// GAP-0838: per-connection trust anchors for the duration of one synchronous
-/// chain-validation call. The chain validator's `TrustStore` callback is a
-/// bare (stateless) function pointer, so we publish the anchor SPKIs through
-/// a thread-local that `anchorTrustStoreIsTrusted` reads. Safe because TLS
-/// handshake certificate validation runs synchronously on one connection's
-/// thread and never re-enters chain validation. Always saved/restored.
-threadlocal var tl_trusted_anchor_spkis: []const []const u8 = &.{};
-
-fn anchorTrustStoreIsTrusted(spki_der: []const u8) bool {
-    for (tl_trusted_anchor_spkis) |anchor_spki| {
-        if (std.mem.eql(u8, anchor_spki, spki_der)) return true;
-    }
-    return false;
+/// For a path whose end `validateWithAnchors` has already checked.
+fn trustPathEnd(_: []const u8) bool {
+    return true;
 }
 
 /// GAP-0838: leaf-only wrapper over `validateChainLeafAndIssuer` — validates
@@ -269,7 +303,7 @@ pub fn validateChainAndLeaf(
     server_name: []const u8,
     insecure: x509.InsecureValidation,
     trust_store_override: ?x509.TrustStore,
-    trusted_ca_der: []const []const u8,
+    trusted_ca_der: ?[]const []const u8,
 ) !x509.Certificate {
     var parsed = try validateChainLeafAndIssuer(
         alloc,
@@ -295,8 +329,11 @@ pub fn validateChainAndLeaf(
 /// underlying x509 call short-circuits validation but STILL returns the parsed
 /// leaf (needed for downstream CertificateVerify).
 ///
-/// GAP-0838: when `trusted_ca_der` is non-empty, validation is pinned to those
-/// caller-provided anchors — (a) each anchor's SPKI becomes the trust root,
+/// With `trusted_ca_der` null the trust store decides. An empty list trusts
+/// nothing.
+///
+/// GAP-0838: when `trusted_ca_der` is set, validation is pinned to those
+/// caller-provided anchors — (a) the path must end in one of them,
 /// and (b) the anchors that issued the presented chain are appended, so a
 /// server that sends only its leaf still chains up to a trusted CA
 /// (`validateWithAnchors`).
@@ -307,10 +344,9 @@ pub fn validateChainLeafAndIssuer(
     server_name: []const u8,
     insecure: x509.InsecureValidation,
     trust_store_override: ?x509.TrustStore,
-    trusted_ca_der: []const []const u8,
+    trusted_ca_der: ?[]const []const u8,
 ) !x509.LeafAndIssuer {
-    // Fast path: no per-connection anchors — preserve prior behavior exactly.
-    if (trusted_ca_der.len == 0) {
+    const anchors = trusted_ca_der orelse {
         return x509.validateChainReturnLeafAndIssuer(
             alloc,
             chain,
@@ -319,10 +355,13 @@ pub fn validateChainLeafAndIssuer(
             insecure,
             .server_auth,
             trust_store_override,
-        ) catch return HandshakeError.CertificateValidationFailed;
-    }
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return HandshakeError.CertificateValidationFailed,
+        };
+    };
 
-    return validateWithAnchors(alloc, chain, now_unix, server_name, insecure, .server_auth, trusted_ca_der) catch |e| switch (e) {
+    return validateWithAnchors(alloc, chain, now_unix, server_name, insecure, .server_auth, anchors) catch |e| switch (e) {
         error.OutOfMemory => e,
         else => HandshakeError.CertificateValidationFailed,
     };
@@ -360,17 +399,21 @@ pub fn validateClientChainLeafAndIssuer(
 
 /// SONNY-7881: the first non-leaf presented certificate that carries a
 /// configured anchor's subject and key, with that anchor's DER; null when
-/// none does. Unparseable certificates never match.
+/// none does. Unparseable certificates never match; running out of memory is
+/// an error, because the certificate may be fine.
 fn presentedAnchor(
     alloc: std.mem.Allocator,
     chain: []const []const u8,
     anchors: []const x509.Certificate,
     anchor_ders: []const []const u8,
     now_unix: i64,
-) ?struct { index: usize, der: []const u8 } {
+) error{OutOfMemory}!?struct { index: usize, der: []const u8 } {
     var i: usize = 1;
     while (i < chain.len) : (i += 1) {
-        var c = x509.parseCert(alloc, chain[i]) catch continue;
+        var c = x509.parseCert(alloc, chain[i]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         defer c.deinit(alloc);
         // A renewed certificate can repeat the name and key; prefer a valid one.
         var match: ?[]const u8 = null;
@@ -388,8 +431,10 @@ fn presentedAnchor(
 
 /// Build a complete path to a caller-pinned trust anchor and validate it.
 ///
-/// (a) Trust anchors by SPKI: each configured CA's SubjectPublicKeyInfo is
-///     the only trusted root for this call.
+/// (a) The path must end in one of the configured certificates, byte for byte.
+///     Comparing keys is not enough: an anchor is a name and a key (RFC 5280
+///     §6.1.1(d)). A sub-CA that is itself configured could sign itself under
+///     another name, without its constraints and those of its issuer.
 /// (b) Complete the chain (RFC 5280 §6.1): starting from the last
 ///     certificate the peer sent, append the configured anchor whose subject
 ///     is that certificate's issuer, until the path ends in a self-issued
@@ -406,6 +451,11 @@ fn presentedAnchor(
 ///     their root cross-signed by an older root (Let's Encrypt Root YR by
 ///     ISRG Root X1, GTS Root R4 by GlobalSign); the walk used to check that
 ///     cross-signed copy against its own key and reject the chain.
+///
+/// Every certificate on the path applies its own limits (name constraints, path
+/// length, validity), configured or not. A configured certificate that is not
+/// self-signed does not end a path: its issuer must be configured too, and the
+/// limits of both apply.
 fn validateWithAnchors(
     alloc: std.mem.Allocator,
     chain: [][]const u8,
@@ -426,21 +476,20 @@ fn validateWithAnchors(
     }
     var anchor_ders = std.ArrayList([]const u8).empty;
     defer anchor_ders.deinit(alloc);
-    var anchor_spkis = std.ArrayList([]const u8).empty;
-    defer anchor_spkis.deinit(alloc);
     try anchors.ensureTotalCapacity(alloc, trusted_ca_der.len);
     try anchor_ders.ensureTotalCapacity(alloc, trusted_ca_der.len);
-    try anchor_spkis.ensureTotalCapacity(alloc, trusted_ca_der.len);
     for (trusted_ca_der) |anchor_der| {
-        const parsed = x509.parseCert(alloc, anchor_der) catch continue;
+        const parsed = x509.parseCert(alloc, anchor_der) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
         anchors.appendAssumeCapacity(parsed);
         anchor_ders.appendAssumeCapacity(anchor_der);
-        anchor_spkis.appendAssumeCapacity(parsed.spki);
     }
 
     var effective = std.ArrayList([]const u8).empty;
     defer effective.deinit(alloc);
-    if (presentedAnchor(alloc, chain, anchors.items, anchor_ders.items, now_unix)) |hit| {
+    if (try presentedAnchor(alloc, chain, anchors.items, anchor_ders.items, now_unix)) |hit| {
         // (c): end the path at the anchor itself.
         try effective.appendSlice(alloc, chain[0..hit.index]);
         try effective.append(alloc, hit.der);
@@ -450,7 +499,10 @@ fn validateWithAnchors(
     var checks_left = anchors.items.len;
     var added: usize = 0;
     while (added < anchors.items.len) : (added += 1) {
-        var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch break;
+        var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break,
+        };
         defer last.deinit(alloc);
         if (x509.namesMatch(last.subject_der, last.issuer_der)) break; // path ends at a self-issued cert
         const next = x509.findIssuingAnchor(alloc, &last, anchors.items, now_unix, &checks_left) orelse break;
@@ -461,11 +513,13 @@ fn validateWithAnchors(
         try effective.append(alloc, anchor_ders.items[next]);
     }
 
-    const prev = tl_trusted_anchor_spkis;
-    tl_trusted_anchor_spkis = anchor_spkis.items;
-    defer tl_trusted_anchor_spkis = prev;
+    // (a)
+    const path_end = effective.items[effective.items.len - 1];
+    const ends_at_anchor = for (anchor_ders.items) |der| {
+        if (std.mem.eql(u8, der, path_end)) break true;
+    } else false;
+    if (insecure == .secure and !ends_at_anchor) return HandshakeError.CertificateValidationFailed;
 
-    const anchor_ts = x509.TrustStore{ .isTrustedSpki = anchorTrustStoreIsTrusted };
     return x509.validateChainReturnLeafAndIssuer(
         alloc,
         effective.items,
@@ -473,7 +527,7 @@ fn validateWithAnchors(
         server_name,
         insecure,
         purpose,
-        anchor_ts,
+        .{ .isTrustedSpki = trustPathEnd },
     );
 }
 
@@ -483,7 +537,8 @@ fn validateWithAnchors(
 ///   - `ocsp_bytes == null` + `require_ocsp == true`  → MissingOcspResponse
 ///   - `ocsp_bytes == null` + `require_ocsp == false` → ok (no-op)
 ///   - Only a SHA-1 CertID, staple optional           → ok, as if absent
-///   - Any other failure (for non-null bytes)         → OcspValidationFailed
+///   - Any other failure (for non-null bytes)         → OcspValidationFailed,
+///     but OutOfMemory stays OutOfMemory
 ///
 /// A staple is optional without `require_ocsp`, unless the certificate itself
 /// demands one (must-staple). Accepting the SHA-1 case gives an attacker
@@ -518,6 +573,7 @@ pub fn validateOcspStaple(
         issuer_info,
         now_unix,
     ) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Sha1CertId and !require_ocsp and !ocsp.mustStaple(leaf_parsed)) return;
         return HandshakeError.OcspValidationFailed;
     };
@@ -548,7 +604,7 @@ pub fn checkCrls(
 /// Behavior matrix:
 ///   - `sct_bytes == null` + `require_scts == true`  → MissingSctList
 ///   - `sct_bytes == null` + `require_scts == false` → ok (no-op)
-///   - Parse failure            → SctParsingFailed
+///   - Parse failure            → SctParsingFailed (OutOfMemory stays OutOfMemory)
 ///   - Empty list + required    → EmptySctList
 ///   - Callback rejects         → SctCallbackRejected
 pub fn validateSctList(
@@ -562,7 +618,10 @@ pub fn validateSctList(
         return;
     }
 
-    const parsed_scts = sct.parseList(alloc, sct_bytes.?) catch return HandshakeError.SctParsingFailed;
+    const parsed_scts = sct.parseList(alloc, sct_bytes.?) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => HandshakeError.SctParsingFailed,
+    };
     defer alloc.free(parsed_scts);
 
     if (parsed_scts.len == 0 and require_scts) return HandshakeError.EmptySctList;
@@ -586,12 +645,17 @@ pub const SctCheck = struct {
     now_unix: i64,
 };
 
+/// SCT signatures checked in one handshake, over both lists. Servers send two to
+/// five SCTs; an SCT list has room for hundreds (SEC-161).
+const max_sct_checks = 16;
+
 /// The SCT check when Config.trusted_ct_logs is set (RFC 6962 §3.3, §5.2).
 ///
 /// Only SCTs that verify against a trusted log count or reach the callback.
 /// Others are ignored one by one, because a list normally names several logs
 /// and not all of them need to be trusted. SCTs embedded in the certificate
-/// are not looked at.
+/// are not looked at. Only the first `max_sct_checks` SCTs from trusted logs are
+/// verified; any after them do not count.
 ///
 /// With `require_scts`: no list at all -> MissingSctList; no SCT that verifies
 /// -> SctVerificationFailed. A malformed list -> SctParsingFailed always.
@@ -609,6 +673,7 @@ pub fn verifyScts(alloc: std.mem.Allocator, check: SctCheck) !void {
     const now_ms = (std.math.cast(u64, check.now_unix) orelse 0) *| 1000 +| 999;
     var verified: std.ArrayList(sct.SignedCertificateTimestamp) = .empty;
     defer verified.deinit(alloc);
+    var checks_left: usize = max_sct_checks;
     for ([_]?[]const u8{ check.tls_list, ocsp_list }) |maybe_list| {
         const parsed = sct.parseList(alloc, maybe_list orelse continue) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -616,10 +681,16 @@ pub fn verifyScts(alloc: std.mem.Allocator, check: SctCheck) !void {
         };
         defer alloc.free(parsed);
         for (parsed) |item| {
+            if (checks_left == 0) break;
             sct.verify(alloc, item, .{ .x509_entry = check.leaf_der }, check.trusted_logs, now_ms, x509.verifySignatureWithSpki) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
+                error.SctSignatureInvalid => {
+                    checks_left -= 1;
+                    continue;
+                },
+                else => continue, // refused before the signature
             };
+            checks_left -= 1;
             try verified.append(alloc, item);
         }
     }
@@ -727,7 +798,7 @@ test "cert_handlers: validateChainAndLeaf completes leaf-only chain via trusted_
     // No trust anchor + leaf-only presentation: cannot build a path → fails.
     try std.testing.expectError(
         HandshakeError.CertificateValidationFailed,
-        validateChainAndLeaf(std.testing.allocator, leaf_only[0..], now, sni, .secure, null, &.{}),
+        validateChainAndLeaf(std.testing.allocator, leaf_only[0..], now, sni, .secure, null, null),
     );
 
     // With the issuing CA pinned via trusted_ca_der: path is completed and the
@@ -798,6 +869,69 @@ test "an anchor whose name has another string type completes the path" {
 
 test "an anchor whose name has another string type ends the path" {
     try cross.check(&.{ @embedFile("renamed_leaf.der"), @embedFile("renamed_cross.der") }, &.{@embedFile("renamed_anchor.der")});
+}
+
+// RFC 5280 §6.1.1(d): a trust anchor is a name and a key. Fixtures:
+// tests/test_certs/gen_anchor_identity.sh.
+const identity = struct {
+    const root = @embedFile("anchor_root.der");
+    const sub = @embedFile("anchor_sub.der"); // may only issue for good.test
+    const rogue = @embedFile("anchor_rogue.der"); // the key of `sub`, another name
+    const leaf_good = @embedFile("anchor_leaf_good.der");
+    const leaf_evil = @embedFile("anchor_leaf_evil.der");
+    const leaf_rogue = @embedFile("anchor_leaf_rogue.der");
+    const solo = @embedFile("anchor_solo.der");
+    const solo_renewed = @embedFile("anchor_solo_renewed.der");
+    const now: i64 = 1812585600; // 2027-06-10
+
+    /// Validate as a client does for `host`, then as a server does for mTLS.
+    fn accept(host: []const u8, chain: []const []const u8, anchors: []const []const u8) !void {
+        const a = std.testing.allocator;
+        var buf: [4][]const u8 = undefined;
+        @memcpy(buf[0..chain.len], chain);
+        var server = try validateChainLeafAndIssuer(a, buf[0..chain.len], now, host, .secure, null, anchors);
+        server.deinit(a);
+        var client = try validateClientChainLeafAndIssuer(a, buf[0..chain.len], now, anchors);
+        client.deinit(a);
+    }
+
+    fn refuse(host: []const u8, chain: []const []const u8, anchors: []const []const u8) !void {
+        const a = std.testing.allocator;
+        var buf: [4][]const u8 = undefined;
+        @memcpy(buf[0..chain.len], chain);
+        const expected = HandshakeError.CertificateValidationFailed;
+        try std.testing.expectError(expected, validateChainLeafAndIssuer(a, buf[0..chain.len], now, host, .secure, null, anchors));
+        try std.testing.expectError(expected, validateClientChainLeafAndIssuer(a, buf[0..chain.len], now, anchors));
+    }
+};
+
+test "an anchor's key under another name is not the anchor" {
+    const both = [_][]const u8{ identity.root, identity.sub };
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue }, &both);
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue }, &.{identity.sub});
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue, identity.root }, &both);
+}
+
+test "a sub-CA configured with its root: the constraints of both apply" {
+    for ([_][]const []const u8{ &.{ identity.root, identity.sub }, &.{ identity.sub, identity.root } }) |anchors| {
+        try identity.accept("good.test", &.{identity.leaf_good}, anchors);
+        try identity.accept("good.test", &.{ identity.leaf_good, identity.sub }, anchors);
+        try identity.accept("good.test", &.{ identity.leaf_good, identity.sub, identity.root }, anchors);
+        try identity.refuse("evil.test", &.{identity.leaf_evil}, anchors);
+        try identity.refuse("evil.test", &.{ identity.leaf_evil, identity.sub }, anchors);
+    }
+    try identity.accept("good.test", &.{ identity.leaf_good, identity.sub }, &.{identity.root});
+}
+
+test "a sub-CA configured without its root ends no path" {
+    try identity.refuse("good.test", &.{identity.leaf_good}, &.{identity.sub});
+    try identity.refuse("good.test", &.{ identity.leaf_good, identity.sub, identity.root }, &.{identity.sub});
+}
+
+test "a self-signed peer must send the configured certificate itself" {
+    try identity.accept("solo.test", &.{identity.solo}, &.{ identity.root, identity.solo });
+    try identity.accept("solo.test", &.{identity.solo_renewed}, &.{ identity.solo, identity.solo_renewed });
+    try identity.refuse("solo.test", &.{identity.solo_renewed}, &.{identity.solo});
 }
 
 test "NEWGAP-10: certificateRequestContextLen reads the §4.4.2 length prefix" {

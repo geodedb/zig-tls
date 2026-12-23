@@ -23,16 +23,17 @@ zig build -Doptimize=ReleaseSafe    # Release-safe build
 zig build test                      # Unit + integration tests
 zig build test --summary all        # With per-step summary
 zig build bench                     # Performance benchmarks
-zig fmt --check src/ tests/ build.zig
+zig fmt --check src/ tests/ examples/ build.zig
 ```
 
-Pre-commit hooks run `zig fmt --check` + `zig build` on every commit;
-`zig build test` runs on pre-push. If a hook fails, do not skip with
+Of the pre-commit hooks, `zig fmt --check` runs on every commit and on push;
+`zig build` and `zig build test` run on push. If a hook fails, do not skip with
 `--no-verify`: fix the underlying issue and re-stage.
 
 ## Release process
 
-1. Update `build.zig.zon` `.version` field using SemVer.
+1. Update `build.zig.zon` `.version` and `version` in `src/lib.zig` using
+   SemVer. A test fails if they differ.
 2. Update `CHANGELOG.md` `[Unreleased]` block with release date and
    the new version header.
 3. Run `zig build test` and `zig build test -Doptimize=ReleaseSafe`
@@ -72,17 +73,21 @@ deviations):
 | `zig fmt --check` fails              | Local `zig fmt` not run before commit  |
 | `zig build` fails only in CI         | Version skew between local / CI Zig    |
 | Fuzz job exits non-zero (not 124)    | Actual crash; triage seed in artifacts |
-| `test-release-fast` fails only       | UB caught only by ReleaseFast opt      |
+| `test-release-fast` fails only       | Undefined behaviour that the safety checks of the other modes hide |
 | Toolchain cache miss on every build  | `ZIG_VERSION` mismatch; invalidate key |
 
 ## Fuzz finding response
 
 1. Download the crashing seed from the `zig-out/fuzz/` artifact.
-2. Replay locally: `zig build test --fuzz` with
-   `ZIG_FUZZ_SEED=<path>`.
-3. Reduce the seed to a minimal reproducer and add it to the
+2. Reduce the seed to a minimal reproducer and add it to the
    corpus at `tests/fuzz/corpus/<module>/`.
-4. Ship the fix + corpus addition in the same commit.
+3. Embed it in the harness: `tests/fuzz/rsa_pss_verify.zig` for RSA-PSS,
+   `tests/fuzz/parser_replay.zig` for a parser.
+4. Replay locally: `zig build fuzz-rsa-pss`, which runs both.
+5. Ship the fix + corpus addition in the same commit.
+
+The harness replays seeds. `zig build test --fuzz` does not work: no test uses
+`std.testing.fuzz`, because the Zig 0.16 test runner fails with it.
 
 ## Performance
 
@@ -129,10 +134,30 @@ atomic check-and-add semantics. In-memory replay protection alone is
 insufficient because:
 
 - Load balancers route the replayed ClientHello to a different server.
-- The in-memory window has no memory across restarts.
+- An in-memory store has no memory across restarts.
 
-Reference implementations sketched in `src/zero_rtt.zig` doc comments
-(Redis example). The library treats backend errors fail-closed: on any
+The backend must keep each entry for at least 30 seconds
+(`zero_rtt.replay_period_ms`; more if the servers' clocks differ), and report an
+error instead of evicting one earlier.
+
+0-RTT must be refused on **all** servers for another 30 seconds
+
+- after the backend was started, lost its data or failed over to a replica, and
+- after any server got an error from it or no answer. That server cannot know
+  whether the ClientHello was recorded, and its client sends the data again in
+  1-RTT.
+
+A plain `SET NX` does neither. The Redis example in `src/zero_rtt.zig`
+(`PersistentAntiReplayStore`) does both with a script. It needs
+`maxmemory-policy noeviction` and one primary for all servers. A server that
+starts also causes such a pause, so 0-RTT pauses during a rolling restart.
+
+A server that is one process can use `zero_rtt.AntiReplayStore(N)`. It refuses
+0-RTT for the first 30 seconds after a start, and whenever N hellos have arrived
+within 30 seconds, so clients then see 1-RTT handshakes. That is not a fault. Do
+not use `AntiReplayWindow` for this: it forgets by count, not by age.
+
+The library treats backend errors fail-closed: on any
 backend failure 0-RTT is rejected and the handshake falls back to
 1-RTT.
 

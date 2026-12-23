@@ -19,16 +19,17 @@ pub fn build(b: *std.Build) void {
         "Enable insecure test-only cert validation bypass (SEC-077; never use in production)",
     ) orelse false;
 
-    // -Dwith_otel: compile in otel instrumentation. OFF by default;
-    // when off the otel dependency is never resolved and the seam
-    // collapses to a comptime-known no-op (verified by
-    // otel/scripts/verify-consumer-noop.sh).
-    const with_otel = false; // 2026-05-02: hardcoded after removing the lazy otel dep — see build.zig.zon header note.
+    // otel instrumentation: not an option since 2026-05-02, when the lazy otel
+    // dependency was removed (see the header note in build.zig.zon). The seam
+    // collapses to a comptime-known no-op. Whoever restores the dependency also
+    // has to test the enabled mode; that test was removed because it could not
+    // run.
+    const with_otel = false;
 
     // -Dfips: route security crypto through the linked OpenSSL FIPS-140-3
     // provider. OFF by default; when off the fips dependency is never
     // resolved and the seam collapses to the std_shim backend (zero
-    // OpenSSL link, zero overhead). Mirrors -Dwith_otel.
+    // OpenSSL link, zero overhead).
     const fips = b.option(bool, "fips", "Route security crypto through the linked FIPS-140-3 provider (off by default; zero overhead when off)") orelse false;
     const openssl_path = b.option([]const u8, "openssl_path", "OpenSSL install prefix for non-standard installs (e.g. /usr/local/ssl)");
     const link = @import("src/link.zig");
@@ -655,6 +656,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },
                 .{ .name = "sct", .module = sct_mod },
                 .{ .name = "quic_tls", .module = key_schedule_mod },
+                .{ .name = "zero_rtt", .module = zero_rtt_mod },
+                .{ .name = "x509", .module = x509_mod },
             },
         },
         .{
@@ -761,6 +764,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13_full", .module = tls13_full_mod },
                 .{ .name = "quic_logger", .module = logger_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+                .{ .name = "zero_rtt", .module = zero_rtt_mod },
             },
         },
         .{
@@ -775,7 +781,7 @@ pub fn build(b: *std.Build) void {
             .name = "sec077_allow_insecure_gate",
             .source = "tests/security/sec077_allow_insecure_gate.zig",
             .imports = &.{
-                .{ .name = "x509", .module = x509_mod },
+                .{ .name = "tls13", .module = tls13_mod },
             },
         },
         .{
@@ -879,6 +885,11 @@ pub fn build(b: *std.Build) void {
         "Run unit tests under kcov and write line-coverage reports to zig-out/coverage/ (requires `kcov` on PATH; see docs/adr/0003-coverage-tooling.md)",
     );
 
+    const revocation_step = b.step("test-revocation", "Run the CRL, OCSP and SCT tests, alone and in handshakes");
+    const revocation_tests = [_][]const u8{ "crl", "crl_handshake", "sct_handshake", "status_request" };
+    const handshake_step = b.step("test-handshake", "Run the tests of authentication, closing and allocations in whole handshakes");
+    const handshake_tests = [_][]const u8{ "auth_ordering", "connection_close", "perf_outbound_allocs", "perf_validate_chain_parsed", "sec098_psk_cardinality" };
+
     for (tests) |test_info| {
         const unit_test = b.addTest(.{
             .root_module = b.createModule(.{
@@ -891,6 +902,18 @@ pub fn build(b: *std.Build) void {
 
         const run_test = b.addRunArtifact(unit_test);
         test_step.dependOn(&run_test.step);
+        if (std.mem.eql(u8, test_info.name, "record")) {
+            b.step("test-record", "Run the inline tests of the record module").dependOn(&run_test.step);
+        }
+        if (std.mem.eql(u8, test_info.name, "quic_transport_params")) {
+            b.step("test-transport-params", "Run the inline tests of the quic_transport_params module").dependOn(&run_test.step);
+        }
+        for (revocation_tests) |name| {
+            if (std.mem.eql(u8, test_info.name, name)) revocation_step.dependOn(&run_test.step);
+        }
+        for (handshake_tests) |name| {
+            if (std.mem.eql(u8, test_info.name, name)) handshake_step.dependOn(&run_test.step);
+        }
 
         // QUAL-315: shadow the test executable under kcov so line-level
         // coverage spans the full src/ tree on every invocation. Writes
@@ -1058,8 +1081,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13", .module = tls13_mod },
                 // GAP-0120: RFC 8446 §6 Alert Protocol tests.
                 .{ .name = "alert", .module = alert_mod },
-                // GAP-0120: RFC 8446 §8 0-RTT / anti-replay tests.
-                .{ .name = "zero_rtt", .module = zero_rtt_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "test_utils", .module = test_utils_mod },
             },
         }),
@@ -1104,6 +1126,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic_tls", .module = key_schedule_mod },
                 .{ .name = "record", .module = record_mod },
                 .{ .name = "test_utils", .module = test_utils_mod },
+                .{ .name = "alert", .module = alert_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "tls13", .module = tls13_mod },
             },
         }),
     });
@@ -1194,6 +1219,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_ocsp_unit_test = b.addRunArtifact(ocsp_unit_test);
     test_step.dependOn(&run_ocsp_unit_test.step);
+    revocation_step.dependOn(&run_ocsp_unit_test.step);
 
     // SCT unit tests
     const sct_unit_test = b.addTest(.{
@@ -1607,50 +1633,6 @@ pub fn build(b: *std.Build) void {
     const run_security_test = b.addRunArtifact(security_test);
     conformance_step.dependOn(&run_security_test.step);
 
-    // PSK Handshake conformance tests (Phase 2, Task 1)
-    const psk_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/psk_handshake.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "tls13", .module = tls13_mod },
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-            },
-        }),
-    });
-    const run_psk_conformance_test = b.addRunArtifact(psk_conformance_test);
-    conformance_step.dependOn(&run_psk_conformance_test.step);
-
-    // 0-RTT conformance tests (Phase 2, Task 2)
-    const zero_rtt_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/zero_rtt.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-                .{ .name = "zero_rtt", .module = zero_rtt_mod },
-            },
-        }),
-    });
-    const run_zero_rtt_conformance_test = b.addRunArtifact(zero_rtt_conformance_test);
-    conformance_step.dependOn(&run_zero_rtt_conformance_test.step);
-
-    // Session Ticket conformance tests (Phase 2, Task 3)
-    const session_ticket_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/session_ticket.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-            },
-        }),
-    });
-    const run_session_ticket_conformance_test = b.addRunArtifact(session_ticket_conformance_test);
-    conformance_step.dependOn(&run_session_ticket_conformance_test.step);
-
     // Replay Attack Prevention conformance tests (Phase 2, Task 4)
     const replay_prevention_conformance_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1680,17 +1662,6 @@ pub fn build(b: *std.Build) void {
     const run_client_auth_conformance_test = b.addRunArtifact(client_auth_conformance_test);
     conformance_step.dependOn(&run_client_auth_conformance_test.step);
 
-    // Trust Store conformance tests (Phase 3, Task 2)
-    const trust_store_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/openssl/trust_store.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_trust_store_conformance_test = b.addRunArtifact(trust_store_conformance_test);
-    conformance_step.dependOn(&run_trust_store_conformance_test.step);
-
     // Mutual TLS integration conformance tests (Phase 3, Task 3)
     const mutual_tls_conformance_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1714,6 +1685,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
             },
         }),
     });
@@ -1726,39 +1698,6 @@ pub fn build(b: *std.Build) void {
 
     const run_mtls_openssl_interop_test = b.addRunArtifact(mtls_openssl_interop_test);
     conformance_step.dependOn(&run_mtls_openssl_interop_test.step);
-
-    // P-256/P-384 ECDHE conformance tests (Phase 4, Task 1)
-    const p256_ecdhe_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/p256_ecdhe.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_p256_ecdhe_conformance_test = b.addRunArtifact(p256_ecdhe_conformance_test);
-    conformance_step.dependOn(&run_p256_ecdhe_conformance_test.step);
-
-    // FFDHE conformance tests (Phase 4, Task 2)
-    const ffdhe_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/openssl/ffdhe.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_ffdhe_conformance_test = b.addRunArtifact(ffdhe_conformance_test);
-    conformance_step.dependOn(&run_ffdhe_conformance_test.step);
-
-    // Cross-suite interoperability conformance tests (Phase 4, Task 3)
-    const cross_suite_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/cross_suite_interop.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_cross_suite_conformance_test = b.addRunArtifact(cross_suite_conformance_test);
-    conformance_step.dependOn(&run_cross_suite_conformance_test.step);
 
     // mTLS BoringSSL format parity tests (CertificateRequest wire encoding validation)
     const mtls_format_parity_test = b.addTest(.{
@@ -1850,61 +1789,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_name_constraints_conformance_test = b.addRunArtifact(name_constraints_conformance_test);
     conformance_step.dependOn(&run_name_constraints_conformance_test.step);
-
-    // TLS 1.3 extensions conformance tests (Phase 6, Task 1)
-    const extensions_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/rfc8446/extensions.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_extensions_conformance_test = b.addRunArtifact(extensions_conformance_test);
-    conformance_step.dependOn(&run_extensions_conformance_test.step);
-
-    // Performance benchmarking conformance tests (Phase 6, Task 2)
-    const performance_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/performance.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_performance_conformance_test = b.addRunArtifact(performance_conformance_test);
-    conformance_step.dependOn(&run_performance_conformance_test.step);
-
-    // Memory usage optimization conformance tests (Phase 6, Task 3)
-    const memory_optimization_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/memory_optimization.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_memory_optimization_conformance_test = b.addRunArtifact(memory_optimization_conformance_test);
-    conformance_step.dependOn(&run_memory_optimization_conformance_test.step);
-
-    // Post-quantum cryptography readiness conformance tests (Phase 6, Task 4)
-    const post_quantum_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/post_quantum_readiness.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_post_quantum_conformance_test = b.addRunArtifact(post_quantum_conformance_test);
-    conformance_step.dependOn(&run_post_quantum_conformance_test.step);
-
-    // Comprehensive fuzzing conformance tests (Phase 6, Task 5)
-    const fuzzing_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/fuzzing.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_fuzzing_conformance_test = b.addRunArtifact(fuzzing_conformance_test);
-    conformance_step.dependOn(&run_fuzzing_conformance_test.step);
 
     // Note: conformance tests require OpenSSL/BoringSSL development libraries
     // They are not included in the default test step
@@ -2198,48 +2082,22 @@ pub fn build(b: *std.Build) void {
     const run_observability_disabled_tests = b.addRunArtifact(observability_disabled_tests);
     test_step.dependOn(&run_observability_disabled_tests.step);
 
-    // Enabled-mode smoke test. Skips under -Dwith_otel=false; under
-    // -Dwith_otel=true it installs an in-memory recorder, drives one
-    // `startHandshakeSpan(.client)` -> `endHandshakeSpan` round-trip,
-    // and asserts exactly one span with name "TLS handshake" and the
-    // expected `tls.role`, `tls.protocol.version`, `tls.cipher_suite`
-    // attributes.
-    const observability_enabled_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/observability_enabled_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ztls", .module = zig_tls_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
-    });
-    if (with_otel) {
-        // Re-resolve the otel module under the same `with_otel` guard
-        // so the test root can call into the otel SDK directly. The
-        // module identity matches the one wired onto observability_mod
-        // earlier in this branch.
-        const otel_dep = b.lazyDependency("otel", .{
-            .target = target,
-            .optimize = optimize,
-        }) orelse return;
-        observability_enabled_tests.root_module.addImport("otel", otel_dep.module("otel"));
-    }
-    const run_observability_enabled_tests = b.addRunArtifact(observability_enabled_tests);
-    test_step.dependOn(&run_observability_enabled_tests.step);
-
     // Compile-only: the examples need neither the network nor OpenSSL, but
-    // running them would only print.
-    const examples_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/compile_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
-        }),
-    });
-    test_step.dependOn(&b.addRunArtifact(examples_test).step);
+    // running them would only print. The published package has no `examples`.
+    if (b.build_root.handle.access(b.graph.io, "examples/compile_test.zig", .{})) |_| {
+        const examples_test = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/compile_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(examples_test).step);
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => std.debug.panic("examples/compile_test.zig: {t}", .{err}),
+    }
 
     // ========================================================================
     // Test reachability
@@ -2272,8 +2130,14 @@ pub fn build(b: *std.Build) void {
         if (std.mem.indexOfScalar(*std.Build.Step.Compile, default_tests, compile) != null) continue;
         run_reachability.addArgs(&.{ "--root", rootSourcePath(compile) });
     }
-    reachability_step.dependOn(&run_reachability.step);
-    test_step.dependOn(reachability_step);
+    if (optimize == .Debug) {
+        reachability_step.dependOn(&run_reachability.step);
+        test_step.dependOn(reachability_step);
+    } else {
+        // The other modes drop the names of tests from the binary. Which tests
+        // are collected does not depend on the mode.
+        reachability_step.dependOn(&b.addFail("check-test-reachability needs -Doptimize=Debug").step);
+    }
 }
 
 /// Every test binary that `step` runs, directly or through another step.

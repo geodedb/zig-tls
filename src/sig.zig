@@ -326,9 +326,11 @@ pub fn parseEcdsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !EcdsaSpki
     return .{ .curve_p256 = is_p256, .sec1_uncompressed = out, .allocator = alloc };
 }
 
-/// Largest RSA modulus accepted in either build. A peer chooses its own keys,
-/// and the time to verify a signature grows with their size.
-const max_rsa_modulus_bytes = 512;
+/// RSA modulus sizes accepted in either build. A peer chooses its own keys:
+/// short ones can be factored, and the time to verify a signature grows with
+/// their size.
+const min_rsa_modulus_bits = 2048;
+const max_rsa_modulus_bits = 4096;
 
 const RsaKey = struct { modulus: []const u8, exponent: u64 };
 
@@ -361,11 +363,23 @@ pub fn parseRsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !RsaSpki {
     return .{ .modulus = try alloc.dupe(u8, key.modulus), .exponent = key.exponent, .allocator = alloc };
 }
 
-/// Whether `spki_der` is an RSA key of at most 4096 bits. Ask before handing a
-/// peer's key to the FIPS provider, which accepts up to 16384 bits.
+/// Whether `spki_der` is an RSA key of 2048 to 4096 bits. Every RSA signature
+/// check in both builds asks this first.
+///
+/// The builds still differ inside that range. The standard build verifies only
+/// moduli of 256, 384 or 512 bytes, and for RSASSA-PSS none of 8k+1 bits; the
+/// FIPS provider verifies any length. The standard build accepts odd public
+/// exponents from 3 to 2^32 - 1; the FIPS provider requires at least 65537
+/// (FIPS 186-5).
 pub fn rsaKeySizeAccepted(spki_der: []const u8) bool {
     const key = decodeRsaSpki(spki_der) catch return false;
-    return std.mem.trimStart(u8, key.modulus, &.{0}).len <= max_rsa_modulus_bytes;
+    return rsaModulusSizeAccepted(key.modulus);
+}
+
+fn rsaModulusSizeAccepted(modulus_der: []const u8) bool {
+    const modulus = std.mem.trimStart(u8, modulus_der, &.{0});
+    if (modulus.len == 0 or modulus.len > max_rsa_modulus_bits / 8) return false;
+    return modulus.len * 8 - @clz(modulus[0]) >= min_rsa_modulus_bits;
 }
 
 fn tls13_build_context_and_hash(alg: SigAlg, context: []const u8, th: []const u8, buf: *[512]u8) error{InvalidLength}![]u8 {
@@ -436,7 +450,7 @@ const rsa = std.crypto.Certificate.rsa;
 /// - `rsa_pss_verify_sha256` (this file) — TLS 1.3 CertificateVerify SHA-256 path
 /// - `parallel.verifyRsaPssWithHash` — parallel-verify path (SHA-256 + SHA-384)
 ///
-/// Supports 1024-/2048-/3072-/4096-bit RSA moduli. Returns `true` on valid
+/// Supports 2048-/3072-/4096-bit RSA moduli. Returns `true` on valid
 /// signature; `false` on any verification failure; propagates allocator
 /// errors from `parseRsaSpki`.
 ///
@@ -452,6 +466,7 @@ pub fn rsaPssVerifyGeneric(
     // Parse SPKI to get modulus and exponent
     var spki = try parseRsaSpki(pubkey_spki_der, alloc);
     defer spki.deinit();
+    if (!rsaModulusSizeAccepted(spki.modulus)) return false;
 
     // Strip leading zero bytes from modulus (ASN.1 INTEGER may have leading 0x00
     // to indicate positive sign, but the crypto API needs the raw magnitude)
@@ -473,12 +488,12 @@ pub fn rsaPssVerifyGeneric(
     if (sig.len != modulus.len) return false;
     // std asserts emLen == modulus.len, which is false for a modulus of 8k+1
     // bits (RFC 8017 §8.1.2). The key may come from an untrusted certificate.
-    if (modulus.len == 0 or modulus[0] == 1) return false;
+    if (modulus[0] == 1) return false;
 
     // Use inline switch on modulus length to satisfy comptime requirement.
-    // Supports 1024-bit (128), 2048-bit (256), 3072-bit (384), 4096-bit (512) RSA keys.
+    // Supports 2048-bit (256), 3072-bit (384), 4096-bit (512) RSA keys.
     switch (modulus.len) {
-        inline 128, 256, 384, 512 => |modulus_len| {
+        inline 256, 384, 512 => |modulus_len| {
             const public_key = rsa.PublicKey.fromBytes(exponent, modulus) catch
                 return false;
             rsa.PSSSignature.verify(modulus_len, sig[0..modulus_len].*, msg_signed_content, public_key, Hash) catch
@@ -500,7 +515,7 @@ pub fn rsaPssVerifyGeneric(
 /// Delegates to `std.crypto.Certificate.rsa.PKCS1v1_5Signature.verify`, which
 /// performs the full EMSA-PKCS1-v1_5 DigestInfo re-encode-and-compare in
 /// constant time (no Bleichenbacher-style padding shortcut). Supports
-/// 1024-/2048-/3072-/4096-bit moduli. Returns `true` on a valid signature,
+/// 2048-/3072-/4096-bit moduli. Returns `true` on a valid signature,
 /// `false` on any verification failure; propagates allocator errors from
 /// `parseRsaSpki`.
 ///
@@ -516,6 +531,7 @@ pub fn rsaPkcs1VerifyGeneric(
 ) !bool {
     var spki = try parseRsaSpki(pubkey_spki_der, alloc);
     defer spki.deinit();
+    if (!rsaModulusSizeAccepted(spki.modulus)) return false;
 
     // Strip ASN.1 INTEGER leading sign byte; the crypto API needs the raw
     // big-endian magnitude (mirrors rsaPssVerifyGeneric).
@@ -536,7 +552,7 @@ pub fn rsaPkcs1VerifyGeneric(
     if (sig.len != modulus.len) return false;
 
     switch (modulus.len) {
-        inline 128, 256, 384, 512 => |modulus_len| {
+        inline 256, 384, 512 => |modulus_len| {
             const public_key = rsa.PublicKey.fromBytes(exponent, modulus) catch
                 return false;
             rsa.PKCS1v1_5Signature.verify(modulus_len, sig[0..modulus_len].*, msg_signed_content, public_key, Hash) catch
@@ -715,6 +731,12 @@ pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []
     // QUAL-341: std-backed table dispatch (unchanged when fips off).
     const entry = schemeEntry(alg);
     return entry.verify(pubkey_spki_der, sig, context, transcript_hash, alloc);
+}
+
+/// Whether `signCertificateVerify` can sign with `alg` in this build.
+pub fn canSign(alg: SigAlg) bool {
+    if (cb.fips_enabled) return true;
+    return !isMlDsa(alg) and schemeEntry(alg).sign != null;
 }
 
 /// Sign a TLS 1.3 CertificateVerify for given algorithm using a DER private key blob (currently supports raw PKCS#8 EC for P-256 and Ed25519) and transcript hash.

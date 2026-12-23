@@ -220,10 +220,13 @@ pub const ClientHelloPskIdentityView = struct {
     obfuscated_ticket_age: u32,
 };
 
-/// View of the pre_shared_key extension contents.
+/// View of the pre_shared_key extension contents: the first 16 identities and
+/// binders, the only ones a server uses.
 pub const ClientHelloPreSharedKeyView = struct {
     identities: []const ClientHelloPskIdentityView,
     binders: []const []const u8,
+    /// Length of all binders the client sent, as in `tls13_full.PreSharedKey`.
+    binders_len: usize,
 };
 
 /// Immutable view returned by `Context.clientHello()` describing the parsed ClientHello.
@@ -250,6 +253,7 @@ pub const ClientHelloView = struct {
 const PreSharedKeyInfo = struct {
     identities: []OwnedPskIdentity,
     binders: [][]u8,
+    binders_len: usize,
 };
 
 /// Internal owned version of PSK identity (mutable slices for proper freeing).
@@ -305,13 +309,19 @@ pub const ClientHelloInfo = struct {
         // supported. The previous over-eager `key_share.group != .x25519`
         // gate made the HRR path unreachable for quic-go / mvfst clients
         // (see docs/QUIC_INTEROP_HRR_ISSUE.md).
-        const key_share = parsed.key_share orelse return HandshakeError.MissingKeyShare;
-        // A FIPS server may select or request the hybrid only when the peer
-        // advertised it. Never invent support from a key_share alone.
-        if (preferred_group == .x25519_mlkem768) {
-            const groups = parsed.supported_groups orelse return error.UnsupportedKeyShareGroup;
+        const key_share = parsed.key_share orelse blk: {
+            if (!parsed.key_share_empty) return HandshakeError.MissingKeyShare;
+            // RFC 8446 §4.2.8: an empty list asks for a HelloRetryRequest.
+            // Like a share of a group the server does not use.
+            break :blk tls13_full.KeyShareEntry{ .group = .secp256r1, .key_exchange = body[0..0], .raw_group_code = 0 };
+        };
+        // RFC 8446 §4.1.4: a HelloRetryRequest may only ask for a group the client
+        // lists. A FIPS server does not select the hybrid without that either:
+        // never invent support from a key_share alone.
+        if (key_share.group != preferred_group or preferred_group == .x25519_mlkem768) {
+            const groups = parsed.supported_groups orelse return error.NoSharedGroup;
             if (std.mem.indexOfScalar(tls13_full.NamedGroup, groups, preferred_group) == null)
-                return error.UnsupportedKeyShareGroup;
+                return error.NoSharedGroup;
         }
 
         // PERF-201: Own `raw` once and reslice views to it instead of duping every field.
@@ -374,7 +384,7 @@ pub const ClientHelloInfo = struct {
                 binders[binders_filled] = try allocator.dupe(u8, psk_ext.binders[binders_filled]);
             }
 
-            psk_owned = .{ .identities = ids, .binders = binders };
+            psk_owned = .{ .identities = ids, .binders = binders, .binders_len = psk_ext.binders_len };
         }
 
         var psk_modes_ref: ?[]u8 = null;
@@ -547,6 +557,7 @@ pub const HandshakeState = struct {
                     .identities = self.psk_identity_views orelse &.{},
                     // SEC-045: [][]u8 coerces to []const []const u8 without @ptrCast.
                     .binders = psk.binders,
+                    .binders_len = psk.binders_len,
                 } else null,
                 .psk_key_exchange_modes = info.psk_key_exchange_modes,
                 .cookie = info.cookie,

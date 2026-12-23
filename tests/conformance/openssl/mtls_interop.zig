@@ -4,8 +4,7 @@
 //! mTLS Interop Tests — OpenSSL Conformance
 //!
 //! Exercises the actual library functions (buildCertificateRequest, parseCertificateRequest,
-//! buildCertificateVerify, parseCertificateVerify, buildCertificate, parseCertificate) and
-//! cross-validates Ed25519 CertificateVerify signatures against OpenSSL EVP APIs via Zig FFI.
+//! signCertificateVerify, buildCertificate, parseCertificate) and cross-validates Ed25519 CertificateVerify signatures against OpenSSL EVP APIs via Zig FFI.
 //!
 //! ## RFC Coverage
 //!
@@ -20,6 +19,7 @@
 const std = @import("std");
 const testing = std.testing;
 const tls13_full = @import("tls13_full");
+const sig = @import("sig");
 
 const c = @cImport({
     @cInclude("openssl/evp.h");
@@ -110,134 +110,38 @@ test "mTLS interop: CertificateRequest wire format contains signature_algorithms
 }
 
 // ============================================================================
-// Test 4: Ed25519 CertificateVerify signature verified by OpenSSL
+// Test 4: CertificateVerify signatures of both roles, verified by OpenSSL
 // ============================================================================
 
-test "mTLS interop: CertificateVerify Ed25519 signature verified by OpenSSL" {
+/// Whether OpenSSL accepts `signature` over `signed` with an Ed25519 key.
+fn opensslVerifies(public_key: [32]u8, signature: []const u8, signed: []const u8) !bool {
+    const key = c.EVP_PKEY_new_raw_public_key(c.EVP_PKEY_ED25519, null, &public_key, public_key.len) orelse
+        return error.OpenSslFailed;
+    defer c.EVP_PKEY_free(key);
+    const ctx = c.EVP_MD_CTX_new() orelse return error.OpenSslFailed;
+    defer c.EVP_MD_CTX_free(ctx);
+    if (c.EVP_DigestVerifyInit(ctx, null, null, null, key) != 1) return error.OpenSslFailed;
+    return c.EVP_DigestVerify(ctx, signature.ptr, signature.len, signed.ptr, signed.len) == 1;
+}
+
+test "mTLS interop: OpenSSL verifies CertificateVerify signatures, each for its own role" {
     const alloc = testing.allocator;
-    const seed: [32]u8 = [_]u8{0x42} ** 32;
-    const key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const seed = [_]u8{0x42} ** 32;
+    const public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const pkcs8 = "\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".* ++ seed;
+    const transcript_hash = [_]u8{0xAB} ** 32;
 
-    var transcript_hash: [32]u8 = undefined;
-    @memset(&transcript_hash, 0xAB);
-
-    // Build signature input per RFC 8446 §4.4.3 (server context)
-    const sig_input = buildCvSignatureInput(transcript_hash, true);
-
-    // Sign with Zig's Ed25519
-    const signature = try key_pair.sign(&sig_input, null);
-    const sig_bytes = signature.toBytes();
-
-    // Build and parse CertificateVerify message
-    const cv_msg = try tls13_full.buildCertificateVerify(alloc, .ed25519, &sig_bytes);
-    defer alloc.free(cv_msg);
-
-    const parsed = try tls13_full.parseCertificateVerify(cv_msg);
-    try testing.expectEqual(tls13_full.SignatureScheme.ed25519, parsed.algorithm);
-
-    // Verify with OpenSSL EVP
-    const pub_key_bytes = key_pair.public_key.toBytes();
-    const evp_pkey = c.EVP_PKEY_new_raw_public_key(
-        c.EVP_PKEY_ED25519,
-        null,
-        &pub_key_bytes,
-        pub_key_bytes.len,
-    );
-    try testing.expect(evp_pkey != null);
-    defer c.EVP_PKEY_free(evp_pkey);
-
-    const md_ctx = c.EVP_MD_CTX_new();
-    try testing.expect(md_ctx != null);
-    defer c.EVP_MD_CTX_free(md_ctx);
-
-    var ret = c.EVP_DigestVerifyInit(md_ctx, null, null, null, evp_pkey);
-    try testing.expectEqual(@as(c_int, 1), ret);
-
-    ret = c.EVP_DigestVerify(md_ctx, &sig_bytes, sig_bytes.len, &sig_input, sig_input.len);
-    try testing.expectEqual(@as(c_int, 1), ret);
+    for ([_]bool{ true, false }) |is_server| {
+        const context = if (is_server) "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify";
+        const signature = try sig.signCertificateVerify(.ed25519, &pkcs8, context, &transcript_hash, alloc);
+        defer alloc.free(signature);
+        try testing.expect(try opensslVerifies(public_key, signature, &buildCvSignatureInput(transcript_hash, is_server)));
+        try testing.expect(!try opensslVerifies(public_key, signature, &buildCvSignatureInput(transcript_hash, !is_server)));
+    }
 }
 
 // ============================================================================
-// Test 5: Client CertificateVerify context string validated by OpenSSL
-// ============================================================================
-
-test "mTLS interop: client CertificateVerify context string validated by OpenSSL" {
-    const seed: [32]u8 = [_]u8{0x5A} ** 32;
-    const key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
-
-    var transcript_hash: [32]u8 = undefined;
-    @memset(&transcript_hash, 0xCD);
-
-    // Client context string
-    const sig_input = buildCvSignatureInput(transcript_hash, false);
-    const signature = try key_pair.sign(&sig_input, null);
-    const sig_bytes = signature.toBytes();
-
-    // Verify with OpenSSL
-    const pub_key_bytes = key_pair.public_key.toBytes();
-    const evp_pkey = c.EVP_PKEY_new_raw_public_key(
-        c.EVP_PKEY_ED25519,
-        null,
-        &pub_key_bytes,
-        pub_key_bytes.len,
-    );
-    try testing.expect(evp_pkey != null);
-    defer c.EVP_PKEY_free(evp_pkey);
-
-    const md_ctx = c.EVP_MD_CTX_new();
-    try testing.expect(md_ctx != null);
-    defer c.EVP_MD_CTX_free(md_ctx);
-
-    var ret = c.EVP_DigestVerifyInit(md_ctx, null, null, null, evp_pkey);
-    try testing.expectEqual(@as(c_int, 1), ret);
-
-    ret = c.EVP_DigestVerify(md_ctx, &sig_bytes, sig_bytes.len, &sig_input, sig_input.len);
-    try testing.expectEqual(@as(c_int, 1), ret);
-}
-
-// ============================================================================
-// Test 6: Server vs client CertificateVerify context strings produce different sigs
-// ============================================================================
-
-test "mTLS interop: server vs client CertificateVerify context strings differ" {
-    const seed: [32]u8 = [_]u8{0x7E} ** 32;
-    const key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
-    var transcript_hash: [32]u8 = undefined;
-    @memset(&transcript_hash, 0xEF);
-
-    const server_input = buildCvSignatureInput(transcript_hash, true);
-    const client_input = buildCvSignatureInput(transcript_hash, false);
-
-    const server_sig = (try key_pair.sign(&server_input, null)).toBytes();
-    const client_sig = (try key_pair.sign(&client_input, null)).toBytes();
-
-    // Signatures MUST differ (different context strings)
-    try testing.expect(!std.mem.eql(u8, &server_sig, &client_sig));
-
-    // OpenSSL: server sig must NOT verify against client input
-    const pub_key_bytes = key_pair.public_key.toBytes();
-    const evp_pkey = c.EVP_PKEY_new_raw_public_key(
-        c.EVP_PKEY_ED25519,
-        null,
-        &pub_key_bytes,
-        pub_key_bytes.len,
-    );
-    try testing.expect(evp_pkey != null);
-    defer c.EVP_PKEY_free(evp_pkey);
-
-    const md_ctx = c.EVP_MD_CTX_new();
-    try testing.expect(md_ctx != null);
-    defer c.EVP_MD_CTX_free(md_ctx);
-
-    var ret = c.EVP_DigestVerifyInit(md_ctx, null, null, null, evp_pkey);
-    try testing.expectEqual(@as(c_int, 1), ret);
-
-    ret = c.EVP_DigestVerify(md_ctx, &server_sig, server_sig.len, &client_input, client_input.len);
-    try testing.expect(ret != 1);
-}
-
-// ============================================================================
-// Test 7: buildCertificate / parseCertificate round-trip with request_context
+// Test 5: buildCertificate / parseCertificate round-trip with request_context
 // ============================================================================
 
 test "mTLS interop: Certificate round-trip with request_context" {
@@ -260,7 +164,7 @@ test "mTLS interop: Certificate round-trip with request_context" {
 }
 
 // ============================================================================
-// Test 8: Empty certificate message for client with no cert (RFC 8446 §4.4.2)
+// Test 6: Empty certificate message for client with no cert (RFC 8446 §4.4.2)
 // ============================================================================
 
 test "mTLS interop: empty Certificate message for client without cert" {

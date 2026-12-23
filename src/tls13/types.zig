@@ -39,9 +39,9 @@ pub const Role = enum {
 ///   0x0039) is MANDATORY on both peers; a ClientHello or EncryptedExtensions
 ///   that omits it aborts the handshake with `HandshakeError.MissingTransportParameters`.
 ///   This is the historical behavior and is unchanged for every existing QUIC consumer.
-/// - `.tls`: RFC 8446 plain TLS 1.3 over a reliable byte stream (TCP). Peer
-///   transport parameters are OPTIONAL (absent or omitted is accepted), and this
-///   endpoint emits no `quic_transport_parameters` extension. Use this for a
+/// - `.tls`: RFC 8446 plain TLS 1.3 over a reliable byte stream (TCP). This
+///   endpoint sends no `quic_transport_parameters`, and a peer that does fails
+///   the handshake with `HandshakeError.UnsolicitedExtension`. Use this for a
 ///   non-QUIC TLS client/server (e.g. an HTTPS fetch over TCP).
 pub const TransportMode = enum { quic, tls };
 
@@ -108,8 +108,15 @@ pub const ConfigError = error{
     ClientCertificateNotRequested,
 
     /// Only one of `Config.client_cert_der` / `Config.client_key_der` is set.
-    /// Returned by `Context.startClientHandshake`.
+    /// Returned by `Context.startClientHandshake`. A server with a
+    /// `Config.server_cert_der` but no `Config.server_key_der` returns it from
+    /// `processCrypto` for the first client that does not resume with a PSK.
     MismatchedCertificateAndKey,
+
+    /// `Config.server_intermediates_der` or `Config.client_intermediates_der`
+    /// has an empty entry, or the Certificate message would be longer than a
+    /// handshake message can be (RFC 8446 §4). Returned by `Context.init`.
+    InvalidIntermediates,
 };
 
 /// Errors surfaced during TLS 1.3 handshake message parsing and validation.
@@ -148,6 +155,11 @@ pub const HandshakeError = error{
     /// RFC 8446 §4.2.8: Must match a group in supported_groups extension.
     /// Example: Received secp384r1 when only x25519 configured.
     UnsupportedKeyShareGroup,
+
+    /// The client does not list the group this server uses in supported_groups.
+    /// RFC 8446 §4.1.1: handshake_failure; §4.1.4: it would refuse a
+    /// HelloRetryRequest for that group.
+    NoSharedGroup,
 
     /// No mutually supported cipher suite found.
     /// RFC 8446 §4.1.3: Server must select from client's offered suites.

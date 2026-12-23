@@ -228,7 +228,7 @@ test "HKDF-Extract - RFC 5869 parity" {
     const expected_prk_hex = "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5";
 
     // ztls extract
-    const ztls_prk = key_schedule.HkdfSha256.extract(&salt, &ikm);
+    const ztls_prk = key_schedule.extract(&salt, &ikm);
 
     try expectEqualHex(expected_prk_hex, &ztls_prk);
 }

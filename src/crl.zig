@@ -104,6 +104,48 @@ pub const CertificateList = struct {
     /// outlive the returned struct). The `revoked` array is allocated from
     /// `alloc` and must be released via `deinit`.
     pub fn parse(alloc: std.mem.Allocator, der: []const u8) !CertificateList {
+        const outline = try Outline.parse(der);
+        var revoked = std.ArrayList(RevokedCert).empty;
+        errdefer revoked.deinit(alloc);
+        var unsupported = false;
+        var entries: EntryIterator = .{ .dec = asn1.Decoder.init(outline.entries) };
+        while (try entries.next()) |entry| {
+            if (entry.unsupported) unsupported = true;
+            try revoked.append(alloc, entry.cert);
+        }
+        var out = outline.list;
+        if (unsupported) out.has_unhandled_critical_extension = true;
+        out.revoked = try revoked.toOwnedSlice(alloc);
+        return out;
+    }
+
+    /// Release the allocator-owned `revoked` array. Zero-copy slices into the
+    /// input DER are not freed (the caller owns the DER buffer).
+    pub fn deinit(self: *CertificateList, alloc: std.mem.Allocator) void {
+        alloc.free(self.revoked);
+    }
+
+    /// Returns true if `serial` (raw INTEGER content bytes) is listed as revoked.
+    /// Serials are compared after stripping ALL leading 0x00 DER sign/padding
+    /// bytes so that the caller's `cert.serial_number` and the CRL entry's serial
+    /// match regardless of non-minimal encodings (consistent with OCSP).
+    pub fn isRevoked(self: CertificateList, serial: []const u8) bool {
+        for (self.revoked) |r| {
+            if (sameSerial(r.serial, serial)) return true;
+        }
+        return false;
+    }
+};
+
+/// Everything in a CRL but its entries, which are left encoded. A CRL can have a
+/// hundred thousand of them, and most CRLs are of another issuer.
+const Outline = struct {
+    /// `revoked` is empty, and the flag for extensions leaves out the entries'.
+    list: CertificateList,
+    /// Content of revokedCertificates, for `EntryIterator`.
+    entries: []const u8,
+
+    fn parse(der: []const u8) !Outline {
         var top = asn1.Decoder.init(der);
         const cl_content = try top.readSequence(); // CertificateList content
 
@@ -161,8 +203,7 @@ pub const CertificateList = struct {
         // Remaining optional fields: nextUpdate Time, revokedCertificates
         // SEQUENCE, crlExtensions [0].
         var next_update_unix: ?i64 = null;
-        var revoked = std.ArrayList(RevokedCert).empty;
-        errdefer revoked.deinit(alloc);
+        var entries: []const u8 = &.{};
         var unsupported = false;
 
         // Each at most once and in this order. Anything else is an error: a
@@ -174,7 +215,7 @@ pub const CertificateList = struct {
         };
         if (next) |tlv| if (tlv.tag == 0x30) {
             // revokedCertificates ::= SEQUENCE OF SEQUENCE { serial, date, ... }
-            if (try parseRevoked(alloc, tlv.val, &revoked)) unsupported = true;
+            entries = tlv.val;
             next = try nextField(&t);
         };
         if (next) |tlv| if (tlv.tag == 0xA0) {
@@ -189,36 +230,18 @@ pub const CertificateList = struct {
         // the inner one is signed.
         if (!std.mem.eql(u8, inner_algo.val, sig.algo)) return error.SignatureAlgorithmMismatch;
 
-        return .{
+        return .{ .entries = entries, .list = .{
             .issuer_der = issuer_der,
             .this_update_unix = this_update_unix,
             .next_update_unix = next_update_unix,
-            .revoked = try revoked.toOwnedSlice(alloc),
+            .revoked = &.{},
             .tbs = tbs,
             .algo_oid = sig.algo_oid,
             .algo = sig.algo,
             .sig_der = sig.sig_der,
             .raw = der,
             .has_unhandled_critical_extension = unsupported,
-        };
-    }
-
-    /// Release the allocator-owned `revoked` array. Zero-copy slices into the
-    /// input DER are not freed (the caller owns the DER buffer).
-    pub fn deinit(self: *CertificateList, alloc: std.mem.Allocator) void {
-        alloc.free(self.revoked);
-    }
-
-    /// Returns true if `serial` (raw INTEGER content bytes) is listed as revoked.
-    /// Serials are compared after stripping ALL leading 0x00 DER sign/padding
-    /// bytes so that the caller's `cert.serial_number` and the CRL entry's serial
-    /// match regardless of non-minimal encodings (consistent with OCSP).
-    pub fn isRevoked(self: CertificateList, serial: []const u8) bool {
-        const want = normalizeSerial(serial);
-        for (self.revoked) |r| {
-            if (std.mem.eql(u8, normalizeSerial(r.serial), want)) return true;
-        }
-        return false;
+        } };
     }
 };
 
@@ -230,18 +253,22 @@ fn nextField(dec: *asn1.Decoder) !?Field {
     return .{ .tag = tlv.tag, .val = tlv.val };
 }
 
-/// Parse a `revokedCertificates` SEQUENCE OF content (`seq_content`) into
-/// `out`. Each entry is `SEQUENCE { userCertificate INTEGER, revocationDate
-/// Time, crlEntryExtensions OPTIONAL }`. Returns whether any entry has an
-/// unsupported extension.
-fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.ArrayList(RevokedCert)) !bool {
-    var unsupported = false;
-    var dec = asn1.Decoder.init(seq_content);
-    while (dec.off < dec.buf.len) {
-        const entry_tlv = try dec.readTLV();
+const Entry = struct {
+    cert: RevokedCert,
+    /// The entry has an extension that this module does not process.
+    unsupported: bool,
+};
+
+/// Reads the content of `revokedCertificates`. Each entry is `SEQUENCE {
+/// userCertificate INTEGER, revocationDate Time, crlEntryExtensions OPTIONAL }`.
+const EntryIterator = struct {
+    dec: asn1.Decoder,
+
+    fn next(self: *EntryIterator) !?Entry {
+        if (self.dec.off >= self.dec.buf.len) return null;
+        const entry_tlv = try self.dec.readTLV();
         if (asn1.tagNumber(entry_tlv.tag) != 16 or !asn1.isConstructed(entry_tlv.tag))
             return CrlError.UnexpectedTag;
-
         var e = asn1.Decoder.init(entry_tlv.val);
 
         // userCertificate INTEGER — capture content bytes (zero-copy serial).
@@ -254,12 +281,12 @@ fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.Arr
         if (!isTimeTag(date_tlv.tag)) return CrlError.UnexpectedTag;
         const rev_date = x509.parseDerTime(date_tlv.val) catch return CrlError.Malformed;
 
-        // crlEntryExtensions OPTIONAL.
-        if (e.off < e.buf.len and try hasUnsupportedExtension(try e.readSequence())) unsupported = true;
-        try out.append(alloc, .{ .serial = serial_tlv.val, .revocation_date_unix = rev_date });
+        return .{
+            .cert = .{ .serial = serial_tlv.val, .revocation_date_unix = rev_date },
+            .unsupported = e.off < e.buf.len and try hasUnsupportedExtension(try e.readSequence()),
+        };
     }
-    return unsupported;
-}
+};
 
 /// Extensions that limit what a CRL or entry covers: deltaCRLIndicator,
 /// issuingDistributionPoint and certificateIssuer (RFC 5280 §5.2.4, §5.2.5,
@@ -294,6 +321,10 @@ fn normalizeSerial(s: []const u8) []const u8 {
     var i: usize = 0;
     while (i + 1 < s.len and s[i] == 0x00) i += 1;
     return s[i..];
+}
+
+fn sameSerial(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, normalizeSerial(a), normalizeSerial(b));
 }
 
 /// True if `tag` is a DER Time: UTCTime (0x17) or GeneralizedTime (0x18).
@@ -364,6 +395,18 @@ pub fn checkRevocation(
     issuer: *const x509.Certificate,
     now_unix: i64,
 ) CheckError!RevocationStatus {
+    try checkUsable(alloc, cert, cl, issuer, now_unix);
+    return if (cl.isRevoked(cert.serial_number)) .revoked else .good;
+}
+
+/// Steps 1 to 3 of `checkRevocation`: whether `cl` may decide about `cert`.
+fn checkUsable(
+    alloc: std.mem.Allocator,
+    cert: *const x509.Certificate,
+    cl: *const CertificateList,
+    issuer: *const x509.Certificate,
+    now_unix: i64,
+) CheckError!void {
     // RFC 5280 §6.3.3: the CRL applies only when its issuer Name matches the
     // certificate's issuer Name. Bind first, fail closed (CWE-441/CWE-863).
     if (!x509.namesMatch(cl.issuer_der, cert.issuer_der)) return CheckError.CrlIssuerMismatch;
@@ -384,8 +427,6 @@ pub fn checkRevocation(
         // an unbounded-age list.
         return CheckError.CrlStale;
     }
-
-    return if (cl.isRevoked(cert.serial_number)) .revoked else .good;
 }
 
 /// Errors of `requireNotRevoked`. Every one means: do not trust the certificate.
@@ -406,15 +447,17 @@ pub const RequireError = CheckError || error{
 /// validated certificates, `crls_der` the DER CRLs the application configured.
 /// Calling this means that a CRL is required, so an empty `crls_der` fails.
 ///
-///   - A CRL from another issuer is skipped.
+///   - A CRL from another issuer is skipped without reading its entries.
 ///   - `CertificateRevoked` if any usable CRL lists the leaf.
 ///   - An unusable CRL (expired, badly signed, unsupported) is tolerated only
 ///     if another CRL shows the leaf to be good; otherwise its error is
 ///     returned.
-///   - A CRL that does not parse always fails: its issuer is unknown, so it
-///     might have been the one that lists the leaf.
+///   - A CRL that does not parse always fails, because it might have been the
+///     one that lists the leaf. Only malformed entries in a CRL from another
+///     issuer go unnoticed.
 ///
-/// Every call parses the CRLs and verifies the signatures of those that apply.
+/// Every call reads the CRLs that apply and verifies their signatures. No list
+/// of the entries is built.
 pub fn requireNotRevoked(
     alloc: std.mem.Allocator,
     leaf: *const x509.Certificate,
@@ -426,19 +469,22 @@ pub fn requireNotRevoked(
     var good = false;
     var failure: RequireError = error.NoApplicableCrl;
     for (crls_der) |der| {
-        var cl = CertificateList.parse(alloc, der) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.CrlMalformed,
-        };
-        defer cl.deinit(alloc);
-        const status = checkRevocation(alloc, leaf, &cl, ca, now_unix) catch |err| {
-            if (err != error.CrlIssuerMismatch) failure = err;
+        const outline = Outline.parse(der) catch return error.CrlMalformed;
+        var cl = outline.list;
+        if (!x509.namesMatch(cl.issuer_der, leaf.issuer_der)) continue;
+
+        var listed = false;
+        var entries: EntryIterator = .{ .dec = asn1.Decoder.init(outline.entries) };
+        while (entries.next() catch return error.CrlMalformed) |entry| {
+            if (entry.unsupported) cl.has_unhandled_critical_extension = true;
+            if (sameSerial(entry.cert.serial, leaf.serial_number)) listed = true;
+        }
+        checkUsable(alloc, leaf, &cl, ca, now_unix) catch |err| {
+            failure = err;
             continue;
         };
-        switch (status) {
-            .revoked => return error.CertificateRevoked,
-            .good => good = true,
-        }
+        if (listed) return error.CertificateRevoked;
+        good = true;
     }
     if (!good) return failure;
 }
@@ -655,4 +701,25 @@ test "requireNotRevoked: a revoking CRL is not skipped for its name encoding" {
         &.{ test_certs.rv_crl_good, test_certs.rv_crl_recoded_revoked },
         hs_now,
     ));
+}
+
+test "requireNotRevoked: another issuer's CRL is skipped before its entries are read" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, test_certs.crl_hs_ca);
+    defer ca.deinit(a);
+    // An entry whose serial is a BOOLEAN. It matters only from the leaf's CA.
+    var foreign = test_certs.crl_with_revoked.*;
+    foreign[std.mem.indexOf(u8, &foreign, &.{ 0x02, 0x02, 0x10, 0x00 }).?] = 0x01;
+    var own = test_certs.crl_hs_revoked.*;
+    own[std.mem.indexOf(u8, &own, &.{ 0x02, 0x02, 0x10, 0x00 }).?] = 0x01;
+
+    try requireNotRevoked(a, &leaf, &ca, &.{ &foreign, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CrlMalformed, requireNotRevoked(a, &leaf, &ca, &.{&own}, hs_now));
+
+    // No list of entries is built, so nothing needs memory.
+    const none = testing.failing_allocator;
+    try requireNotRevoked(none, &leaf, &ca, &.{ test_certs.crl_with_revoked, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CertificateRevoked, requireNotRevoked(none, &leaf, &ca, &.{test_certs.crl_hs_revoked}, hs_now));
 }

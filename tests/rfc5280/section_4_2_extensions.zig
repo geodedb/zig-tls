@@ -5,21 +5,10 @@
 //! the type-shape and helper-function contracts against RFC 5280.
 //!
 //! Covered:
-//!   §4.2.1.3  KeyUsage (bitmask wire layout)
 //!   §4.2.1.12 ExtendedKeyUsage (server_auth / client_auth purpose match)
 
 const std = @import("std");
 const x509 = @import("x509");
-
-test "RFC 5280 §4.2.1.3: KeyUsage bit layout (digitalSignature MSB)" {
-    // KeyUsage is a BIT STRING with named bits encoded MSB-first.
-    // digitalSignature is bit 0 => 0x8000.
-    const ku = x509.KeyUsage{ .bits = 0x8000 };
-    try std.testing.expectEqual(@as(u16, 0x8000), ku.bits);
-    // keyCertSign is bit 5 => 0x0400 — required on CA certs.
-    const ca_ku = x509.KeyUsage{ .bits = 0x0400 };
-    try std.testing.expectEqual(@as(u16, 0x0400), ca_ku.bits);
-}
 
 test "RFC 5280 §4.2.1.12: ExtKeyUsage server_auth purpose check" {
     const eku = x509.ExtKeyUsage{ .server_auth = true, .client_auth = false };

@@ -239,26 +239,6 @@ test "TLS 1.3 server rejects SHA-384 PSK binder trailing mismatch" {
 }
 
 // ============================================================================
-// QUIC Integration Tests
-// ============================================================================
-
-test "TLS 1.3 encryption levels match QUIC requirements" {
-    // RFC 9001 §4.1.4 - QUIC uses TLS encryption levels for packet protection
-
-    const levels = [_]tls13.EncryptionLevel{
-        .Initial,
-        .Handshake,
-        .Application,
-    };
-
-    // Verify all required levels are defined
-    for (levels) |level| {
-        const level_int = @intFromEnum(level);
-        try testing.expect(level_int >= 0);
-    }
-}
-
-// ============================================================================
 // PSK Configuration Validation Tests
 // ============================================================================
 

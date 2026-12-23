@@ -239,7 +239,7 @@ test "RFC 9001 Appendix A.1 - QUIC v1 initial salt constant" {
 }
 
 test "RFC 9369 Appendix A.1 - QUIC v2 initial salt constant" {
-    // RFC 9369 §A.1: QUIC v2 initial salt
+    // RFC 9369 §3.3.1: QUIC v2 initial salt
     // Value: 0dede3def700a6db819381be6e269dcbf9bd2ed9
     const expected: [20]u8 = .{
         0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93,

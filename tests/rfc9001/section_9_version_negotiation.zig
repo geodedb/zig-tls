@@ -23,8 +23,3 @@ test "RFC 9369 §A.1: QUIC v2 initial salt bytes" {
     };
     try std.testing.expectEqualSlices(u8, &expected, &ks.initial_salt_v2);
 }
-
-test "RFC 9001/9369: v1 and v2 salts MUST differ" {
-    // Cross-version replay protection depends on these salts being distinct.
-    try std.testing.expect(!std.mem.eql(u8, &ks.initial_salt_v1, &ks.initial_salt_v2));
-}

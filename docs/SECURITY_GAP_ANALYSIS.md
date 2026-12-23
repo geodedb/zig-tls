@@ -54,6 +54,27 @@ SEC-093/094/095/096/097 → **SEC-098/099/100/101/102**. The cross-ref rows use
 | SEC-103 | **6** | Low | — (cross-ref only; canonical [GAP-0143](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/x509.zig` Certificate-entry parser | **Cross-ref pointer row.** Certificate-entry duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0143** per the SEC-082/GAP-0135 precedent (see GAP_ANALYSIS.md Phase 22 follow-up). Owned by gap-sync. | **Closed** (GAP-0143, 2026-05-02, commit `b2e58ac`; `src/tls13/messages/certificate.zig:217-234`) |
 | SEC-104 | **12** | Medium | — (cross-ref only; canonical [GAP-0144](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/tls13/context/hello_retry.zig` HRR parser | **Cross-ref pointer row.** HelloRetryRequest duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0144** per the SEC-082/GAP-0135 precedent. Owned by gap-sync. | **Closed** 2026-04-27 — canonical GAP-0144 closed (see `docs/GAP_ANALYSIS.md`). HRR parser at `src/tls13/context/hello_retry.zig:106-117` now rejects duplicates with `HandshakeError.DuplicateExtension`; regression at `tests/security/gap0144_hrr_dup_ext.zig` (3 cases). |
 
+### Certificate review (2026-12-23)
+
+| SEC-ID | Severity | File | Description | Status |
+|--------|----------|------|-------------|--------|
+| SEC-105 | High | `src/tls13/context/cert_handlers.zig` | Certificates in `Config.trusted_ca_der` were recognised by their key alone. The holder of a listed sub-CA's key could sign itself under another name and escape name constraints, path length, EKU and validity, for servers and mTLS clients. RFC 5280 §6.1.1(d). CWE-295. | **Closed** 2026-12-23 — the path must end in a listed certificate, byte for byte. |
+| SEC-106 | Low | `src/x509.zig` | A dNSName with a trailing dot escaped name constraints, and a server name with one never matched. CWE-295. | **Closed** 2026-12-23 |
+| SEC-107 | Low | `src/x509.zig` | An IPv4-mapped IPv6 address escaped IPv4 name constraints. CWE-295. | **Closed** 2026-12-23 |
+| SEC-108 | Low | `src/asn1.zig` | Unused bits of a BIT STRING counted as granted key usages. X.690 §11.2.1. CWE-1286. | **Closed** 2026-12-23 |
+| SEC-109 | Low | `src/x509.zig` (`setTrustStore`) | The trust store callback sees only a key, so SEC-105 applies if it trusts the key of a constrained root or a sub-CA. | **Acceptable Risk** 2026-12-23 — the callback is for keys of unconstrained roots, which have no limits to escape; `Config.trusted_ca_der` covers everything else. Documented at `setTrustStore`. |
+| SEC-110 | Medium | `src/sig.zig`, `src/x509_pss.zig` | The standard build verified signatures by 1024-bit RSA keys on certificates, CRLs, OCSP responses and SCTs, and in CertificateVerify. NIST SP 800-131A. CWE-326. | **Closed** 2026-12-23 — 2048 to 4096 bits on every RSA path in both builds. |
+| SEC-111 | Low | `src/tls13/context.zig`, `src/tls13/context/cert_handlers.zig` | An empty `Config.trusted_ca_der` meant the process-wide trust store, for servers and mTLS clients. CWE-636. | **Closed** 2026-12-23 — it trusts nothing. |
+| SEC-112 | Low | `src/record/aead.zig` | A wiped `AeadCipher` sealed and opened with an all-zero key, and one past its integrity limit went on working. The documentation said that `seal()` counts sequence numbers. RFC 8446 §5.5, RFC 9001 §6.6. CWE-324. | **Closed** 2026-12-23 — both fail with `AeadLimitExceeded`. |
+| SEC-113 | Low | `src/record/plaintext.zig` | The record helpers accepted oversized records and protected `change_cipher_spec` and heartbeat records, and refused 2^14 bytes of content and unknown legacy versions. The library does not use them itself. RFC 8446 §5. CWE-20. | **Closed** 2026-12-23 |
+| SEC-160 | Medium | `src/x509.zig` | The budget for name constraints counted comparisons, not bytes. In one flight of 64 KB, long names and thousands of constraints cost an unauthenticated peer's victim 0.1 to 0.3 s. Regression against v0.1.31. RFC 5280 §4.2.1.10. CWE-407. | **Closed** 2026-12-23 — the budget counts bytes; a dNSName over 253 bytes is refused, and names over 4096 bytes match only byte for byte. |
+| SEC-161 | Low | `src/tls13/context/cert_handlers.zig`, `src/tls13/context.zig` | A server could make a client check about 1,000 SCT signatures in one flight, before CertificateVerify. CWE-770. | **Closed** 2026-12-23 — at most 16 checks, and CertificateVerify comes before OCSP, CRLs and SCTs. |
+| SEC-162 | Low | `src/x509.zig` | Chain signatures were checked from the leaf up, so a forged chain cost one check per certificate. CWE-407. | **Closed** 2026-12-23 — from the trust anchor down, and none for an untrusted anchor. |
+| SEC-163 | Low | `src/x509.zig` | Out of memory during a signature check counted as a bad signature. It failed closed, but hid the cause. CWE-755. | **Closed** 2026-12-23 — the check needs no memory from the allocator. |
+| SEC-170 | Low | `src/tls13/context/cert_handlers.zig`, `src/ocsp.zig` | Out of memory dropped a trust anchor, or counted as a bad OCSP response or SCT list. It failed closed, but hid the cause. CWE-755. | **Closed** 2026-12-23 — `OutOfMemory` is passed on. |
+| SEC-171 | Low | `src/quic_transport_params.zig` | A peer could allow more than 2^60 streams, which no stream ID can express. RFC 9000 §4.6, §18.2. CWE-1284. | **Closed** 2026-12-23 — refused when encoding and decoding. |
+| SEC-172 | Info | `src/tls13/messages/client_hello_handlers.zig` | The parser accepted bytes after the binders inside `pre_shared_key`. The handshake failed only at the binder. RFC 8446 §4.2.11. CWE-1286. | **Closed** 2026-12-23 — refused while parsing. |
+
 ### SEC-079 / SEC-080 bundled rollups
 
 The Phase 22 follow-up sweep merges two previously-separated NEW findings into
@@ -162,7 +183,7 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 | SEC-080 | **9** | Medium | [#297](https://gitlab.com/devnw/zig/tls/-/issues/297) | no | confirmed | `src/quic_transport_params.zig:670-680` + `:284` | QUIC preferred_address TP accepts duplicate + leaks connection_id (SEC-068 regression class). **+ SEC-NEW-B rolled in** (Phase 22 sweep, comment 3291194289): `stateless_reset_token` shares same gap; `preferred_address` inner `connection_id` leaks on overwrite; port-zero validation missing in `PreferredAddress.decode`. Bundled MR. CWE-401/693. | **Closed** 2026-04-27 (Phase 22 sweep, bundled MR) — `TransportParameters.decode` at `src/quic_transport_params.zig:680-697` now matches the SEC-068 pattern (`if (params.X != null) return error.InvalidParameter`) for both `stateless_reset_token` and `preferred_address`. Because the second `preferred_address` is rejected before `PreferredAddress.decode` runs, the inner `connection_id` over-allocation is eliminated by construction (CWE-401 SEC-NEW-B subfinding closed). `PreferredAddress.decode` at `src/quic_transport_params.zig:307-319` now also rejects an all-zero IPv4+IPv6 endpoint pair per RFC 9000 §9.6 / §18.2. Three new in-file regressions cover dup-token, dup-preferred-address (leak guard via `std.testing.allocator`), and the port-zero corpus, plus a `validateClientRole` regression that pins the role-decoupled contract. |
 | SEC-081 | **9** | Medium | [#298](https://gitlab.com/devnw/zig/tls/-/issues/298) | no | confirmed | `src/tls13/context.zig` (9 sites) | getrandom hardwired to `std.os.linux` — portability + correctness. Subsumed by SEC-074 fix. | Closed 2026-04-21 — subsumed by SEC-074 via cross-platform std.Io entropy source |
 | SEC-082 | **6** | Low | [#299](https://gitlab.com/devnw/zig/tls/-/issues/299) | no | confirmed | `src/tls13/context/key_update.zig:118-129` | KeyUpdate count unbounded (RFC 8446 §5.5 SHOULD). Same as GAP-0135. CWE-400. | **Closed** 2026-04-27 — cross-ref logic refined. |
-| SEC-083 | **6** | Low | [#300](https://gitlab.com/devnw/zig/tls/-/issues/300) | no | confirmed | `tests/fuzz/corpus/` | Fuzz corpora missing for 7 attacker-reachable parsers (ServerHello, EE, Certificate, CertificateVerify, OCSP, SCT, X.509). Test-gap. | **Open** |
+| SEC-083 | **6** | Low | [#300](https://gitlab.com/devnw/zig/tls/-/issues/300) | no | confirmed | `tests/fuzz/corpus/` | Fuzz corpora missing for 7 attacker-reachable parsers (ServerHello, EE, Certificate, CertificateVerify, OCSP, SCT, X.509). Test-gap. | **Open**, narrowed 2026-12-23: every parser listed has seeds, replayed by `tests/fuzz/parser_replay.zig` in `zig build test`. Nine `overflow_*` seeds are not replayed yet, although 0.1.32 fixed the overflows they reach |
 | SEC-084 | **3** | Info | [#301](https://gitlab.com/devnw/zig/tls/-/issues/301) | no | confirmed | `tests/sig_unit_tests.zig:146-149` + `tests/x509_unit_tests.zig:533-543` | 2 unit tests skipped unconditionally mask security-relevant coverage. Duplicate-frame of QUAL-364. | Closed 2026-04-27 (Phase 22, commit 23df917) — **subsumed by QUAL-374**. Both unit tests now run real coverage (RSA SPKI wrong-OID rejection + Ed25519 self-signed `validateChain`). |
 
 **Confidentiality policy note:** confidential issues describe class-level evidence only in this public doc; full exploit details live in the GitLab confidential issues.
@@ -278,11 +299,11 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 | Risk Level | Open | Closed | Won't Do | Acceptable Risk | Total |
 |-----------|------|--------|----------|-----------------|-------|
 | Critical  | 0    | 0      | 0        | 0               | 0     |
-| High      | 0    | 12     | 0        | 0               | 12    |
-| Medium    | 0    | 27     | 0        | 0               | 27    |
-| Low       | 1    | 31     | 4        | 0               | 36    |
-| Info      | 0    | 5      | 2        | 3               | 10    |
-| **Total** | **1** | **75** | **6**   | **3**           | **85** |
+| High      | 0    | 13     | 0        | 0               | 13    |
+| Medium    | 0    | 29     | 0        | 0               | 29    |
+| Low       | 1    | 42     | 4        | 1               | 48    |
+| Info      | 0    | 6      | 2        | 3               | 11    |
+| **Total** | **1** | **90** | **6**   | **4**           | **101** |
 
 *Counts reflect Cycle 8 / Phase 22 follow-up sweep (2026-04-27):* **+5 SEC issues filed** (SEC-098 Medium, SEC-099 Medium [confidential, PoC-confirmed], SEC-100 Low, SEC-101 Low, SEC-102 Info → GitLab #334, #340, #345, #347, #349); **+2 cross-ref pointer rows** (SEC-103 → GAP-0143 Low, SEC-104 → GAP-0144 Medium; canonical = GAP-* per SEC-082/GAP-0135 precedent — counted as Open but no separate GitLab issue). Phase 22 prior: +2 Closed in same cycle (SEC-088, SEC-092). Cycle 7 / Phase 20 prior: +1 Closed (SEC-065 / SEC-085 — Config.persistent_anti_replay_store wired into 0-RTT accept path with fail-closed semantics). Cycle 6 / Phase 19 prior: +8 Closed (SEC-066, SEC-067, SEC-068, SEC-069, SEC-070, SEC-071, SEC-072, SEC-073).
 
@@ -294,7 +315,7 @@ the entries in this ledger.
 
 **Open breakdown (2026-12-22):**
 
-- **Low (1):** SEC-083 (#300, fuzz corpora).
+- **Low (1):** SEC-083 (#300, fuzz corpora): nine seeds are still not replayed.
 - **Info (0).**
 
 **Note on cross-ref rows:** SEC-103 / SEC-104 are ledger-only pointer rows
@@ -302,7 +323,7 @@ the entries in this ledger.
 "Same as GAP-0135"). Canonical issues are GAP-0143 / GAP-0144 in the
 gap-sync ledger.
 
-**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Open in this ledger on 2026-12-22: 3 Low, 1 Info.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
+**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Open in this ledger on 2026-12-23: 1 Low.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
 
 **Phase 11** added 5 new findings (SEC-057 through SEC-061) plus 3 info-only notes (NEW-SEC-04, NEW-SEC-05, NEW-SEC-08). As of 2026-04-18, 4 of the 5 new findings (SEC-057, SEC-058, SEC-059, SEC-060) are closed by in-branch remediation; SEC-061 remains open under its 180-day SLA.
 

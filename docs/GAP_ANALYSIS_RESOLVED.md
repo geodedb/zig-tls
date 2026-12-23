@@ -5,6 +5,222 @@
 
 ---
 
+## Ledger check (2026-12-23)
+
+### PERF-214: parseCertSignature fallback re-walks full DER [CLOSED]
+
+- **Issue:** [#169](https://gitlab.com/devnw/zig/tls/-/issues/169)
+- **Category:** Performance
+- **Resolution:** `parseCert` fails if it cannot read the signature, so the fields are always
+  set and the fallback is gone.
+- **Evidence:** 62d5e9f; `src/x509.zig` (`parseCert`, `validateSignatureChain`)
+- **Resolved date:** 2026-12-22
+
+### PERF-242: Extra copy of the key in AeadCipher.init [CLOSED]
+
+- **Issue:** [#287](https://gitlab.com/devnw/zig/tls/-/issues/287)
+- **Category:** Performance
+- **Resolution:** `AeadCipher.initInPlace` writes the key straight into its destination. `init`
+  builds on it and still returns the cipher by copy. The time saved was not measured.
+- **Evidence:** 480dfec; `src/record/aead.zig`, test "initInPlace leaves no copy of the key on
+  the stack"
+- **Resolved date:** 2026-12-22
+
+### QUAL-333: CHANGELOG without the removal of Engine [CLOSED]
+
+- **Issue:** [#204](https://gitlab.com/devnw/zig/tls/-/work_items/204)
+- **Category:** Docs
+- **Resolution:** `CHANGELOG.md` names the removal under 0.1.2, the first tag without `Engine`.
+  The parallel and anti-replay changes were already there.
+- **Evidence:** 4ae8ac7; `CHANGELOG.md`
+- **Resolved date:** 2026-12-23
+
+### QUAL-378: Deep nesting in parseExtNameConstraints [CLOSED]
+
+- **Issue:** [#344](https://gitlab.com/devnw/zig/tls/-/work_items/344)
+- **Category:** Readability
+- **Resolution:** The function now only maps errors. `parseNameConstraints` does the work with
+  early returns, at most four levels deep instead of six.
+- **Evidence:** `src/x509.zig`
+- **Resolved date:** 2026-12-23
+
+---
+
+## Certificate review (2026-12-23)
+
+### SEC-105: Trust anchors recognised by their key alone [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** With `Config.trusted_ca_der` the path must end in a listed certificate, byte
+  for byte. The trust store callback still sees only a key (SEC-109, accepted).
+- **Evidence:** `src/tls13/context/cert_handlers.zig` (`validateWithAnchors`) and its tests
+- **Resolved date:** 2026-12-23
+
+### SEC-106, SEC-107: Names that escaped name constraints [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** Constraints ignore trailing dots, and an IPv4-mapped IPv6 address must also be
+  allowed as IPv4. A server name may end in a dot; a certificate name with one matches nothing.
+- **Evidence:** `src/x509.zig`; tests in `tests/rfc5280/name_constraints.zig` and
+  `tests/rfc5280/subject_alt_name.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-108: Unused bits read as key usages [CLOSED]
+
+- **Category:** Security / Input Validation
+- **Resolution:** `asn1.Decoder.readBitString` refuses unused bits that are not zero.
+- **Evidence:** `src/asn1.zig`; test in `tests/rfc5280/malformed_extensions.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-110: Signatures by 1024-bit RSA keys [CLOSED]
+
+- **Category:** Security / Cryptography
+- **Resolution:** `sig.rsaKeySizeAccepted` requires 2048 to 4096 bits on every RSA path in both
+  builds. The FIPS build also requires exponents from 65537 and accepts lengths between 2048,
+  3072 and 4096 bits, which the standard build cannot verify.
+- **Evidence:** `src/sig.zig`, `src/x509.zig`; tests in `tests/x509_unit_tests.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-111: An empty anchor list meant the global trust store [CLOSED]
+
+- **Category:** Security / Certificate validation
+- **Resolution:** Only a null `Config.trusted_ca_der` uses the trust store.
+- **Evidence:** `src/tls13/context/cert_handlers.zig`; tests in `tests/client_chain_tests.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-112, SEC-113: Exhausted keys and record limits [CLOSED]
+
+- **Category:** Security / Record protocol
+- **Resolution:** A wiped cipher, or one past its integrity limit, neither seals nor opens. The
+  record helpers apply the size and type limits of RFC 8446 §5.
+- **Evidence:** `src/record/aead.zig`, `src/record/plaintext.zig`; tests in
+  `tests/rfc8446/section_5_record_protocol.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-160: Name constraint work was not limited by length [CLOSED]
+
+- **Category:** Security / Denial of service
+- **Resolution:** Every comparison takes its length from the budget
+  (`max_name_constraint_work`), for all name forms.
+- **Evidence:** `src/x509.zig`; tests in `tests/rfc5280/name_constraints.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-161, SEC-162, SEC-163: Signature checks for an unproven peer [CLOSED]
+
+- **Category:** Security / Denial of service
+- **Resolution:** At most 16 SCT checks per handshake; CertificateVerify before OCSP, CRLs and
+  SCTs; chain signatures from the trust anchor down. Signature checks need no memory from the
+  allocator.
+- **Evidence:** `src/tls13/context/cert_handlers.zig`, `src/tls13/context.zig`, `src/x509.zig`;
+  tests in `tests/security/sct_handshake.zig`, `tests/security/crl_handshake.zig`,
+  `tests/rfc5280/name_chaining.zig`, `tests/x509_unit_tests.zig`
+- **Resolved date:** 2026-12-23
+
+### QUAL-398: Tests that could not fail [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** 170 tests in files that import the library compared their own constants, the
+  standard library or lengths fixed by a type, or only checked that two results differ. Rewritten where the rule had no other test,
+  deleted where it had or where the library does not do what they described. New known answers:
+  Finished, PSK binders, traffic secret update, QUIC v2 keys, RFC 9001 Appendix A.5.
+- **Evidence:** `tests/rfc8446/`, `tests/rfc9001/`, `tests/ocsp_unit_tests.zig`; changed rows and
+  notes in `docs/RFC_COVERAGE.md`
+- **Resolved date:** 2026-12-23
+
+### QUAL-399: No test of a chain under a long RSA key [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** Chains under RSA CAs of 3072 and 4096 bits, signed with PKCS#1 v1.5 and PSS.
+- **Evidence:** `tests/rfc5280/rsa_issuer_sizes.zig`
+- **Resolved date:** 2026-12-23
+
+### QUAL-400: Downgrade refusal and keyUsage of a chain without a test [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** A client `Context` gets a ServerHello with each downgrade sentinel and answers
+  with `illegal_parameter`. Chains whose leaf lacks digitalSignature, or whose intermediate or
+  root lacks keyCertSign, end in `KuNotAllowed`. No defect was found.
+- **Evidence:** `tests/rfc8446/section_4_1_3_server_hello.zig`,
+  `tests/rfc5280/path_restrictions.zig`
+- **Resolved date:** 2026-12-23
+
+---
+
+## Third handshake review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-140 | Nothing said that a ticket must be used only for the server name it came from, though a resumed handshake checks no certificate | Security, Medium (documentation) | `docs/API.md` "Ticket PSK", `on_session_ticket`, `Config.resumption_psk`; also what a server stores for mTLS clients | - |
+| SEC-141 | An alert after the first one replaced `sentAlert` and was queued as well | Bug, Low | The first alert is final | `tests/security/protocol_rules.zig` |
+| SEC-142 | The Redis example of an anti-replay store accepted replays after a restart of Redis or a missed answer | Security, Low (documentation) | A script keeps the start of the refusal period in Redis for all servers | - |
+| SEC-143 | Alerts queued at a level without a key, or whose key the peer had left behind | Bug, Low | Queued at the level this side sends at; one case is open, see below | `tests/security/connection_close.zig` |
+| SEC-144 | A server refused a valid PSK if signature_algorithms was missing or had no overlap | Bug, Medium | Checked only if the server has to sign (RFC 8446 §9.2) | `tests/security/extension_rules.zig` |
+| SEC-145 | QUIC transport parameters accepted over TLS records | Bug, Medium | `UnsolicitedExtension` (RFC 9001 §8.2) | `tests/security/extension_rules.zig` |
+| SEC-146 | A client ignored extensions it had not asked for | Bug, Medium | `UnsolicitedExtension` or `ForbiddenExtension` (RFC 8446 §4.2) | `tests/security/extension_rules.zig` |
+| SEC-147 | A client did not check the server's transport parameters | Bug, Low | `InvalidTransportParameters`; the connection IDs are for the QUIC stack | `tests/security/extension_rules.zig` |
+| SEC-148 | A server certificate without its key failed with `UnexpectedMessage` | Bug, Low | `MismatchedCertificateAndKey` | `tests/security/extension_rules.zig` |
+| SEC-149 | Out of memory reported as an invalid certificate | Bug, Low | `OutOfMemory` | `tests/security/extension_rules.zig` |
+
+Still open:
+
+- In `.tls` mode a client that a server refuses between the two Finished messages
+  cannot read the alert (SEC-143). The server gets its Application key only with
+  the client's Finished.
+
+The rest of SEC-149 is closed by SEC-163 (signature checks) and SEC-170.
+
+## Fourth review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-170 | A failed allocation dropped a trust anchor, or counted as a bad OCSP response or SCT list. It failed closed | Bug, Low | `OutOfMemory` | `tests/client_chain_tests.zig`, `tests/security/sct_handshake.zig`, `tests/ocsp_unit_tests.zig` |
+| SEC-171 | Transport parameters could allow more than 2^60 streams | Bug, Low | `InvalidParameter`, in a handshake `InvalidTransportParameters` (RFC 9000 §18.2) | `src/quic_transport_params.zig`, `tests/security/extension_rules.zig` |
+| SEC-172 | Bytes after the binders inside `pre_shared_key` were accepted by the parser and failed only at the binder | Hardening, Info | `TooShort`, alert `decode_error` (RFC 8446 §4.2.11) | `tests/security/sec098_psk_cardinality.zig` |
+| PERF-265 | A server copied every PSK identity and binder of a ClientHello, up to 0.7 MB, though it uses 16 | Performance, P3 | Both lists are checked to the end, 16 entries are kept | `tests/security/sec098_psk_cardinality.zig`, `tests/security/protocol_rules.zig` |
+| PERF-266 | A name of a form without a constraint cost nothing in the budget for name constraints | Performance, P3 | 16 for every name | `tests/rfc5280/name_constraints.zig` |
+| QUAL-396 | Documentation said that the root may always be left out, though `x509.setTrustStore` needs it; also wrong statements about cipher suites, QUIC keys and the ClientHello builder | Documentation, Medium | Corrected | `tests/client_chain_tests.zig` |
+| QUAL-397 | Two tests for RFC 9001 §5.3 did not call the library | Tests, Low | Replaced by the known answers of Appendix A.5; packet protection belongs to the transport | `tests/rfc9001/section_5_packet_protection.zig` |
+
+## Own certificates that cannot sign (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-130 | With an ML-DSA certificate of its own, an endpoint chose the first shared signature scheme and failed when signing | Bug, Medium | No scheme for a key the build cannot sign with: a client sends an empty Certificate (RFC 8446 §4.4.2.3), a server fails with `NoSignatureScheme` | `tests/security/signature_choice.zig` |
+| SEC-131 | The same with P-384 and RSA certificates in the standard build | Bug, Medium | As SEC-130. `Context.init` accepts such a certificate, because a client may never be asked for it and a server can still resume | `tests/security/signature_choice.zig` |
+
+## Second handshake review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-120 | 0-RTT refused by a starting or full `AntiReplayStore` could be accepted from a copy later, after the client had sent the data again | Security, Low | The store records what it refuses; without room for that it refuses all 0-RTT for another `replay_period_ms` | `tests/security/early_data_rules.zig` |
+| SEC-121 | The resumption master secret was never derived, so applications could not compute the PSK of a ticket | Security, Medium | `Context.resumptionPsk` (RFC 8446 §4.6.1) | `tests/security/ticket_psk.zig` |
+| SEC-122 | HelloRetryRequest for a group the client does not list | Bug, Low | `NoSharedGroup`, alert handshake_failure (§4.1.1) | `tests/security/negotiation_rules.zig` |
+| SEC-123 | Unauthenticated peers could write to a server's log above debug level | Security, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
+| SEC-124 | Alerts queued as CRYPTO data in `.quic` mode | Bug, Low | Not queued (RFC 9001 §4.8); `Context.sentAlert` | `tests/security/protocol_rules.zig` |
+| GAP-0146 | An external PSK followed the hash of the first cipher suite | Bug, Low | `Config.external_psk_hash`, default SHA-256 (RFC 8446 §4.2.11) | `tests/security/external_psk.zig` |
+
+Still open: a ClientHello whose ticket age is more than 10 seconds ahead of the
+server's clock is refused 0-RTT without being recorded, and a copy passes the check
+once the ages match. Only a client with a wrong clock sends one. The store cannot
+help, since that may be days later.
+
+## Handshake review fixes (2026-12-23)
+
+| Finding | Category | Resolution | Tests |
+|---------|----------|------------|-------|
+| Transport parameters used after a callback freed them | Security, Medium | The slice is taken after `on_handshake_metadata` returns; every other callback was checked for borrowed memory | `tests/security/callback_lifetimes.zig` |
+| Shared anti-replay window forgets recorded hellos | Security, Medium | `AntiReplayStore` refuses 0-RTT when it would have to drop an entry younger than `replay_period_ms`, and for that long after it starts | `tests/security/early_data_rules.zig` |
+| Client transcript fixed to the hash of the first suite | Bug, Medium | The server's choice decides. The PSK hash follows from the ticket, and a PSK is dropped after a HelloRetryRequest for another hash or refused with such a suite | `tests/security/resumption_hash.zig` |
+| ALPN not enforced over QUIC | Security | `AlpnNegotiationFailed` on both sides if only one uses ALPN (RFC 9001 §8.1) | `tests/security/negotiation_rules.zig` |
+| Honest clients refused | Bug | No ALPN in `.tls` mode, a ticket of another hash and an empty key_share list are now handled | `tests/security/negotiation_rules.zig`, `resumption_hash.zig` |
+| Handshake secret kept after the handshake | Security, Low | Wiped once the resumption master secret, its last use, is derived | `tests/security/secret_wipe.zig` |
+| Repeated transport parameters and trailing bytes accepted | Security, Low | `TransportParameters.decode` returns `InvalidParameter`. Repeated unknown parameters are still ignored | `tests/security/sec068_tp_dup_cid.zig` |
+| KeyUpdate before our Finished | Bug, Low | `sendKeyUpdate` requires `handshakeComplete`; an answer the peer is owed waits for it | `tests/security/callback_lifetimes.zig` |
+| ClientHello logged as an error | Bug, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
+| Unbounded number of ALPN names | Security, Low | At most 64 names are kept, later ones count as unknown | `tests/security/negotiation_rules.zig` |
+| External PSK used with the hash of any suite | Bug | `Config.external_psk_hash`, SHA-256 by default (RFC 8446 §4.2.11); not offered or passed over with other suites | `tests/security/external_psk.zig` |
+| Cipher suite of early data unknown to the client | Bug | `Config.resumption_cipher_suite` and `Context.earlyDataCipherSuite` (§4.2.10); a confirmation for another suite is refused | `tests/security/early_data_suite.zig` |
+
 ## Handshake protocol fixes (2026-12-22)
 
 SEC-050, SEC-054 and SEC-055 were checked again and are still fixed; their
@@ -48,7 +264,7 @@ entries are under "Phase 10 Closures".
   too long to echo, is an error since 0.1.32.
 - **Resolved date:** 2026-12-22
 
-## Scope decisions for RFC 9001 §5.4 and §5.5 (2026-12-22)
+## Scope decisions for RFC 9001 §5.4 and §5.8 (2026-12-22)
 
 Documentation only. Moved from `docs/GAP_ANALYSIS.md`; the evidence below is as
 recorded there.
@@ -69,7 +285,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `type::feature`, `priority::low`, `status::wishlist`, `component::record`
 - **Created:** 2026-04-21
-- **Resolution:** §5.5 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.8 (cited here as §5.5) is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ### GAP-0142: RFC 9001 §5.4 Header Protection — formal scope decision missing [RESOLVED]
@@ -91,7 +307,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark §5.4 out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `severity::low`, `priority::low`, `type::docs`, `status::wishlist`
 - **Created:** 2026-04-27
-- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ## Conformance-suite reality pass (2026-06-10)
@@ -139,8 +355,9 @@ were converted later the same day, see "Conformance completion" below; the
   Should be deleted or down-scoped to an honest "not implemented" marker rather
   than "fixed in place".
 - `boringssl/{performance,cross_suite_interop}.zig`, `boringssl/fuzzing.zig` —
-  arithmetic tautologies / fuzz of the test's own inline parser; re-point fuzz
-  inputs at the real `tls13_full.parse*` / `x509.parseCert` for real value.
+  arithmetic tautologies / fuzz of the test's own inline parser. Deleted under
+  SONNY-8252, with six more files that imported no library module; `tests/fuzz/`
+  feeds mutated input to the real parsers.
 
 ## Iterative appsec + codepros review run (2026-06-10)
 

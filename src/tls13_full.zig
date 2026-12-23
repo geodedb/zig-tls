@@ -14,7 +14,8 @@
 //! - Parses all standard extension types and values from RFC 8446
 //! - Supports real-world cipher suites, named groups, and signature schemes
 //! - Auto-detects and handles formats used by major QUIC implementations
-//! - Gracefully ignores unknown extensions per RFC 8446 §4.2 requirements
+//! - Ignores unknown extensions in requests (RFC 8446 §4.2); `context.zig`
+//!   refuses them in answers
 //!
 //! ## RFC Coverage
 //!
@@ -78,7 +79,8 @@
 //! ## Security Considerations
 //!
 //! - Extension order in ServerHello is CRITICAL for transcript hash consistency
-//! - Unknown extensions MUST be ignored per RFC 8446 §4.2 (avoid handshake failures)
+//! - Unknown extensions MUST be ignored in ClientHello, CertificateRequest and
+//!   NewSessionTicket, and refused in answers to extensions (RFC 8446 §4.2)
 //! - Pre-shared key binder validation required before accepting PSK (RFC 8446 §4.2.11)
 //! - Session ID echo required in ServerHello for middlebox compatibility (RFC 8446 §4.1.3)
 //! - Downgrade protection via random sentinel (not implemented in this module)
@@ -88,7 +90,7 @@
 //! - Uses Zig standard library primitives (no external dependencies)
 //! - Allocator-aware: all heap allocations explicit and caller-controlled
 //! - Zero-copy parsing where possible (slices reference input buffer)
-//! - Supports only TLS 1.3 cipher suites (0x1301-0x1305)
+//! - Supports only TLS 1.3 cipher suites; a parsed ClientHello keeps 0x1301 to 0x1303
 //! - QUIC transport parameters placed in EncryptedExtensions per RFC 9001 §8.2
 //! - Extension parsing is additive: unsupported extensions are silently skipped
 
@@ -128,6 +130,8 @@ pub const KeyShareEntry = client_hello_mod.KeyShareEntry;
 pub const PskIdentity = client_hello_mod.PskIdentity;
 pub const PreSharedKey = client_hello_mod.PreSharedKey;
 pub const parseClientHello = client_hello_mod.parseClientHello;
+/// Internal: the host name a client sends as SNI, if any.
+pub const sniHostName = @import("tls13/messages/client_hello_handlers.zig").sniHostName;
 pub const parseClientHelloForGroup = client_hello_mod.parseClientHelloForGroup;
 pub const ClientHelloParams = client_hello_mod.ClientHelloParams;
 pub const ClientHelloResult = client_hello_mod.ClientHelloResult;

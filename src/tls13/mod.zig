@@ -57,7 +57,7 @@ pub const Role = types.Role;
 
 /// Transport mode for the TLS 1.3 handshake: `.quic` (default, RFC 9001 §8.2
 /// mandatory transport parameters) or `.tls` (RFC 8446 plain TLS over TCP,
-/// transport parameters optional/absent). See `Config.transport_mode`.
+/// transport parameters refused). See `Config.transport_mode`.
 pub const TransportMode = types.TransportMode;
 
 /// View of negotiated handshake metadata.
@@ -288,7 +288,8 @@ pub const ConfigError = types.ConfigError;
 /// How the peer proved its identity (`Context.peer_authentication`).
 pub const PeerAuthentication = context.PeerAuthentication;
 
-/// SEC-077: whether a build may skip certificate validation.
+/// SEC-077: whether a build may skip certificate validation. Internal: public
+/// only for the test of that gate.
 pub const insecureModePermitted = context.insecureModePermitted;
 
 // ============================================================================
@@ -309,4 +310,5 @@ test {
     _ = @import("context/hello_retry.zig");
     _ = @import("context/cipher_negotiation.zig");
     _ = @import("context/alpn_selection.zig");
+    _ = @import("context/response_extensions.zig");
 }
