@@ -2256,12 +2256,10 @@ fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8
             .sha384 => .sha384,
             .sha512 => .sha512,
         };
-        // Sig.verifyRsa takes no salt length.
-        if (params.salt_len != params.digest.len()) return false;
         if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
         var kp = fips_cb.Sig.KeyPair.fromRsaSpki(issuer_spki_der) catch return false;
         defer kp.deinit();
-        fips_cb.Sig.verifyRsa(.pss, digest, &kp, signed, signature) catch return false;
+        fips_cb.Sig.verifyRsaPss(digest, params.salt_len, &kp, signed, signature) catch return false;
         return true;
     }
     var spki = sigmod.parseRsaSpki(issuer_spki_der, alloc) catch return false;

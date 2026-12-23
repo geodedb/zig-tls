@@ -8,7 +8,7 @@
 //!
 //! std.crypto-backed backend mirroring the fips backend's public surface
 //! EXACTLY (Hash/Mac/Kdf incl. hkdfExpand, Aead, Sig, Kem incl. the
-//! pinned Kem.EncapResult, Csprng, assertActive). RSA and all PQC
+//! pinned Kem.EncapResult, Ecdh, Csprng, assertActive). RSA and all PQC
 //! (ML-DSA/SLH-DSA, ML-KEM + hybrids) are fips-only and return
 //! error.Unsupported here.
 const std = @import("std");
@@ -258,16 +258,26 @@ pub const Sig = struct {
         inner: Inner,
 
         pub fn deinit(self: *KeyPair) void {
-            _ = self; // std keys carry no heap state
+            // No heap state, but the struct holds the private key itself.
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.inner));
+        }
+
+        /// Same rule as the fips backend: a key serves only its own alg.
+        fn matches(self: *const KeyPair, alg: policy.SigAlg) bool {
+            return switch (self.inner) {
+                .ed25519, .ed25519_pub => alg == .ed25519,
+                .p256, .p256_pub => alg == .ecdsa_p256,
+                .p384, .p384_pub => alg == .ecdsa_p384,
+            };
         }
 
         pub fn publicBytes(self: *KeyPair, out: []u8) Error!usize {
             return switch (self.inner) {
-                .ed25519 => |kp| copyOut(out, &kp.public_key.toBytes()),
+                .ed25519 => |*kp| copyOut(out, &kp.public_key.toBytes()),
                 .ed25519_pub => |pk| copyOut(out, &pk.toBytes()),
-                .p256 => |kp| copyOut(out, &kp.public_key.toCompressedSec1()),
+                .p256 => |*kp| copyOut(out, &kp.public_key.toCompressedSec1()),
                 .p256_pub => |pk| copyOut(out, &pk.toCompressedSec1()),
-                .p384 => |kp| copyOut(out, &kp.public_key.toCompressedSec1()),
+                .p384 => |*kp| copyOut(out, &kp.public_key.toCompressedSec1()),
                 .p384_pub => |pk| copyOut(out, &pk.toCompressedSec1()),
             };
         }
@@ -282,22 +292,39 @@ pub const Sig = struct {
         }
 
         pub fn fromPrivateBytes(alg: policy.SigAlg, raw: []const u8) Error!KeyPair {
-            return switch (alg) {
+            var scratch: [48]u8 = undefined;
+            return importScratch(alg, raw, &scratch);
+        }
+
+        /// Private key import through a caller-supplied buffer, so tests can
+        /// inspect it afterwards. Wipes `scratch` on every path.
+        fn importScratch(alg: policy.SigAlg, raw: []const u8, scratch: *[48]u8) Error!KeyPair {
+            defer secureZero(scratch);
+            const want: usize = switch (alg) {
+                .ed25519, .ecdsa_p256 => 32,
+                .ecdsa_p384 => 48,
+                else => return error.Unsupported,
+            };
+            if (raw.len != want) return error.OpensslFailure;
+            @memcpy(scratch[0..want], raw);
+            // `fromSecretKey` takes any scalar and refuses only a zero result,
+            // so check the upper bound here, as the fips backend does.
+            switch (alg) {
                 // Ed25519 private key is the 32-byte SEED (matching the
                 // FIPS backend's EVP_PKEY_new_raw_private_key_ex, which also
                 // takes the 32-byte seed, and geode's stored seed format).
                 // Rebuild the full keypair deterministically from the seed.
-                .ed25519 => .{ .inner = .{ .ed25519 = Ed25519.KeyPair.generateDeterministic(toArr(Ed25519.KeyPair.seed_length, raw) catch return error.OpensslFailure) catch return error.OpensslFailure } },
-                .ecdsa_p256 => blk: {
-                    const sk = P256.SecretKey.fromBytes(toArr(P256.SecretKey.encoded_length, raw) catch return error.OpensslFailure) catch return error.OpensslFailure;
-                    break :blk .{ .inner = .{ .p256 = P256.KeyPair.fromSecretKey(sk) catch return error.OpensslFailure } };
+                .ed25519 => return .{ .inner = .{ .ed25519 = Ed25519.KeyPair.generateDeterministic(scratch[0..32].*) catch return error.OpensslFailure } },
+                .ecdsa_p256 => {
+                    std.crypto.ecc.P256.scalar.rejectNonCanonical(scratch[0..32].*, .big) catch return error.OpensslFailure;
+                    return .{ .inner = .{ .p256 = P256.KeyPair.fromSecretKey(.{ .bytes = scratch[0..32].* }) catch return error.OpensslFailure } };
                 },
-                .ecdsa_p384 => blk: {
-                    const sk = P384.SecretKey.fromBytes(toArr(P384.SecretKey.encoded_length, raw) catch return error.OpensslFailure) catch return error.OpensslFailure;
-                    break :blk .{ .inner = .{ .p384 = P384.KeyPair.fromSecretKey(sk) catch return error.OpensslFailure } };
+                .ecdsa_p384 => {
+                    std.crypto.ecc.P384.scalar.rejectNonCanonical(scratch.*, .big) catch return error.OpensslFailure;
+                    return .{ .inner = .{ .p384 = P384.KeyPair.fromSecretKey(.{ .bytes = scratch.* }) catch return error.OpensslFailure } };
                 },
-                else => error.Unsupported,
-            };
+                else => unreachable, // refused above
+            }
         }
 
         /// Import an EC public key from a raw SEC1 point (compressed OR
@@ -326,23 +353,23 @@ pub const Sig = struct {
             switch (alg) {
                 .ecdsa_p256 => {
                     if (out.len < P256.SecretKey.encoded_length) return error.OpensslFailure;
-                    const sk: P256.SecretKey = switch (self.inner) {
-                        .p256 => |kp| kp.secret_key,
+                    // Read through a pointer: no extra copy on the stack.
+                    const sk: *const [P256.SecretKey.encoded_length]u8 = switch (self.inner) {
+                        .p256 => |*kp| &kp.secret_key.bytes,
                         else => return error.Unsupported,
                     };
-                    const bytes = sk.toBytes();
-                    @memcpy(out[0..bytes.len], &bytes);
-                    return bytes.len;
+                    @memcpy(out[0..sk.len], sk);
+                    return sk.len;
                 },
                 .ecdsa_p384 => {
                     if (out.len < P384.SecretKey.encoded_length) return error.OpensslFailure;
-                    const sk: P384.SecretKey = switch (self.inner) {
-                        .p384 => |kp| kp.secret_key,
+                    // Read through a pointer: no extra copy on the stack.
+                    const sk: *const [P384.SecretKey.encoded_length]u8 = switch (self.inner) {
+                        .p384 => |*kp| &kp.secret_key.bytes,
                         else => return error.Unsupported,
                     };
-                    const bytes = sk.toBytes();
-                    @memcpy(out[0..bytes.len], &bytes);
-                    return bytes.len;
+                    @memcpy(out[0..sk.len], sk);
+                    return sk.len;
                 },
                 else => return error.Unsupported,
             }
@@ -356,11 +383,10 @@ pub const Sig = struct {
             const seed_len = Ed25519.KeyPair.seed_length;
             if (out.len < seed_len) return error.OpensslFailure;
             switch (self.inner) {
-                .ed25519 => |kp| {
+                .ed25519 => |*kp| {
                     // std's Ed25519.KeyPair stores the secret key as the 64-byte
                     // (seed ++ public) form. The seed is the first 32 bytes.
-                    const sk_bytes = kp.secret_key.toBytes();
-                    @memcpy(out[0..seed_len], sk_bytes[0..seed_len]);
+                    @memcpy(out[0..seed_len], kp.secret_key.bytes[0..seed_len]);
                     return seed_len;
                 },
                 else => return error.Unsupported,
@@ -370,19 +396,15 @@ pub const Sig = struct {
         /// Import an EC private key from a raw big-endian scalar.
         /// CONTRACT: `scalar` must be FIXED-WIDTH for the curve (32 bytes for
         /// P-256, 48 for P-384). This shim rejects shorter inputs (e.g. a
-        /// leading-zero-stripped scalar) with `error.OpensslFailure`. The FIPS
+        /// leading-zero-stripped scalar) with `error.OpensslFailure`, and, like
+        /// the FIPS backend, any scalar outside [1, n-1]. The FIPS
         /// backend's `BN_bin2bn` accepts variable-length scalars, so callers
         /// must store/pass fixed-width scalars for cross-backend parity.
+        /// The result can also verify here, but in the FIPS backend it can
+        /// only sign: import the public key with `fromEcPublicPoint`.
         pub fn fromEcPrivateScalar(alg: policy.SigAlg, scalar: []const u8) Error!KeyPair {
             return switch (alg) {
-                .ecdsa_p256 => blk: {
-                    const sk = P256.SecretKey.fromBytes(toArr(P256.SecretKey.encoded_length, scalar) catch return error.OpensslFailure) catch return error.OpensslFailure;
-                    break :blk .{ .inner = .{ .p256 = P256.KeyPair.fromSecretKey(sk) catch return error.OpensslFailure } };
-                },
-                .ecdsa_p384 => blk: {
-                    const sk = P384.SecretKey.fromBytes(toArr(P384.SecretKey.encoded_length, scalar) catch return error.OpensslFailure) catch return error.OpensslFailure;
-                    break :blk .{ .inner = .{ .p384 = P384.KeyPair.fromSecretKey(sk) catch return error.OpensslFailure } };
-                },
+                .ecdsa_p256, .ecdsa_p384 => fromPrivateBytes(alg, scalar),
                 else => error.Unsupported, // P-521 is fips-only in the shim
             };
         }
@@ -400,7 +422,7 @@ pub const Sig = struct {
             switch (alg) {
                 .ecdsa_p256 => {
                     const compressed: [P256.PublicKey.compressed_sec1_encoded_length]u8 = switch (self.inner) {
-                        .p256 => |kp| kp.public_key.toCompressedSec1(),
+                        .p256 => |*kp| kp.public_key.toCompressedSec1(),
                         .p256_pub => |pk| pk.toCompressedSec1(),
                         else => return error.Unsupported,
                     };
@@ -408,7 +430,7 @@ pub const Sig = struct {
                 },
                 .ecdsa_p384 => {
                     const compressed: [P384.PublicKey.compressed_sec1_encoded_length]u8 = switch (self.inner) {
-                        .p384 => |kp| kp.public_key.toCompressedSec1(),
+                        .p384 => |*kp| kp.public_key.toCompressedSec1(),
                         .p384_pub => |pk| pk.toCompressedSec1(),
                         else => return error.Unsupported,
                     };
@@ -448,20 +470,20 @@ pub const Sig = struct {
     }
 
     pub fn sign(alg: policy.SigAlg, kp: *KeyPair, msg: []const u8, sig_out: []u8) Error!usize {
-        _ = alg;
+        if (!kp.matches(alg)) return error.Unsupported;
         switch (kp.inner) {
-            .ed25519 => |k| return copyOut(sig_out, &(k.sign(msg, null) catch return error.OpensslFailure).toBytes()),
+            .ed25519 => |*k| return copyOut(sig_out, &(k.sign(msg, null) catch return error.OpensslFailure).toBytes()),
             // ECDSA: emit DER-encoded SEQUENCE { INTEGER r, INTEGER s } to
             // match the FIPS/OpenSSL backend (EVP_DigestSign outputs DER).
             // toDer writes into a fixed-size stack buffer and returns a
             // sub-slice whose length is the actual (variable) DER length.
-            .p256 => |k| {
+            .p256 => |*k| {
                 const raw_sig = k.sign(msg, null) catch return error.OpensslFailure;
                 var der_buf: [P256.Signature.der_encoded_length_max]u8 = undefined;
                 const der = raw_sig.toDer(&der_buf);
                 return copyOut(sig_out, der);
             },
-            .p384 => |k| {
+            .p384 => |*k| {
                 const raw_sig = k.sign(msg, null) catch return error.OpensslFailure;
                 var der_buf: [P384.Signature.der_encoded_length_max]u8 = undefined;
                 const der = raw_sig.toDer(&der_buf);
@@ -472,13 +494,13 @@ pub const Sig = struct {
     }
 
     pub fn verify(alg: policy.SigAlg, kp: *KeyPair, msg: []const u8, sig: []const u8) Error!void {
-        _ = alg;
+        if (!kp.matches(alg)) return error.Unsupported;
         switch (kp.inner) {
-            .ed25519 => |k| try verifyEd(k.public_key, msg, sig),
+            .ed25519 => |*k| try verifyEd(k.public_key, msg, sig),
             .ed25519_pub => |pk| try verifyEd(pk, msg, sig),
-            .p256 => |k| try verifyEc(P256, k.public_key, msg, sig),
+            .p256 => |*k| try verifyEc(P256, k.public_key, msg, sig),
             .p256_pub => |pk| try verifyEc(P256, pk, msg, sig),
-            .p384 => |k| try verifyEc(P384, k.public_key, msg, sig),
+            .p384 => |*k| try verifyEc(P384, k.public_key, msg, sig),
             .p384_pub => |pk| try verifyEc(P384, pk, msg, sig),
         }
     }
@@ -496,6 +518,22 @@ pub const Sig = struct {
     ) Error!void {
         _ = scheme;
         _ = digest;
+        _ = kp;
+        _ = msg;
+        _ = sig;
+        return error.Unsupported;
+    }
+
+    /// RSASSA-PSS verify with a stated salt length. Fips-only, like `verifyRsa`.
+    pub fn verifyRsaPss(
+        digest: policy.Hash,
+        salt_len: ?usize,
+        kp: *KeyPair,
+        msg: []const u8,
+        sig: []const u8,
+    ) Error!void {
+        _ = digest;
+        _ = salt_len;
         _ = kp;
         _ = msg;
         _ = sig;
@@ -610,6 +648,106 @@ pub const Kem = struct {
         _ = ct;
         _ = ss_out;
         return error.Unsupported;
+    }
+};
+
+/// P-256/P-384 ECDH over std.crypto.ecc (constant-time `mul`). Same
+/// surface, wire format (SEC1 uncompressed only) and validation contract
+/// as the fips backend's `Ecdh`: exact length, 0x04 prefix, coordinates
+/// canonical (< p), on the curve, not the identity (cofactor 1, so this is
+/// SP 800-56A full public-key validation). Not a FIPS claim.
+pub const Ecdh = struct {
+    pub const Error = error{ Unsupported, InvalidPublicKey, OpensslFailure };
+
+    pub const KeyPair = struct {
+        curve: policy.EcdhCurve,
+        sk: [policy.ecdh_max_secret_len]u8,
+        pk: [policy.ecdh_max_public_len]u8,
+        pub fn deinit(self: *KeyPair) void {
+            std.crypto.secureZero(u8, &self.sk);
+        }
+    };
+
+    pub const PublicKey = struct {
+        curve: policy.EcdhCurve,
+        pk: [policy.ecdh_max_public_len]u8,
+        pub fn deinit(self: *PublicKey) void {
+            _ = self;
+        }
+    };
+
+    fn Curve(comptime curve: policy.EcdhCurve) type {
+        return switch (curve) {
+            .p256 => std.crypto.ecc.P256,
+            .p384 => std.crypto.ecc.P384,
+        };
+    }
+
+    pub fn generate(curve: policy.EcdhCurve) Error!KeyPair {
+        if (!policy.isEcdhApproved(curve)) return error.Unsupported;
+        switch (curve) {
+            inline else => |cv| {
+                const C = Curve(cv);
+                const n = comptime policy.ecdhSecretLen(cv);
+                var kp: KeyPair = .{ .curve = cv, .sk = @splat(0), .pk = @splat(0) };
+                errdefer kp.deinit();
+                // Rejection sampling of d in [1, n-1] (SP 800-56A §5.6.1.2.2).
+                var tries: usize = 0;
+                while (tries < 64) : (tries += 1) {
+                    var d: [n]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &d);
+                    try randomBytes(&d);
+                    const s = C.scalar.Scalar.fromBytes(d, .big) catch continue;
+                    if (s.isZero()) continue;
+                    const q = C.basePoint.mul(d, .big) catch continue;
+                    @memcpy(kp.sk[0..n], &d);
+                    const enc = q.toUncompressedSec1();
+                    @memcpy(kp.pk[0..enc.len], &enc);
+                    return kp;
+                }
+                return error.OpensslFailure;
+            },
+        }
+    }
+
+    pub fn exportPublic(curve: policy.EcdhCurve, kp: *KeyPair, out: []u8) Error!usize {
+        if (!policy.isEcdhApproved(curve) or kp.curve != curve) return error.Unsupported;
+        const n = policy.ecdhPublicLen(curve);
+        if (out.len < n) return error.OpensslFailure;
+        @memcpy(out[0..n], kp.pk[0..n]);
+        return n;
+    }
+
+    pub fn importPublic(curve: policy.EcdhCurve, sec1: []const u8) Error!PublicKey {
+        if (!policy.isEcdhApproved(curve)) return error.Unsupported;
+        if (sec1.len != policy.ecdhPublicLen(curve) or sec1[0] != 0x04) return error.InvalidPublicKey;
+        switch (curve) {
+            inline else => |cv| {
+                const q = Curve(cv).fromSec1(sec1) catch return error.InvalidPublicKey;
+                q.rejectIdentity() catch return error.InvalidPublicKey;
+            },
+        }
+        var pk: PublicKey = .{ .curve = curve, .pk = @splat(0) };
+        @memcpy(pk.pk[0..sec1.len], sec1);
+        return pk;
+    }
+
+    pub fn derive(curve: policy.EcdhCurve, kp: *KeyPair, peer: *PublicKey, out: []u8) Error!usize {
+        if (!policy.isEcdhApproved(curve) or kp.curve != curve or peer.curve != curve) return error.Unsupported;
+        const n = policy.ecdhSecretLen(curve);
+        if (out.len < n) return error.OpensslFailure;
+        switch (curve) {
+            inline else => |cv| {
+                const C = Curve(cv);
+                const len = comptime policy.ecdhSecretLen(cv);
+                const q = C.fromSec1(peer.pk[0..comptime policy.ecdhPublicLen(cv)]) catch return error.InvalidPublicKey;
+                const r = q.mul(kp.sk[0..len].*, .big) catch return error.InvalidPublicKey;
+                var z = r.affineCoordinates().x.toBytes(.big);
+                defer std.crypto.secureZero(u8, &z);
+                @memcpy(out[0..len], &z);
+                return len;
+            },
+        }
     }
 };
 
@@ -779,4 +917,60 @@ test "privateScalar rejects non-EC algs and short output buffers" {
     // privateSeed rejects a non-Ed25519 (EC) key.
     var buf32b = [_]u8{0} ** 32;
     try std.testing.expectError(error.Unsupported, ec_kp.privateSeed(&buf32b));
+}
+
+test "Sig.sign and Sig.verify refuse a key that does not match alg" {
+    const algs = [_]policy.SigAlg{ .ed25519, .ecdsa_p256, .ecdsa_p384, .rsa_pss };
+    for (algs[0..3]) |key_alg| {
+        var kp = try Sig.generate(key_alg);
+        defer kp.deinit();
+        var pub_raw: [97]u8 = undefined;
+        var pub_kp = try Sig.KeyPair.fromPublicBytes(key_alg, pub_raw[0..try kp.publicBytes(&pub_raw)]);
+        defer pub_kp.deinit();
+        var sig: [128]u8 = undefined;
+        const n = try Sig.sign(key_alg, &kp, "m", &sig);
+        for (algs) |alg| {
+            if (alg == key_alg) {
+                try Sig.verify(alg, &pub_kp, "m", sig[0..n]);
+                continue;
+            }
+            var other: [128]u8 = undefined;
+            try std.testing.expectError(error.Unsupported, Sig.sign(alg, &kp, "m", &other));
+            try std.testing.expectError(error.Unsupported, Sig.verify(alg, &kp, "m", sig[0..n]));
+            try std.testing.expectError(error.Unsupported, Sig.verify(alg, &pub_kp, "m", sig[0..n]));
+        }
+    }
+}
+
+test "Sig.KeyPair.deinit wipes the private key" {
+    inline for (.{ policy.SigAlg.ed25519, policy.SigAlg.ecdsa_p256, policy.SigAlg.ecdsa_p384 }) |alg| {
+        var kp = try Sig.generate(alg);
+        var secret: [48]u8 = undefined;
+        const n = if (alg == .ed25519) try kp.privateSeed(&secret) else try kp.privateScalar(alg, &secret);
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&kp), secret[0..n]) != null);
+        kp.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&kp), secret[0..n]) == null);
+    }
+}
+
+test "private key import wipes its work buffer" {
+    for ([_]struct { alg: policy.SigAlg, len: usize, fill: u8, ok: bool }{
+        .{ .alg = .ed25519, .len = 32, .fill = 0x11, .ok = true },
+        .{ .alg = .ecdsa_p256, .len = 32, .fill = 0x11, .ok = true },
+        .{ .alg = .ecdsa_p384, .len = 48, .fill = 0x11, .ok = true },
+        .{ .alg = .ecdsa_p256, .len = 32, .fill = 0xff, .ok = false },
+        .{ .alg = .ecdsa_p384, .len = 48, .fill = 0xff, .ok = false },
+    }) |case| {
+        const raw: [48]u8 = @splat(case.fill);
+        var scratch: [48]u8 = @splat(0xaa);
+        if (Sig.KeyPair.importScratch(case.alg, raw[0..case.len], &scratch)) |imported| {
+            var kp = imported;
+            kp.deinit();
+            try std.testing.expect(case.ok);
+        } else |err| {
+            try std.testing.expectEqual(error.OpensslFailure, err);
+            try std.testing.expect(!case.ok);
+        }
+        try std.testing.expectEqualSlices(u8, &@as([48]u8, @splat(0)), &scratch);
+    }
 }
