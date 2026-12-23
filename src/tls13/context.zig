@@ -1428,7 +1428,7 @@ pub const Context = struct {
         // not_registered). Length-only — never logs the secret bytes.
         // See `docs/QUIC_INTEROP_HRR_ISSUE.md` (2026-04-27 entries).
         const role_str: []const u8 = if (self.config.role == .Server) "Server" else "Client";
-        logger.info(
+        logger.debug(
             "[TLS-HS] secret installed: role={s}, level={s}, dir={s}, secret_len={d}, on_secret_available={s}",
             .{ role_str, @tagName(level), @tagName(dir), secret.slice().len, cb_state },
         );
@@ -1612,7 +1612,7 @@ pub const Context = struct {
         // transport-level CRYPTO drop. See
         // docs/QUIC_INTEROP_HRR_ISSUE.md.
         self.state.setClientHelloForGroup(self.allocator, parsed.body, active_group) catch |err| {
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] ClientHello parse failed at level={s}: {s} (body_len={d}, hrr_sent={})",
                 .{ @tagName(level), @errorName(err), parsed.body.len, self.hrr_sent },
             );
@@ -2318,7 +2318,7 @@ pub const Context = struct {
             // parsed ClientHello — almost always a callsite bug, but
             // surfacing it is cheap and disambiguates from cipher / sig /
             // key_share failures below.
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate UnexpectedMessage: clientHello state slot empty (hrr_sent={})",
                 .{self.hrr_sent},
             );
@@ -2334,7 +2334,7 @@ pub const Context = struct {
             // (0x1301-0x1303) so a non-empty offered list with no overlap
             // means the server config disagrees with the client's TLS 1.3
             // suite set.
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate NoCipherSuite (no_overlap): client_offered={d} suites, server_supports={d} suites, hrr_sent={}",
                 .{
                     ch_view.cipher_suites.len,
@@ -2360,7 +2360,7 @@ pub const Context = struct {
         // QUIC-INTEROP-HRR (2026-04-27): tag each NoSignatureScheme
         // sub-path so interop logs name the actual cause.
         if (self.config.supported_signature_schemes.len == 0) {
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
                     "Config.supported_signature_schemes is empty (hrr_sent={})",
                 .{self.hrr_sent},
@@ -2368,7 +2368,7 @@ pub const Context = struct {
             return HandshakeError.NoSignatureScheme;
         }
         const peer_sig_schemes = ch_view.signature_algorithms orelse {
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate NoSignatureScheme (peer_list_missing): " ++
                     "ClientHello did not include signature_algorithms extension (hrr_sent={})",
                 .{self.hrr_sent},
@@ -2380,7 +2380,7 @@ pub const Context = struct {
             peer_sig_schemes,
             self.config.supported_signature_schemes,
         ) orelse {
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
                     "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
                 .{
@@ -2398,7 +2398,7 @@ pub const Context = struct {
             return null;
         }
         if (ch_view.key_share.key.len != client_share_len) {
-            logger.err("[TLS-HRR] negotiate UnsupportedKeyShareGroup ({s}): key.len={d}, expected={d}, raw_group_code=0x{x:0>4}", .{
+            logger.debug("[TLS-HRR] negotiate UnsupportedKeyShareGroup ({s}): key.len={d}, expected={d}, raw_group_code=0x{x:0>4}", .{
                 if (fips_cb.fips_enabled) "hybrid_bad_len" else "x25519_short_key",
                 ch_view.key_share.key.len,
                 client_share_len,
@@ -2415,18 +2415,18 @@ pub const Context = struct {
         // illegal_parameter on the wire).
         //
         // QUIC-INTEROP-HRR (2026-04-27): each failure branch surfaces a
-        // `logger.err` so interop logs distinguish "cookie mismatch" from
+        // line so interop logs distinguish "cookie mismatch" from
         // "handshake just timed out" without rebuilding for a debug pass.
         if (self.hrr_sent) {
             const ch1_hash = self.ch1_transcript_hash orelse {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: server lost CH1 transcript hash before CH2 arrived",
                     .{},
                 );
                 return HandshakeError.InvalidCookie;
             };
             const cookie_bytes = ch_view.cookie orelse {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: ClientHello#2 missing cookie extension (RFC 8446 §4.2.2)",
                     .{},
                 );
@@ -2442,7 +2442,7 @@ pub const Context = struct {
                 max_age_seconds,
             );
             if (!ok) {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: HMAC mismatch or stale cookie (cookie_len={d}, ch1_hash_len={d}, max_age_s={d})",
                     .{ cookie_bytes.len, ch1_hash.slice().len, max_age_seconds },
                 );
@@ -2483,7 +2483,7 @@ pub const Context = struct {
         // Only a server that authenticates with its certificate has to sign.
         if (psk_selection == null) {
             self.negotiated_signature = self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
-                logger.err("[TLS-HRR] negotiate NoSignatureScheme (key_type): no scheme the client accepts fits the server certificate", .{});
+                logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): no scheme the client accepts fits the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
             };
         }
@@ -2604,7 +2604,7 @@ pub const Context = struct {
         const offered = neg.ch_view.pre_shared_key orelse return false;
         const cipher_suite = self.negotiated_cipher_suite orelse return false;
         if (early_data_mod.refusal(neg.ticket, offered.identities[0].obfuscated_ticket_age, cipher_suite, self.negotiated_alpn)) |reason| {
-            logger.info("[TLS] 0-RTT refused ({s}); continuing with 1-RTT", .{@tagName(reason)});
+            logger.debug("[TLS] 0-RTT refused ({s}); continuing with 1-RTT", .{@tagName(reason)});
             return false;
         }
         return self.recordEarlyHello(neg.ch_view.random);
@@ -2619,7 +2619,7 @@ pub const Context = struct {
         const store = self.config.persistent_anti_replay_store orelse return false;
         const window = self.anti_replay orelse return false;
         const is_new = store.checkAndAdd(client_random) catch |err| {
-            logger.warn("[TLS] 0-RTT refused: anti-replay store error {s}", .{@errorName(err)});
+            logger.debug("[TLS] 0-RTT refused: anti-replay store error {s}", .{@errorName(err)});
             return false;
         };
         if (!is_new) return false;
