@@ -122,7 +122,8 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.DuplicateClientHello => .unexpected_message,
         error.PostHandshakeAuthUnsupported => .unexpected_message,
         error.MissingResumptionTicket => .illegal_parameter,
-        error.UnexpectedPskExtension => .illegal_parameter,
+        error.UnexpectedPskExtension => .unsupported_extension, // RFC 8446 §4.2: an answer to nothing we sent
+        error.UnsolicitedExtension => .unsupported_extension, // RFC 8446 §4.2
         error.PskIndexOutOfRange => .illegal_parameter,
         error.InvalidCookie => .illegal_parameter, // SEC-086: RFC 8446 §4.2.2 cookie verification failure
         error.DuplicateExtension => .decode_error, // SEC-092 / RFC 8446 §4.2

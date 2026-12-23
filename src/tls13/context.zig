@@ -3731,8 +3731,10 @@ pub const Context = struct {
 
         // RFC 7301: Store negotiated ALPN
         if (parsed.alpn) |alpn| {
+            const offered = self.config.alpn_protocols orelse &.{};
+            if (offered.len == 0) return HandshakeError.UnsolicitedExtension;
             // RFC 7301 §3.2: the server selects one of the protocols we offered.
-            if (alpn_selection.selectServerAlpn(&.{alpn}, self.config.alpn_protocols orelse &.{}) == null) {
+            if (alpn_selection.selectServerAlpn(&.{alpn}, offered) == null) {
                 return HandshakeError.ForbiddenExtension;
             }
             // PERF-218: client path — source slice points into the transient
@@ -3750,7 +3752,8 @@ pub const Context = struct {
         // RFC 8446 §4.2: the server may only confirm early data we offered, and
         // §4.2.10: only together with the PSK that protects it.
         if (parsed.early_data) {
-            if (self.early_data != .offered or self.peer_authentication != .psk) return HandshakeError.ForbiddenExtension;
+            if (self.early_data != .offered) return HandshakeError.UnsolicitedExtension;
+            if (self.peer_authentication != .psk) return HandshakeError.ForbiddenExtension;
             self.early_data = .accepted;
         } else if (self.early_data == .offered) {
             self.early_data = .rejected;
