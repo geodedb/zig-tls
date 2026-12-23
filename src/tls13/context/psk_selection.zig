@@ -38,6 +38,10 @@ pub const ClientHelloPskIdentityView = handshake_state_mod.ClientHelloPskIdentit
 /// cast it back to their concrete type inside the shim.
 pub const TicketLookupFn = *const fn (ctx: *anyopaque, identity: []const u8) ?[]const u8;
 
+/// How many of the client's PSK identities the server looks at (SEC-100).
+/// Clients offer one or two.
+pub const max_considered_identities = 16;
+
 /// Inputs to `selectPsk`. All slices are borrowed; caller guarantees
 /// lifetime covers the call.
 pub const PskInput = struct {
@@ -166,8 +170,10 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         return HandshakeError.PskDheKeModeRequired;
     }
 
-    // Iterate over identities
-    for (input.offered_identities, 0..) |ident, idx| {
+    // SEC-100: a ClientHello has room for thousands of identities, and each
+    // costs the embedder a lookup. Later ones are treated as unknown.
+    const considered = input.offered_identities[0..@min(input.offered_identities.len, max_considered_identities)];
+    for (considered, 0..) |ident, idx| {
         // RFC 8446 §4.2.11.1: Validate obfuscated_ticket_age bounds
         // The ticket age should not be unreasonably large (e.g., > 7 days in milliseconds)
         // This is a basic sanity check; full validation must be done by the callback
