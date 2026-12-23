@@ -628,7 +628,7 @@ pub const Config = struct {
     ///
     /// **Requires:** `resumption_ticket` and `resumption_ticket_age_add` must also be set.
     ///
-    /// **Valid values:** The PSK derived from NewSessionTicket's nonce and resumption_master_secret:
+    /// **Valid values:** The PSK `Context.resumptionPsk` returns for the nonce of the NewSessionTicket:
     /// 32 bytes if the ticket came from a connection with a SHA-256 suite, 48 bytes for SHA-384.
     /// The length tells which hash the PSK belongs to, unless `resumption_cipher_suite` is set.
     /// Without a suite of that hash in `supported_cipher_suites` it is not offered.

@@ -372,6 +372,10 @@ pub const Callbacks = struct {
     /// Errors propagate back through `processCrypto` and terminate the
     /// connection; to ignore a ticket, return normally.
     ///
+    /// `ctx.resumptionPsk(ticket.ticket_nonce, &buf)` gives the PSK to store
+    /// with the ticket (`Config.resumption_psk`), and
+    /// `ctx.negotiated_cipher_suite` the `Config.resumption_cipher_suite`.
+    ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
     on_session_ticket: ?*const fn (ctx: *Context, ticket: messages_mod.ParsedNewSessionTicket) anyerror!void = null,
@@ -1265,8 +1269,13 @@ pub const Context = struct {
     /// `error.BufferTooSmall`, and `error.ContextTooLong` for a nonce over 255
     /// bytes.
     pub fn resumptionPsk(self: *Context, ticket_nonce: []const u8, out: []u8) ![]u8 {
-        _ = .{ self, ticket_nonce, out };
-        return HandshakeError.UnexpectedMessage;
+        defer secrets_mod.clearUsedStack();
+        const master = &self.secrets.resumption_master;
+        if (self.phase == .terminated or !master.valid) return HandshakeError.UnexpectedMessage;
+        const len = ks.digestLength(master.hash);
+        if (out.len < len) return error.BufferTooSmall;
+        try ks.expandLabelHash(master.hash, &master.value, "resumption", ticket_nonce, out[0..len]);
+        return out[0..len];
     }
 
     /// Account for `len` bytes of early data the record layer has decrypted
@@ -1892,6 +1901,7 @@ pub const Context = struct {
         // For client: this is server Finished (needed for Application secret derivation)
         // For server: this is client Finished (NOT used for Application secret derivation - already derived above)
         self.transcripts.handshake.update(raw);
+        if (self.config.role == .Server) try self.deriveResumptionMaster();
     }
 
     /// Post-Finished processing: derive application secrets and update state.
@@ -1973,9 +1983,18 @@ pub const Context = struct {
         if (!self.secrets.exporter_master.valid) {
             self.secrets.exporter_master.store(.Application, self.hash_kind, apps.exporter_master);
         }
+    }
 
-        // Everything it leads to is derived: later secrets come from these.
-        if (self.handshake_secret) |*secret| secureZero(u8, &secret.bytes);
+    /// Derive the resumption master secret once the client's Finished is in the
+    /// transcript (RFC 8446 §7.1), and wipe the handshake secret: everything it
+    /// leads to is derived, and later secrets come from these.
+    fn deriveResumptionMaster(self: *Context) !void {
+        const hs_secret = if (self.handshake_secret) |*secret| secret else return HandshakeError.UnexpectedMessage;
+        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
+        var resumption_master = key_derivation_mod.deriveResumptionMaster(self.hash_kind, hs_secret, transcript_hash);
+        defer secureZero(u8, &resumption_master.bytes);
+        self.secrets.resumption_master.store(.Application, self.hash_kind, resumption_master);
+        secureZero(u8, &hs_secret.bytes);
         self.handshake_secret = null;
     }
 
@@ -3344,6 +3363,7 @@ pub const Context = struct {
         const verify_data = deriveFinishedVerifyData(slot.hash, &slot.value, hash_before);
         // PERF-038: Use appendOutboundFramed instead of encodeHandshake for Finished message.
         try self.appendOutboundFramed(.Handshake, .finished, verify_data.slice(), true);
+        try self.deriveResumptionMaster();
         try self.markLocalFinished();
         _ = self.scratch_arena.reset(.retain_capacity);
     }
