@@ -86,6 +86,7 @@
 const std = @import("std");
 const asn1 = @import("asn1");
 const sigmod = @import("sig");
+const pss = @import("x509_pss.zig");
 const build_options = @import("build_options");
 const fips_cb = @import("crypto_backend");
 // fips-exempt: consumer-owned escape hatch — Ed25519 cert-chain verify via
@@ -670,6 +671,9 @@ pub const Certificate = struct {
     /// to avoid re-parsing in validateChain. Zero-copy slice into DER buffer.
     /// RFC 5280 §4.1.1.2 - signatureAlgorithm
     sig_algo_oid: []const u8 = &[_]u8{},
+
+    /// Content of the outer signatureAlgorithm: the OID and its parameters.
+    sig_algo: []const u8 = &[_]u8{},
 
     /// PERF-017: Outer signatureValue BIT STRING bytes, extracted during parseCert
     /// to avoid re-parsing in validateChain. Zero-copy slice into DER buffer.
@@ -1639,6 +1643,7 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
         .not_after_unix = iv_info.not_after_unix,
         .spki = spki_bytes,
         .sig_algo_oid = outer_sig_algo_oid,
+        .sig_algo = outer_sig_algo,
         .sig_value = outer_sig_value,
     };
 }
@@ -1979,19 +1984,18 @@ pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
 /// `SEQUENCE { tbs, signatureAlgorithm AlgorithmIdentifier, signatureValue BIT STRING }`.
 /// `readBitString()` strips the BIT STRING unused-bits byte, so `sig_der` is the
 /// raw signature ready to pass to `verifyCertSig`.
-pub fn parseCertSignature(der: []const u8) !struct { algo_oid: []const u8, sig_der: []const u8 } {
+pub fn parseCertSignature(der: []const u8) !struct { algo_oid: []const u8, algo: []const u8, sig_der: []const u8 } {
     var d = asn1.Decoder.init(der);
     const cert_seq = try d.readSequence();
     var c = asn1.Decoder.init(cert_seq);
     _ = try c.readSequence(); // tbs
     // signatureAlgorithm
-    var sa = asn1.Decoder.init(try c.readSequence());
+    const algo = try c.readSequence();
+    var sa = asn1.Decoder.init(algo);
     const oid = try sa.readOID();
-    // Optional params ignored for now
-    _ = sa.readTLV() catch null;
     // signatureValue BIT STRING
     const sig_bits = try c.readBitString();
-    return .{ .algo_oid = oid, .sig_der = sig_bits };
+    return .{ .algo_oid = oid, .algo = algo, .sig_der = sig_bits };
 }
 
 // SEC-069: Use canonical full-length equality on the DER-encoded OID content
@@ -2106,13 +2110,6 @@ fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
         fips_cb.Sig.verifyEcdsa(curve_alg, digest, &kp, tbs, sig_der) catch return false;
         return true;
     }
-    // RSA-PSS (constrained to SHA-256 by the OID dispatch) -> provider rsa_pss.
-    if (oidIsRsaPss(algo_oid)) {
-        var kp = fips_cb.Sig.KeyPair.fromPublicBytes(.rsa_pss, issuer_spki_der) catch return false;
-        defer kp.deinit();
-        fips_cb.Sig.verify(.rsa_pss, &kp, tbs, sig_der) catch return false;
-        return true;
-    }
     // RSA-PKCS#1 v1.5: route the explicit digest (SHA-256/384/512) through
     // `Sig.verifyRsa(.pkcs1, digest, ...)`, so SHA-384/512 — which the pinned
     // `Sig.verify` could not express — now route through the FIPS module
@@ -2144,6 +2141,8 @@ fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
 /// SHA-256 independent curve/hash CONF-01 fix) and Ed25519. Returns false on any
 /// parse or verification failure.
 pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) bool {
+    // Without its parameters, RSA-PSS can only mean the TLS 1.3 profile.
+    if (oidIsRsaPss(algo_oid)) return verifyPss(.{ .digest = .sha256, .salt_len = 32 }, issuer_spki_der, tbs, sig_der, alloc);
     // FIPS: under -Dfips=true the classical certificate-CHAIN signature
     // verification (ECDSA / RSA-PKCS#1 / RSA-PSS / Ed25519) MUST route through
     // the OpenSSL FIPS provider via the crypto_backend seam, NOT bare
@@ -2194,14 +2193,6 @@ pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
             .sha512 => if (spki.curve_p256) verifyEcdsaWith(P256, Sha512, sec1, tbs, sig_der) else verifyEcdsaWith(P384, Sha512, sec1, tbs, sig_der),
         };
     }
-    if (oidIsRsaPss(algo_oid)) {
-        // Constrain to SHA-256 and saltLen=32. The signature covers the raw
-        // TBSCertificate (RFC 5280 §4.1.1.3), so this must not go through the
-        // TLS 1.3 CertificateVerify helper, which frames a transcript hash.
-        // fips-exempt: -Dfips=false ONLY. Under -Dfips=true RSA-PSS cert sigs
-        // route through the provider in fipsVerifyCertSig.
-        return sigmod.rsaPssVerifyGeneric(std.crypto.hash.sha2.Sha256, issuer_spki_der, tbs, sig_der, alloc) catch false;
-    }
     // NEWGAP-01: RSASSA-PKCS#1 v1.5 certificate signatures (RFC 5280 §6;
     // RFC 8446 §4.2.3 bans these only for the CertificateVerify handshake
     // message, not for signatures on certificates). Dominant in the Web PKI.
@@ -2243,6 +2234,39 @@ pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
     return false;
 }
 
+/// Verify a signature given the whole AlgorithmIdentifier.
+///
+/// `algorithm` is the content of its SEQUENCE, such as `Certificate.sig_algo`.
+/// Prefer this to `verifyCertSig`: an RSASSA-PSS signature is defined by its
+/// parameters, which `verifyCertSig` does not see and assumes to be SHA-256
+/// with a 32-byte salt.
+pub fn verifySignedData(issuer_spki_der: []const u8, signed: []const u8, algorithm: []const u8, signature: []const u8, alloc: std.mem.Allocator) bool {
+    var d = asn1.Decoder.init(algorithm);
+    const oid = d.readOID() catch return false;
+    if (!oidIsRsaPss(oid)) return verifyCertSig(issuer_spki_der, signed, oid, signature, alloc);
+    const params = pss.parseParams(algorithm) catch return false;
+    return verifyPss(params, issuer_spki_der, signed, signature, alloc);
+}
+
+fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8, signature: []const u8, alloc: std.mem.Allocator) bool {
+    if (comptime fips_cb.fips_enabled) {
+        const digest: fips_cb.policy.Hash = switch (params.digest) {
+            .sha256 => .sha256,
+            .sha384 => .sha384,
+            .sha512 => .sha512,
+        };
+        // Sig.verifyRsa takes no salt length.
+        if (params.salt_len != params.digest.len()) return false;
+        var kp = fips_cb.Sig.KeyPair.fromRsaSpki(issuer_spki_der) catch return false;
+        defer kp.deinit();
+        fips_cb.Sig.verifyRsa(.pss, digest, &kp, signed, signature) catch return false;
+        return true;
+    }
+    var spki = sigmod.parseRsaSpki(issuer_spki_der, alloc) catch return false;
+    defer spki.deinit();
+    return pss.verify(params, spki.modulus, spki.exponent, signed, signature);
+}
+
 /// Extract the subjectPublicKey BIT STRING bytes from a DER-encoded SPKI structure.
 ///
 /// Returns a slice referencing `spki_der` containing the raw subjectPublicKey
@@ -2263,7 +2287,7 @@ pub fn subjectPublicKeyBytes(spki_der: []const u8) ![]const u8 {
 /// signature verification failure.
 pub fn verifyCertificateSignedBy(cert: *const Certificate, cert_der: []const u8, issuer: *const Certificate, alloc: std.mem.Allocator) bool {
     const parsed = parseCertSignature(cert_der) catch return false;
-    return verifyCertSig(issuer.spki, cert.tbs, parsed.algo_oid, parsed.sig_der, alloc);
+    return verifySignedData(issuer.spki, cert.tbs, parsed.algo, parsed.sig_der, alloc);
 }
 
 /// Verify a DER signature over the provided TBSCertificate-compatible bytes using an SPKI.
@@ -2739,7 +2763,7 @@ fn validateSignatureChain(
     while (i < certs.len) : (i += 1) {
         const issuer_index: usize = if (i + 1 < certs.len) i + 1 else i; // root self-signed
         const issuer_spki = certs[issuer_index].spki;
-        const ok = verifyCertSig(issuer_spki, certs[i].tbs, certs[i].sig_algo_oid, certs[i].sig_value, alloc);
+        const ok = verifySignedData(issuer_spki, certs[i].tbs, certs[i].sig_algo, certs[i].sig_value, alloc);
         if (!ok) return error.BadSignature;
         // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
         // last certificate is the trust anchor and has no issuer in the path.
@@ -2980,7 +3004,7 @@ pub fn findIssuingAnchor(
         checkValidity(now_unix, a) catch continue;
         if (checks_left.* == 0) break;
         checks_left.* -= 1;
-        if (!verifyCertSig(a.spki, child.tbs, child.sig_algo_oid, child.sig_value, alloc)) continue;
+        if (!verifySignedData(a.spki, child.tbs, child.sig_algo, child.sig_value, alloc)) continue;
         if (namesMatch(a.subject_der, a.issuer_der)) return i;
         if (cross_signed == null) cross_signed = i;
     }
