@@ -227,6 +227,9 @@ pub const Client = struct {
         wrong_group: bool = false,
         /// The key_exchange of that share.
         wrong_share: []const u8 = &([_]u8{0x04} ++ [_]u8{0xbb} ** 64),
+        /// Send a key_share extension without any share (RFC 8446 §4.2.8).
+        empty_share: bool = false,
+        supported_groups: []const tls13_full.NamedGroup = &.{ .secp256r1, group },
         cookie: ?[]const u8 = null,
         early_data: bool = false,
         identities: []const Identity = &.{},
@@ -264,7 +267,7 @@ pub const Client = struct {
             .key_share_bytes = if (options.wrong_group) options.wrong_share else &self.public_key,
             .key_share_group = if (options.wrong_group) .secp256r1 else group,
             .cipher_suites = &.{suite},
-            .supported_groups = &.{ .secp256r1, group },
+            .supported_groups = options.supported_groups,
             .signature_algorithms = &.{.ed25519},
             .quic_transport_parameters = &.{},
             .cookie = options.cookie,
@@ -293,7 +296,7 @@ pub const Client = struct {
                 try extra.appendNTimes(arena, 0, 32);
             }
         }
-        const msg = try tls13.encodeHandshake(arena, .client_hello, try withExtensions(arena, built.body, extra.items));
+        const msg = try tls13.encodeHandshake(arena, .client_hello, try withExtensions(arena, if (options.empty_share) try withEmptyShare(arena, built.body) else built.body, extra.items));
 
         if (options.identities.len != 0) {
             // RFC 8446 §4.2.11.2: each binder covers the transcript up to,
@@ -360,6 +363,20 @@ pub fn withExtensions(arena: Allocator, body: []const u8, extra: []const u8) ![]
     const at = clientExtensionsOffset(out);
     std.mem.writeInt(u16, out[at..][0..2], @intCast(out.len - at - 2), .big);
     return out;
+}
+
+/// The ClientHello `body` with an empty list in its key_share extension.
+fn withEmptyShare(arena: Allocator, body: []const u8) ![]u8 {
+    var pos = clientExtensionsOffset(body) + 2;
+    while (pos + 4 <= body.len) {
+        const len: usize = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
+        if (std.mem.readInt(u16, body[pos..][0..2], .big) == 0x33) {
+            const rest = try std.mem.concat(arena, u8, &.{ body[0..pos], body[pos + 4 + len ..] });
+            return withExtensions(arena, rest, &.{ 0, 0x33, 0, 2, 0, 0 });
+        }
+        pos += 4 + len;
+    }
+    return Error.TestMissingKeyShare;
 }
 
 /// Offset of the extensions length field in a ServerHello-shaped body.

@@ -21,6 +21,7 @@ test {
     _ = @import("signature_choice.zig");
     _ = @import("callback_lifetimes.zig");
     _ = @import("resumption_hash.zig");
+    _ = @import("negotiation_rules.zig");
 }
 
 const Context = tls13.Context;
