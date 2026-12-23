@@ -169,7 +169,7 @@ test "RFC 9001 §5.2: Initial packet protection uses DCID" {
     try testing.expect(client_key.len == 16);
 }
 
-// RFC 9001 §5.3: Key Update Mechanism
+// RFC 9001 §6.1: Key Update
 //
 // Tests that QUIC can update keys without full handshake.
 //
@@ -179,7 +179,7 @@ test "RFC 9001 §5.2: Initial packet protection uses DCID" {
 //     HKDF-Expand-Label(application_traffic_secret_N,
 //                      "quic ku", "", Hash.length)
 // ```
-test "RFC 9001 §5.3: QUIC key update" {
+test "RFC 9001 §6.1: QUIC key update" {
     // Current application traffic secret
     const current_secret_hex =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "a" ++
