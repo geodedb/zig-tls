@@ -96,3 +96,90 @@ test "lifetimes: a client takes no answer to a ClientHello it has not queued" {
     try testing.expectError(error.ConnectionClosed, client.startClientHandshake());
     try testing.expectError(error.UnexpectedMessage, TooEarly.result);
 }
+
+// ---------------------------------------------------------------------------
+// Key updates before the handshake is complete (RFC 8446 §4.6.3)
+// ---------------------------------------------------------------------------
+
+const EarlyUpdate = struct {
+    var results: [4]?anyerror = undefined;
+    var count: usize = 0;
+    var nested = false;
+    var queued_before_finished: usize = 0;
+    var queued_at_completion: usize = 0;
+
+    fn reset() void {
+        count = 0;
+        queued_before_finished = 0;
+        queued_at_completion = 0;
+    }
+
+    fn queued(ctx: *Context) usize {
+        return ctx.streams.buffers[@intFromEnum(Level.Application)].outbound.items.len;
+    }
+
+    fn sendFromSecret(ctx: *Context, level: Level, _: []const u8) anyerror!void {
+        if (level != .Application or nested) return;
+        nested = true; // an update announces its new secret here too
+        defer nested = false;
+        results[count] = if (ctx.sendKeyUpdate(false)) |_| null else |err| err;
+        count += 1;
+    }
+
+    /// The peer's KeyUpdate was already waiting behind its Finished.
+    fn receiveFromFinished(ctx: *Context) anyerror!void {
+        for (0..2) |_| try ctx.processCrypto(.Application, &.{ 24, 0, 0, 1, 1 });
+        queued_before_finished = queued(ctx);
+    }
+
+    fn onComplete(ctx: *Context) anyerror!void {
+        queued_at_completion = queued(ctx);
+    }
+};
+
+fn recordClient() tls13.Config {
+    var config = fixtures.clientConfig();
+    config.transport_mode = .tls;
+    return config;
+}
+
+test "callbacks: no KeyUpdate can be sent before the handshake is complete" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server_config = fixtures.serverConfig();
+    server_config.transport_mode = .tls;
+    const callbacks = tls13.Callbacks{ .on_secret_available = EarlyUpdate.sendFromSecret };
+    for ([_]tls13.Callbacks{ callbacks, .{} }, [_]tls13.Callbacks{ .{}, callbacks }) |for_client, for_server| {
+        EarlyUpdate.reset();
+        var client = try Context.init(recordClient(), for_client);
+        defer client.deinit();
+        var server = try Context.init(server_config, for_server);
+        defer server.deinit();
+        try fixtures.relay(arena, &client, &server);
+        try testing.expect(client.handshakeComplete() and server.handshakeComplete());
+        try testing.expectEqual(@as(usize, 2), EarlyUpdate.count);
+        for (EarlyUpdate.results[0..2]) |result| {
+            try testing.expectEqual(@as(?anyerror, error.UnexpectedMessage), result);
+        }
+        try testing.expectEqualSlices(u8, client.secrets.slot(.Application, .send).value.slice(), server.secrets.slot(.Application, .recv).value.slice());
+        try testing.expectEqualSlices(u8, server.secrets.slot(.Application, .send).value.slice(), client.secrets.slot(.Application, .recv).value.slice());
+    }
+}
+
+test "callbacks: the answer to an early KeyUpdate waits for our Finished" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    EarlyUpdate.reset();
+    var client = try Context.init(recordClient(), .{
+        .on_peer_finished = EarlyUpdate.receiveFromFinished,
+        .on_handshake_complete = EarlyUpdate.onComplete,
+    });
+    defer client.deinit();
+    try fixtures.runClient(arena, &client, .complete);
+    try testing.expectEqual(@as(usize, 0), EarlyUpdate.queued_before_finished);
+    try testing.expectEqual(@as(usize, 5), EarlyUpdate.queued_at_completion);
+    // One answer is enough for both requests.
+    try testing.expectEqualSlices(u8, &.{ 24, 0, 0, 1, 0 }, try poll(arena, &client, .Application));
+}

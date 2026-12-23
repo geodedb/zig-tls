@@ -194,3 +194,28 @@ test "wipe: computing Finished verify_data leaves no finished_key behind" {
         try testing.expectEqualSlices(u8, key_schedule.hmacHash(hash, finished_key, transcript.slice()).slice(), verify_data.slice());
     }
 }
+
+const HandshakeSecrets = struct {
+    var values: [2]tls13.Secret = undefined;
+
+    fn onMetadata(ctx: *Context, _: tls13.HandshakeMetadata) anyerror!void {
+        values[@intFromEnum(ctx.config.role)] = ctx.handshake_secret.?;
+    }
+};
+
+test "wipe: no handshake secret stays once the application secrets exist" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const callbacks = tls13.Callbacks{ .on_handshake_metadata = HandshakeSecrets.onMetadata };
+    var client = try Context.init(fixtures.clientConfig(), callbacks);
+    defer client.deinit();
+    var server = try Context.init(fixtures.serverConfig(), callbacks);
+    defer server.deinit();
+    try fixtures.relay(arena_state.allocator(), &client, &server);
+    for ([_]*Context{ &client, &server }) |ctx| {
+        try testing.expect(ctx.handshakeComplete());
+        try testing.expect(ctx.handshake_secret == null);
+        const secret = HandshakeSecrets.values[@intFromEnum(ctx.config.role)];
+        try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(ctx), secret.slice()) == null);
+    }
+}
