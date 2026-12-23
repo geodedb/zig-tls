@@ -1505,7 +1505,8 @@ fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExte
             const inner = unwrapExtnValueToBytes(ext_val_raw);
 
             var handled = false;
-            if (oid.len >= 3 and oid[0] == 0x55 and oid[1] == 0x1d) {
+            // Exactly three bytes: a longer identifier is another extension.
+            if (oid.len == 3 and oid[0] == 0x55 and oid[1] == 0x1d) {
                 switch (oid[2]) {
                     0x11 => {
                         out.san = try parseExtSan(alloc, inner);
