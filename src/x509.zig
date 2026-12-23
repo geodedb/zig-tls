@@ -2848,28 +2848,28 @@ fn validateSignatureChain(
 ) !void {
     const resolved_trust_store: ?TrustStore = trust_store_override orelse getTrustStore();
 
-    var i: usize = 0;
-    while (i < certs.len) : (i += 1) {
-        const issuer_index: usize = if (i + 1 < certs.len) i + 1 else i; // root self-signed
-        const issuer_spki = certs[issuer_index].spki;
-        const ok = verifySignedData(issuer_spki, certs[i].tbs, certs[i].sig_algo, certs[i].sig_value, alloc);
-        if (!ok) return error.BadSignature;
+    // Root must be CA and trusted if trust store provided
+    const anchor = &certs[certs.len - 1];
+    const basic = anchor.basic orelse return error.BasicConstraints;
+    if (!basic.ca) return error.BasicConstraints;
+    const ts = resolved_trust_store orelse return error.UntrustedRoot;
+    if (!ts.isTrustedSpki(anchor.spki)) return error.UntrustedRoot;
+
+    // From the anchor down (SEC-162). Every key is then vouched for before it
+    // verifies anything, so a peer without a genuine certificate causes one
+    // signature check more than the genuine ones it copied, not one for each
+    // certificate it made up.
+    var i = certs.len;
+    while (i > 0) {
+        i -= 1;
+        const cert = &certs[i];
+        const issuer = if (i + 1 < certs.len) &certs[i + 1] else cert; // root self-signed
         // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
         // last certificate is the trust anchor and has no issuer in the path.
-        if (issuer_index != i and !namesMatch(certs[i].issuer_der, certs[issuer_index].subject_der)) {
+        if (issuer != cert and !namesMatch(cert.issuer_der, issuer.subject_der)) {
             return error.IssuerNameMismatch;
         }
-        if (i == certs.len - 1) {
-            // Root must be CA and trusted if trust store provided
-            if (certs[i].basic) |b| {
-                if (!b.ca) return error.BasicConstraints;
-            } else return error.BasicConstraints;
-            if (resolved_trust_store) |ts| {
-                if (!ts.isTrustedSpki(certs[i].spki)) return error.UntrustedRoot;
-            } else {
-                return error.UntrustedRoot;
-            }
-        }
+        if (!verifySignedData(issuer.spki, cert.tbs, cert.sig_algo, cert.sig_value, alloc)) return error.BadSignature;
     }
 }
 

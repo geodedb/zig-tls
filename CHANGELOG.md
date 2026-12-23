@@ -81,6 +81,9 @@ Each of these can refuse a peer that was accepted before:
 - The peer's CertificateVerify is checked before its OCSP response, its SCTs and
   the CRLs. If several are wrong, the error is now `InvalidSignature`, and
   `on_sct_list` is called only for a server that has the certificate's key.
+- Chain signatures are checked from the trust anchor down, and not at all if the
+  anchor is not trusted. A chain with several defects can fail with another
+  error than before, such as `UntrustedRoot` instead of `BadSignature`.
 - An intermediate's extended key usage limits what it can issue, and the root's
   path length is enforced. Self-issued CAs do not count toward a path length.
 - `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
