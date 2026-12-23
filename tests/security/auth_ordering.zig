@@ -85,8 +85,10 @@ fn expectTerminated(arena: std.mem.Allocator, ctx: *Context, alert: Alert) !void
     // A later call fails without queueing a second alert.
     try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Handshake, &.{ 20, 0, 0, 0 }));
     const queued = try std.mem.concat(arena, u8, &.{ try poll(arena, ctx, .Initial), try poll(arena, ctx, .Handshake), try poll(arena, ctx, .Application) });
-    const expected = [_]u8{ 2, @intFromEnum(alert) };
-    try testing.expectEqualSlices(u8, &expected, queued);
+    try testing.expectEqual(@intFromEnum(alert), @intFromEnum(ctx.sentAlert() orelse return error.TestNoAlert));
+    // Over QUIC it goes into CONNECTION_CLOSE instead (RFC 9001 §4.8).
+    const expected: []const u8 = if (ctx.config.transport_mode == .quic) &.{} else &.{ 2, @intFromEnum(alert) };
+    try testing.expectEqualSlices(u8, expected, queued);
 }
 
 // ---------------------------------------------------------------------------
@@ -391,7 +393,7 @@ test "auth i3: a message the parser cannot frame is terminal and alerted" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), .{});
+    var client = try Context.init(fixtures.overRecords(clientConfig()), .{});
     defer client.deinit();
     client.phase = .keys_installed; // so the alert is queued at Handshake
     try testing.expectError(error.UnknownHandshakeType, client.processCrypto(.Handshake, &.{ 99, 0, 0, 0 }));
@@ -423,7 +425,7 @@ test "auth C6 (control): a server certificate without its key, or the reverse, n
         defer server.deinit();
         var client = try hostile.Client.init(arena_state.allocator());
         defer client.deinit();
-        const expected: anyerror = if (cert_only) error.UnexpectedMessage else error.MissingCertificate;
+        const expected: anyerror = if (cert_only) error.MismatchedCertificateAndKey else error.MissingCertificate;
         try testing.expectError(expected, server.processCrypto(.Initial, try client.clientHello(.{})));
         try testing.expect(!server.handshakeComplete());
     }

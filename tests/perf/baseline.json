@@ -103,24 +103,6 @@
       "p95_ns": 20
     },
     {
-      "name": "name_constraints_accumulate (chain depth 5)",
-      "iterations": 1000,
-      "sampled": 1000,
-      "elapsed_ns": 19138371,
-      "mean_ns": 19138,
-      "p50_ns": 17793,
-      "p95_ns": 25758
-    },
-    {
-      "name": "name_constraints_accumulate (chain depth 10)",
-      "iterations": 1000,
-      "sampled": 1000,
-      "elapsed_ns": 46678226,
-      "mean_ns": 46678,
-      "p50_ns": 38141,
-      "p95_ns": 45375
-    },
-    {
       "name": "aead_seal_aes128 (1024B)",
       "iterations": 5000,
       "sampled": 5000,

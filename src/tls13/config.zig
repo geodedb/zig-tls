@@ -19,6 +19,7 @@
 //! const config = Config{
 //!     .allocator = allocator,
 //!     .role = .Client,
+//!     .server_name = "example.com",
 //!     .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
 //!     .supported_groups = &.{.x25519},
 //!     .supported_signature_schemes = &.{.ed25519},
@@ -36,6 +37,7 @@ const x509 = @import("x509");
 
 // Import types from modularized tls13 package
 const types = @import("types.zig");
+const Hash = @import("quic_tls").Hash;
 pub const Role = types.Role;
 pub const TransportMode = types.TransportMode;
 
@@ -61,6 +63,7 @@ pub const TransportMode = types.TransportMode;
 /// const config = Config{
 ///     .allocator = allocator,
 ///     .role = .Client,
+///     .server_name = "example.com",
 ///     .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
 ///     .supported_groups = &.{.x25519},
 ///     .supported_signature_schemes = &.{.ed25519},
@@ -133,7 +136,13 @@ pub const Config = struct {
     ///
     /// **Valid values:** Each protocol name is 1-255 bytes (RFC 7301 length constraint).
     /// Common values: ["h3"] for HTTP/3, ["h2"] for HTTP/2.
-    /// Server selects first match in its preference order from client's list.
+    /// Server selects first match in its preference order from client's list, of
+    /// which it considers the first 64 names.
+    ///
+    /// Without a common protocol the handshake fails (`AlpnNegotiationFailed`,
+    /// no_application_protocol). If only one side uses ALPN it fails in `.quic`
+    /// mode (RFC 9001 §8.1) and goes on without a protocol in `.tls` mode, where
+    /// `Context.negotiatedAlpn` is then null.
     ///
     /// **Default:** null (ALPN not negotiated; acceptable for some QUIC applications).
     alpn_protocols: ?[]const []const u8 = null,
@@ -156,22 +165,28 @@ pub const Config = struct {
     ///
     /// **Default `.quic`** preserves the historical mandatory-transport-parameters
     /// behavior for every existing QUIC consumer byte-for-byte. Set `.tls` for a
-    /// pure-TCP TLS 1.3 endpoint: peer `quic_transport_parameters` become optional
-    /// and this endpoint emits none.
+    /// pure-TCP TLS 1.3 endpoint: neither side may send
+    /// `quic_transport_parameters`.
     ///
     /// **Role:** Both.
-    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored for
-    /// emission (no 0x0039 extension is sent) and a peer that omits it is accepted.
+    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored (no
+    /// 0x0039 extension is sent), and a peer that sends the extension is refused
+    /// with `UnsolicitedExtension` (RFC 9001 §8.2). Both sides must therefore use
+    /// the same mode, also with this library on both ends of a TCP connection.
     transport_mode: TransportMode = .quic,
 
-    /// Enable receipt and processing of 0-RTT early data (RFC 8446 §4.2.10).
-    /// When true, server accepts early_data extension and processes 0-RTT packets.
+    /// Allow 0-RTT early data (RFC 8446 §4.2.10).
+    /// The client then offers it together with a resumption PSK, and the server
+    /// may accept it. `Context.early_data` holds the outcome.
     ///
-    /// **Role:** Server only (client 0-RTT is controlled by resumption_psk presence).
+    /// **Role:** Both.
     ///
     /// **Requires:**
-    /// - PSK resumption with compatible cipher suite (resumption_psk on client)
-    /// - `persistent_anti_replay_store` and `Callbacks.on_ticket_info`;
+    /// - Client: `resumption_psk`, `resumption_ticket` and the two age fields. Set
+    ///   `resumption_cipher_suite` too: `Context.earlyDataCipherSuite` is the
+    ///   suite to encrypt with. An external PSK does not carry early data. Not
+    ///   offered after a HelloRetryRequest
+    /// - Server: `persistent_anti_replay_store` and `Callbacks.on_ticket_info`;
     ///   without either, 0-RTT is refused in favour of 1-RTT
     /// - Application-level replay safety
     /// - `zero_rtt_limits` should be configured to bound early data volume
@@ -211,8 +226,8 @@ pub const Config = struct {
     ///
     /// When null, 0-RTT is refused and every handshake is 1-RTT: the per-
     /// Context `AntiReplayWindow` does not outlive the connection, so it would
-    /// accept every replay (RFC 8446 §8). A single-process server may back the
-    /// store with one shared `AntiReplayWindowSized`; servers that share
+    /// accept every replay (RFC 8446 §8). For a server that is one process use
+    /// one `zero_rtt.AntiReplayStore` for all connections; servers that share
     /// tickets MUST share the store.
     ///
     /// See `src/zero_rtt.zig:PersistentAntiReplayStore` for the interface
@@ -225,7 +240,8 @@ pub const Config = struct {
     /// **Role:** Server only.
     ///
     /// **Requires:** `server_key_der` must also be set (the private key that
-    /// corresponds to this certificate's public key).
+    /// corresponds to this certificate's public key). Without it the server can
+    /// only resume: a full handshake fails with `MismatchedCertificateAndKey`.
     ///
     /// Must be valid X.509v3 certificate with:
     /// - digitalSignature key usage
@@ -234,6 +250,30 @@ pub const Config = struct {
     ///
     /// **Default:** null (no certificate; client role or testing).
     server_cert_der: ?[]const u8 = null,
+
+    /// DER certificates of the intermediate CAs that lead from
+    /// `server_cert_der` to a root, sent after it in the same Certificate
+    /// message (RFC 8446 §4.4.2). Without them a client that knows only the
+    /// root refuses a certificate issued by an intermediate.
+    ///
+    /// The first one issued `server_cert_der`, and each of the others the one
+    /// before it. The root may be left out if every peer has it in a list such
+    /// as `trusted_ca_der`. For a peer that uses `x509.setTrustStore` add it as
+    /// the last entry: there the last certificate sent is the anchor.
+    ///
+    /// The list is sent as it is: neither its order nor its signatures are
+    /// checked. Only the leaf gets extensions.
+    ///
+    /// **Role:** Server only. Ignored without `server_cert_der`.
+    ///
+    /// **Valid values:** no empty entry, and at most 2^24 - 1 bytes in the whole
+    /// message; otherwise `Context.init` returns
+    /// `ConfigError.InvalidIntermediates`. Peers set lower limits. This
+    /// library takes messages of up to 64 KiB and verifies chains of up to 10
+    /// certificates, root included.
+    ///
+    /// **Default:** null (only the leaf is sent).
+    server_intermediates_der: ?[]const []const u8 = null,
 
     /// DER-encoded private key (PKCS#8 format) for server authentication.
     /// Used to generate CertificateVerify signature over transcript hash (RFC 8446 §4.4.3).
@@ -244,24 +284,26 @@ pub const Config = struct {
     /// public key corresponds to this private key).
     ///
     /// **Valid values:** PKCS#8 DER-encoded private key. Supported key types:
-    /// Ed25519, ECDSA P-256/P-384, RSA-PSS. Must match the key type used in
-    /// `supported_signature_schemes`.
+    /// Ed25519 and ECDSA P-256; with `-Dfips=true` also ECDSA P-384 and RSA
+    /// (RSA-PSS signatures). The scheme for it must be listed in
+    /// `supported_signature_schemes`. With another key type the server can only
+    /// resume: a full handshake fails with `NoSignatureScheme`.
     ///
     /// **Default:** null (no private key; client role or testing).
     server_key_der: ?[]const u8 = null,
 
     /// Server secret for HelloRetryRequest cookie generation (Server role only).
-    /// RFC 8446 §4.1.4: Used to create HMAC-authenticated cookies for stateless HRR.
+    /// RFC 8446 §4.1.4: Used to create HMAC-authenticated cookies.
     ///
-    /// The cookie is generated as: HMAC-SHA256(server_secret, client_random || transcript_hash || timestamp)
+    /// The cookie is HMAC-SHA256(server_secret, client_random || transcript_hash || timestamp)
+    /// followed by the timestamp. It is valid for 10 seconds.
     ///
-    /// Security properties:
-    /// - Should be randomly generated at server startup (32+ bytes recommended)
-    /// - Must be kept secret (compromise allows cookie forgery)
-    /// - Can be rotated periodically for key hygiene
-    /// - Same secret can be shared across server instances for load balancing
+    /// The HelloRetryRequest is not stateless: the Context keeps the hash of the
+    /// first ClientHello, so the second one must reach the same Context. Sharing
+    /// the secret between servers therefore gains nothing.
     ///
-    /// If null, a random secret will be generated on first HRR (less secure for multi-server).
+    /// If you set it, use 32 or more random bytes and keep them secret.
+    /// If null, the Context generates a random secret on its first HelloRetryRequest.
     ///
     /// Default: null (auto-generated)
     server_secret: ?[]const u8 = null,
@@ -415,33 +457,43 @@ pub const Config = struct {
     /// - Include SNI extension in ClientHello
     /// - Validate server certificate against this hostname (RFC 5280 §4.2.1.6)
     ///
-    /// **Valid values:** DNS hostname (e.g., "example.com"). Must not be an IP address.
+    /// **Valid values:** DNS hostname (e.g., "example.com") or IP address. An IP
+    /// address is not sent as SNI and matches only an iPAddress SAN.
     /// Supports wildcard matching against certificate SANs (e.g., "*.example.com").
     ///
-    /// **Security:** Setting this to null skips hostname validation, allowing any
-    /// valid certificate to be accepted (MITM risk, see SEC-029).
-    ///
-    /// **Default:** null (no SNI extension; hostname validation skipped).
+    /// **Default:** null. No SNI is sent, and a handshake in which the server
+    /// authenticates with a certificate fails with `MissingServerName`, unless
+    /// `allow_insecure` turns validation off.
     server_name: ?[]const u8 = null,
 
     /// Per-connection trust anchors: DER-encoded CA certificate(s) the client
     /// trusts for THIS connection when verifying the peer's chain. Used instead
-    /// of (or in addition to) the process-global trust store so a caller can
+    /// of the process-global trust store so a caller can
     /// pin a specific CA per connection without affecting other TLS clients in
     /// the same process.
     ///
-    /// When set, peer-chain validation (a) treats each of these certs as a
-    /// trusted root by SPKI, and (b) appends any missing anchor to the
-    /// presented chain so a peer that sends only its leaf (no intermediates /
-    /// root) still builds a complete path to the anchor. This is what makes a
+    /// When set, peer-chain validation (a) requires the path to end in one of
+    /// these certificates, compared as a whole and not by key, and (b) appends
+    /// any missing anchor to the presented chain so a peer that sends only its
+    /// leaf (no intermediates / root) still builds a complete path to the
+    /// anchor. This is what makes a
     /// CA-issued cluster peer cert verify when the server presents leaf-only
     /// (geode GAP-0838: GEODE_CLUSTER_CA_CERT plumbed here).
+    ///
+    /// A presented CA certificate with the name and key of a listed one, such as
+    /// a cross-signed or renewed copy, is replaced by the listed one. A peer
+    /// whose own certificate is self-signed must send a listed certificate.
+    ///
+    /// A path ends only at a self-signed certificate. To list a sub-CA, list its
+    /// root as well; the name constraints, path length and validity of both then
+    /// apply. The root alone is enough if peers send the sub-CA.
     ///
     /// **Role:** Client (verifying the server's certificate) and Server
     /// (verifying a client certificate when `request_client_cert` is set;
     /// SONNY-6457): the anchors that issued the presented chain are appended
     /// by subject/issuer match, so several unrelated anchors may be listed.
-    /// **Default:** null (fall back to the global trust store / self-signed path).
+    /// **Default:** null (fall back to the global trust store). An empty list
+    /// trusts nothing: every peer certificate is refused.
     trusted_ca_der: ?[]const []const u8 = null,
 
     /// SEC-077: Certificate-validation mode. Defaults to full validation.
@@ -505,17 +557,16 @@ pub const Config = struct {
 
     /// GAP-0139 / RFC 8446 §4.6.2: Post-handshake client authentication.
     ///
-    /// When `true` (and `role == .Client`), the endpoint signals via the
-    /// `post_handshake_auth` extension (0x0031) in ClientHello that it is
-    /// willing to accept a server-issued CertificateRequest at the
-    /// Application encryption level after the handshake has completed.
+    /// **Incomplete, leave it `false`.** When `true`, a CertificateRequest at the
+    /// Application level after the handshake is accepted instead of refused, but
+    /// the client never answers it. The `post_handshake_auth` extension (0x0031)
+    /// is not sent either, so a conforming server sends no such request.
     ///
     /// When `false` (the default), a CertificateRequest received at the
     /// Application level is rejected with `HandshakeError.UnexpectedMessage`
-    /// (alert `unexpected_message` per RFC 8446 §6.2 once GAP-0138 lands).
+    /// (alert `unexpected_message` per RFC 8446 §6.2).
     ///
-    /// **Role:** Client only. Servers must rely on per-handshake state to
-    /// decide whether to send a post-handshake CertificateRequest.
+    /// **Role:** Client only.
     ///
     /// **Note:** RFC 9001 §4.4 forbids post-handshake client authentication
     /// for QUIC; QUIC stacks should keep this `false`.
@@ -536,6 +587,15 @@ pub const Config = struct {
     /// **Default:** null (no client certificate; will send empty Certificate if requested).
     client_cert_der: ?[]const u8 = null,
 
+    /// DER certificates of the intermediate CAs that lead from
+    /// `client_cert_der` to a root, sent after it. The rules are those of
+    /// `server_intermediates_der`.
+    ///
+    /// **Role:** Client only. Ignored without `client_cert_der`.
+    ///
+    /// **Default:** null (only the leaf is sent).
+    client_intermediates_der: ?[]const []const u8 = null,
+
     /// DER-encoded private key (PKCS#8 format) for client authentication.
     /// Used to generate CertificateVerify signature when server requests client auth.
     ///
@@ -544,11 +604,16 @@ pub const Config = struct {
     /// **Requires:** `client_cert_der` must also be set (the certificate whose
     /// public key corresponds to this private key).
     ///
+    /// **Valid values:** the key types listed at `server_key_der`. With another
+    /// one the client sends an empty Certificate.
+    ///
     /// **Default:** null (no client private key).
     client_key_der: ?[]const u8 = null,
 
-    /// Trusted CA certificates for client certificate validation (optional).
+    /// Names of the CAs the server accepts client certificates from (optional).
     /// If set, included in the certificate_authorities extension of CertificateRequest.
+    /// This is a hint for the client; it does not restrict validation. The
+    /// trusted CAs are set with `trusted_ca_der`.
     ///
     /// **Role:** Server only (sent in CertificateRequest message).
     ///
@@ -559,34 +624,50 @@ pub const Config = struct {
     client_auth_ca_certs: ?[]const []const u8 = null,
 
     /// External pre-shared key bytes for out-of-band PSK authentication (RFC 8446 §4.2.11).
-    /// When set, the client will offer this PSK in the ClientHello using the "ext binder" label.
+    /// The client offers this PSK in the ClientHello using the "ext binder" label; the server
+    /// accepts it if the client offers `external_psk_identity`.
     /// External PSKs are provisioned out-of-band (not via NewSessionTicket).
     ///
-    /// **Role:** Client only.
+    /// **Role:** Both.
     ///
-    /// **Requires:** `external_psk_identity` must also be set.
+    /// **Requires:** `external_psk_identity` must also be set, and
+    /// `external_psk_hash` unless the PSK is for SHA-256.
     ///
-    /// **Valid values:** Arbitrary byte slice (typically 32 bytes for SHA-256 based suites).
+    /// **Valid values:** Arbitrary byte slice. The length says nothing about the hash.
     /// RFC 8446 §7.1: External PSKs use "ext binder" label for binder key derivation,
     /// while resumption PSKs use "res binder". This distinction is critical for security.
     ///
     /// **Interactions:** If both `external_psk` and `resumption_psk` are set,
-    /// `resumption_psk` takes priority (resumption is preferred over external PSK).
+    /// `resumption_psk` takes priority (resumption is preferred over external PSK),
+    /// unless no configured cipher suite has the hash of the ticket.
     ///
     /// **Default:** null (no external PSK configured).
     external_psk: ?[]const u8 = null,
 
-    /// Identity to advertise for the external PSK (RFC 8446 §4.2.11).
-    /// This is the opaque identity sent in the PskIdentity structure in
-    /// the ClientHello pre_shared_key extension.
+    /// Identity of the external PSK (RFC 8446 §4.2.11).
+    /// The client sends it in the pre_shared_key extension of the ClientHello;
+    /// the server compares it with the identities the client offers.
     ///
-    /// **Role:** Client only.
+    /// **Role:** Both.
     ///
     /// **Requires:** `external_psk` must also be set.
     /// For external PSKs, the identity format is application-defined (not a ticket).
     ///
     /// **Default:** null (no external PSK identity).
     external_psk_identity: ?[]const u8 = null,
+
+    /// Hash the external PSK is tied to (RFC 8446 §4.2.11). Set it where the PSK
+    /// was provisioned for SHA-384, on both sides.
+    ///
+    /// The PSK is used only with cipher suites of this hash. A client without
+    /// such a suite does not offer it, and a server that chose another suite
+    /// passes over it: put a suite of this hash first in the server's
+    /// `supported_cipher_suites`.
+    ///
+    /// **Role:** Both.
+    ///
+    /// **Default:** SHA-256, which the RFC prescribes if no hash is stated.
+    external_psk_hash: Hash = .sha256,
 
     /// Pre-shared key for session resumption (RFC 8446 §4.2.11).
     /// If set, the client will offer this PSK in the ClientHello.
@@ -595,8 +676,19 @@ pub const Config = struct {
     ///
     /// **Requires:** `resumption_ticket` and `resumption_ticket_age_add` must also be set.
     ///
-    /// **Valid values:** The PSK derived from NewSessionTicket's nonce and resumption_master_secret
-    /// (typically 32 bytes for SHA-256 based suites).
+    /// **Valid values:** The PSK `Context.resumptionPsk` returns for the nonce of the NewSessionTicket:
+    /// 32 bytes if the ticket came from a connection with a SHA-256 suite, 48 bytes for SHA-384.
+    /// The length tells which hash the PSK belongs to, unless `resumption_cipher_suite` is set.
+    /// Without a suite of that hash in `supported_cipher_suites` it is not offered.
+    ///
+    /// **Security:** a resumed handshake checks no certificate, name, CRL, OCSP
+    /// response or SCT. Whoever knows the PSK is accepted as `server_name`, and
+    /// the library cannot tell where the ticket came from. Set it only if the
+    /// ticket
+    /// - came from the same server name, port and service,
+    /// - came from a connection with the same trust settings, and not from one
+    ///   with `allow_insecure`,
+    /// - is not older than its lifetime, 7 days at most (RFC 8446 §4.6.1).
     ///
     /// **Interactions:** Takes priority over `external_psk` if both are set.
     ///
@@ -612,6 +704,18 @@ pub const Config = struct {
     ///
     /// **Default:** null (no resumption ticket).
     resumption_ticket: ?[]const u8 = null,
+
+    /// Cipher suite of the connection the ticket came from. Store it with the
+    /// ticket, and set it when `enable_early_data` is on: early data is
+    /// protected with this suite (RFC 8446 §4.2.10).
+    ///
+    /// With it the client offers 0-RTT only if `supported_cipher_suites` has the
+    /// suite, and refuses a server that accepts 0-RTT with another one.
+    ///
+    /// **Role:** Client only.
+    ///
+    /// **Default:** null: only the hash is known, from the length of the PSK.
+    resumption_cipher_suite: ?tls13_full.CipherSuite = null,
 
     /// Obfuscated ticket age add value from NewSessionTicket (RFC 8446 §4.6.1).
     ///
@@ -635,6 +739,7 @@ pub const Config = struct {
 
     /// Maximum number of inbound KeyUpdate messages accepted per connection.
     /// Defends against CPU exhaustion (CWE-400) from rapid key rotation (GAP-0135).
+    /// Matters only in `.tls` mode; in `.quic` mode every KeyUpdate is refused.
     ///
     /// **Default:** 32 KeyUpdates per connection.
     max_peer_key_updates: u32 = 32,

@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server looks up at most 16 of the PSK identities a client offers.
 - With `-Dfips=true`, RSA keys above 4096 bits are refused, as in the standard
   build. A peer could use larger ones to make verification expensive.
+- `AeadCipher` stops working after `wipe()` and past its integrity limit: seal
+  and open fail with `AeadLimitExceeded`. A wiped cipher used an all-zero key.
 - Key schedule and handshake secrets, including `finished_key`, no longer stay
   behind on the stack.
 - An OCSP response without nextUpdate expires 24 hours after thisUpdate. It
@@ -26,10 +28,162 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Revoked" in any entry of an OCSP response for the certificate counts, and a
   responder certificate must name the issuer.
 - CRL checks fail closed: malformed and partial CRLs are refused instead of
-  hiding revoked certificates.
+  hiding revoked certificates. A CRL of another issuer is skipped without
+  reading its entries, so an error in one of them does not matter.
+- A server whose `on_handshake_metadata` callback called
+  `setTransportParameters` sent freed memory to the client.
+- A shared `AntiReplayWindowSized` as anti-replay store forgets by count: after
+  enough other connections, or a restart, a recorded 0-RTT hello was accepted
+  again. Use the new `AntiReplayStore`, which refuses 0-RTT instead.
+- Over QUIC, both sides must agree on ALPN if either uses it (RFC 9001 section
+  8.1). A client accepted a server that selected no protocol, and a server
+  without protocols ignored those the client offered.
+- A client refuses its PSK together with a cipher suite of another hash.
+- The handshake secret is wiped when the handshake ends: on a server with the
+  client's Finished, on a client when its own Finished is sent.
+- A server keeps at most 64 ALPN names of a ClientHello.
+- A client refuses an extension it did not ask for in ServerHello,
+  HelloRetryRequest, EncryptedExtensions and Certificate with
+  `UnsolicitedExtension`, and a known one in the wrong message with
+  `ForbiddenExtension` (RFC 8446 section 4.2). It ignored them. The server checks
+  a client's Certificate the same way.
+- A client checks the server's QUIC transport parameters, as a server does the
+  client's: `InvalidTransportParameters`.
+- In `.tls` mode a peer that sends QUIC transport parameters is refused with
+  `UnsolicitedExtension` (RFC 9001 section 8.2), and a client no longer sends
+  its own. Both sides must use the same `transport_mode`.
+- Documentation: what to store with a ticket. A resumed handshake checks no
+  certificate, so a client that uses a ticket for another server name can be
+  deceived by whoever issued it. See "Ticket PSK" in docs/API.md.
+- Documentation: the Redis example for `PersistentAntiReplayStore` accepted
+  replays after Redis was restarted or had not answered. If you copied it,
+  replace it.
+
+#### Certificate validation
+
+Each of these can refuse a peer that was accepted before:
+
+- RSA keys must have 2048 to 4096 bits to verify any signature. The standard
+  build accepted 1024 bits on certificates, CRLs, OCSP responses, SCTs and in
+  the handshake. A trust anchor with a shorter key can no longer issue anything.
+- An empty `Config.trusted_ca_der` trusts nothing. It meant the process-wide
+  trust store; use null for that.
+- With `Config.trusted_ca_der`, the path must end in one of the listed
+  certificates. Any certificate with the key of a listed one was trusted, so a
+  listed sub-CA could sign itself under another name and escape its name
+  constraints and those of its root.
+- A self-signed peer must send the listed certificate itself. If it renews its
+  certificate, even with the same key, add the new one to `trusted_ca_der`
+  before the peer starts to use it, and remove the old one afterwards.
+- Name constraints also cover names with a trailing dot, which match no server
+  name, and IPv4-mapped IPv6 addresses, which must be allowed as IPv4 too.
+- A BIT STRING whose unused bits are not zero is malformed. In a key usage they
+  counted as granted.
+- An IP address as server name must be in an iPAddress SAN. DNS names and the
+  CN no longer match it; `*.0.2.1` matched 192.0.2.1.
+- The CN is used only if the certificate has no SAN extension at all.
+- Each certificate's issuer must be the next one's subject. Names compare by
+  RFC 5280 section 7.1, ignoring ASCII case, extra spaces and the string type,
+  also for trust anchors.
+- Name constraints cover IP addresses, directory names, wildcard names and every
+  SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
+  not evaluated, such as an email address, is refused.
+- The work of checking name constraints is limited by the length of the names,
+  not only by their number (`NameConstraintsTooComplex`). About a hundred
+  ordinary host names against 450 subtrees fit. Every name costs something, even
+  if no constraint has its form. Under name constraints, a DNS
+  name over 253 bytes is refused.
+- Two certificate names over 4096 bytes match only if they are byte for byte the
+  same.
+- At most 16 SCT signatures are checked in a handshake; more SCTs from trusted
+  logs do not count.
+- The peer's CertificateVerify is checked before its OCSP response, its SCTs and
+  the CRLs. If several are wrong, the error is now `InvalidSignature`, and
+  `on_sct_list` is called only for a server that has the certificate's key.
+- Chain signatures are checked from the trust anchor down, and not at all if the
+  anchor is not trusted. A chain with several defects can fail with another
+  error than before, such as `UntrustedRoot` instead of `BadSignature`.
+- An intermediate's extended key usage limits what it can issue, and the root's
+  path length is enforced. Self-issued CAs do not count toward a path length.
+- `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
+  policy tree is not computed. So are policy mappings to or from anyPolicy
+  (`InvalidPolicyMapping`).
+- An RSA-PSS signature whose parameters are missing, malformed or name something
+  other than what was signed is refused. The parameters were ignored.
+- A certificate or CRL whose inner and outer signature algorithms differ does
+  not parse, nor does a certificate with a malformed extension that the library
+  reads or without a readable signature.
+- In FIPS mode an ML-DSA issuer key must hold a key of that algorithm.
 
 ### Changed
 
+- **Builds with `-Dfips=true` need the shared OpenSSL libraries** (`libcrypto` and
+  `libssl` as `.so`, `.dylib` or `.dll`). They used to link a static
+  `libcrypto.a` if that was found first, which could differ from the validated
+  provider module. If the prefix in `-Dopenssl_path` holds only static libraries, the
+  build now fails; build OpenSSL with `enable-fips shared`. The shared libraries
+  must also be present where the program runs.
+- New errors. An exhaustive `switch` over these sets no longer compiles until it
+  handles them:
+  - `HandshakeError`: `UnsolicitedExtension`, `CertificateRevoked`,
+    `CrlValidationFailed`, `SctVerificationFailed` and `NoSharedGroup`.
+  - Functions of `record.AeadCipher`: `CryptoBackendFailure`. It is in the set in
+    every build, but only a FIPS provider can cause it.
+  - `ocsp.OcspError` and `ocsp.ComputeDigestError`: `DigestFailed`.
+  - `ocsp.OcspError`: `Sha1CertId` and `OutOfMemory`.
+  - `crl.CheckError`: `CrlIssuerNotAuthorized` and `CrlUnsupported`.
+  - `sct.SctError`: `OutOfMemory`.
+- `x509.parseCertSignature` also returns `algo`, the whole AlgorithmIdentifier.
+- Two promises for later versions: the mapping from errors to alerts
+  (`alert.fromHandshakeError`) stays public, and the callback
+  `on_ticket_info` stays optional.
+- Decoding transport parameters fails if one appears twice or if bytes follow an
+  integer value (RFC 9000 section 7.4).
+- Encoding and decoding transport parameters fails if `initial_max_streams_bidi`
+  or `initial_max_streams_uni` is above 2^60 (RFC 9000 section 18.2).
+- A parsed ClientHello keeps the first 16 PSK identities and binders, the only
+  ones a server uses. It copied all, up to 0.7 MB for one message. The rest are
+  still checked. `binders_len` in `tls13_full.PreSharedKey` and
+  `ClientHelloPreSharedKeyView` counts the binders of all. It has no default, so
+  code that builds one of these structs itself must set it.
+- A ClientHello with bytes after the binders inside `pre_shared_key` is refused
+  with `TooShort` (alert `decode_error`). It failed later, at the binder.
+- `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
+  It worked from `on_secret_available`, before our Finished was sent.
+- A client refuses handshake input until its ClientHello is queued.
+- Parsed ClientHellos are logged at debug level, not as errors.
+- An external PSK is used with SHA-256 unless the new `Config.external_psk_hash`
+  says otherwise (RFC 8446 section 4.2.11). It used to take the hash of the
+  negotiated or first configured cipher suite. **If you use an external PSK with
+  a SHA-384 suite**, set `external_psk_hash = .sha384` on client and server.
+  Otherwise the PSK is not used: the handshake needs a certificate or fails. A
+  server uses the PSK only if the first suite it shares with the client has that
+  hash.
+- A client no longer offers a ticket whose hash fits none of its cipher suites.
+- In `.quic` mode alerts are no longer queued for `pollCrypto`: a CRYPTO stream
+  carries none (RFC 9001 section 4.8). The new `Context.sentAlert` returns the
+  description for CONNECTION_CLOSE. **If you send the output of `pollCrypto` over
+  something other than QUIC**, set `transport_mode = .tls` to keep the alerts.
+- `localTransportParameters` and `metadataView` return the parameters from
+  `Config` before they are sent, and on a client.
+- An endpoint no longer tries to sign with a key it cannot use: ML-DSA, or P-384
+  and RSA without `-Dfips=true`. A client then sends an empty Certificate; its
+  handshake failed even if the server only asked for a certificate. A server
+  fails with `NoSignatureScheme` instead of `Unsupported` or
+  `UnexpectedAlgorithm`, and still resumes sessions.
+- A server without a key exchange group in common with the client fails with the
+  new `HandshakeError.NoSharedGroup` and the alert `handshake_failure`.
+- Refused ClientHellos, refused 0-RTT and installed secrets are logged at debug
+  level only, so that nobody can fill a server's log. Log the error of
+  `processCrypto` if you need them.
+- With `Config.resumption_cipher_suite` set, a client offers 0-RTT only if it
+  still has that suite, and refuses a server that accepts 0-RTT with another.
+- The TLS record helpers apply the limits of RFC 8446 section 5.
+  `packInnerPlaintext` and `unpackInnerPlaintext` take up to 2^14 bytes of
+  content, one more than before, and only the types `alert`, `handshake` and
+  `application_data`. `encodePlaintext` takes up to 2^14 + 256 bytes for
+  `application_data`. `decodePlaintext` refuses larger records and accepts any
+  legacy version, so `LegacyVersion` is now a non-exhaustive enum.
 - The client asks for a stapled OCSP response (`status_request`) with
   `require_ocsp` or `trusted_ct_logs`, and for SCTs
   (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
@@ -52,6 +206,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A server resumes with a client that sends no `signature_algorithms`, or none
+  the server supports: it needs no signature then. Without a PSK a missing
+  extension is now `MissingSignatureAlgorithms` (alert `missing_extension`)
+  instead of `NoSignatureScheme` (RFC 8446 section 9.2).
+- The first alert is final. A later `sendCloseNotify` or `sendFatalAlert` replaced
+  `sentAlert` and, in `.tls` mode, queued a second alert.
+- In `.tls` mode, `sendCloseNotify` during a handshake queues its alert at the
+  current level instead of Application, where no key exists yet. A server that
+  fails after the client's Finished queues its alert at Application instead of
+  Handshake.
+- A server with `server_cert_der` but no `server_key_der` fails a full handshake
+  with `MismatchedCertificateAndKey` (alert `internal_error`), before it answers.
+  It was `UnexpectedMessage`, which blames the client.
+- Out of memory during certificate validation is `OutOfMemory`, not
+  `CertificateValidationFailed`, `OcspValidationFailed` or `SctParsingFailed`.
+- A client that offered a ticket failed with `InvalidSignature` when the server
+  declined it and chose a cipher suite with another hash than the client's
+  first. Tickets from a SHA-384 connection only worked with a SHA-384 suite
+  listed first.
+- A server refused honest clients: in `.tls` mode those without ALPN, and in
+  both modes those with a ticket of another hash or an empty key share list.
 - OCSP responses signed by a delegated responder were always refused, and so
   was any staple when the server sent only its leaf certificate.
 - A failed allocation while a ClientHello or a certificate was parsed leaked
@@ -63,46 +238,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calling `sendKeyUpdate` from `on_secret_available` corrupted the outer call.
 - The phase becomes `post_handshake` when the peer sends a message after the
   handshake.
+- Running out of memory while a signature on a certificate, CRL, OCSP response or
+  SCT is checked no longer counts as a bad signature: the check needs no memory
+  from the allocator.
 - `expandLabelHash` returns an error for more than 65535 bytes of output. It
   panicked, or used a wrong length in ReleaseFast.
 
-### Certificate validation
-
-Each of these can refuse a peer that was accepted before:
-
-- An IP address as server name must be in an iPAddress SAN. DNS names and the
-  CN no longer match it; `*.0.2.1` matched 192.0.2.1.
-- The CN is used only if the certificate has no SAN extension at all.
-- Each certificate's issuer must be the next one's subject. Names compare by
-  RFC 5280 section 7.1, ignoring ASCII case, extra spaces and the string type,
-  also for trust anchors.
-- Name constraints cover IP addresses, directory names, wildcard names and every
-  SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
-  not evaluated, such as an email address, is refused.
-- An intermediate's extended key usage limits what it can issue, and the root's
-  path length is enforced. Self-issued CAs do not count toward a path length.
-- `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
-  policy tree is not computed. So are policy mappings to or from anyPolicy
-  (`InvalidPolicyMapping`).
-- An RSA-PSS signature whose parameters are missing, malformed or name something
-  other than what was signed is refused. The parameters were ignored.
-- A certificate or CRL whose inner and outer signature algorithms differ does
-  not parse, nor does a certificate with a malformed extension that the library
-  reads or without a readable signature.
-- In FIPS mode an ML-DSA issuer key must hold a key of that algorithm.
-
-These accept valid peers that were refused:
+These valid peers were refused:
 
 - RSA-PSS signatures on certificates, CRLs and OCSP responses may use SHA-384 or
   SHA-512, or a salt shorter than the digest. SHA-1 and longer salts stay
   refused.
 - Certificates with more than 32 subject alternative names (SEC-101).
+- A server name with a trailing dot, such as `example.com.`.
 - Chains whose CA encodes its name differently in its own certificate.
 - With several trust anchors of the same name, the one that signed the chain is
   used, not the first.
 
 ### Added
 
+- `Config.server_intermediates_der` and `Config.client_intermediates_der`: the
+  intermediates to send after the own certificate. Until now only that one was
+  sent, and peers that know only the root refused a certificate issued by an
+  intermediate. An unusable list makes `Context.init` return the new
+  `ConfigError.InvalidIntermediates`.
 - `x509.verifySignedData`, `Certificate.sig_algo` and `crl.CertificateList.algo`.
   Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
   which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a
@@ -114,6 +273,24 @@ These accept valid peers that were refused:
   only that way, so `require_scts` refuses their servers.
 - `on_ticket_info`, `TicketInfo`, `resumption_ticket_age_ms`,
   `recordEarlyData`, `Context.early_data` and `EarlyDataStatus`.
+- `zero_rtt.AntiReplayStore` and `replay_period_ms`: an anti-replay store for
+  all connections of a server.
+- `ClientHello.key_share_empty`.
+- `record.AeadCipher.initInPlace`: like `init`, without another copy of the key.
+- `crl.requireNotRevoked`: the CRL check of the handshake.
+- `sct.verify` with `sct.LogKey` and `sct.SignedEntry`, `ocsp.findSctList` and
+  `ocsp.mustStaple`.
+- `x509.namesMatch`, `x509.checkIpNameConstraints`,
+  `x509.NameConstraints.deinit` and `sig.rsaKeySizeAccepted`.
+- `Config.external_psk_hash`, `Config.resumption_cipher_suite`, and
+  `Context.earlyDataCipherSuite`: the suite that protects early data.
+- `Context.resumptionPsk`: the PSK of a ticket (RFC 8446 section 4.6.1). Until now
+  an application could not compute it.
+- `Context.sentAlert` and `HandshakeError.NoSharedGroup`.
+- `zero_rtt.AntiReplayStore(N).initWithClock`, `record.max_ciphertext_fragment`,
+  and `sig.canSign`.
+- Internal, though public: `tls13.insecureModePermitted` (since 0.1.32),
+  `tls13_full.sniHostName` and `x509.findIssuingAnchor`.
 
 ## [0.1.32] - 2026-12-22
 
@@ -206,6 +383,9 @@ These accept valid peers that were refused:
 - Out-of-order messages fail with `UnexpectedMessage` before they are parsed.
   A second ClientHello no longer gives `DuplicateClientHello`, and a
   CertificateVerify before Certificate no longer gives `MissingCertificate`.
+- An unknown handshake type (`UnknownHandshakeType`) and EndOfEarlyData over QUIC
+  (`ProtocolViolation`) give the alert `unexpected_message` instead of
+  `internal_error`.
 - `processCrypto` returns `HandshakeError.ConnectionClosed` when a callback
   closed the connection.
 - After an error during the handshake, `pollCrypto` returns only the alert;
@@ -351,6 +531,14 @@ These accept valid peers that were refused:
 - Replace `ztls.parallel.verifyRsaPssWithHash(Sha256, in, alloc)` with `ztls.sig.rsaPssVerifyGeneric(Sha256, spki, msg, sig, alloc)` (single-shot) or hand-roll a thread pool driver around the same call.
 - Replace `ztls.parallel.parallelCertificateValidate` with serial `ztls.x509.validateChain` calls or your own pool driver.
 - `getPool` / `deinitPool` callers should remove the calls; there is no global pool to free anymore.
+
+## [0.1.2] - 2026-04-21
+
+### Removed (BREAKING)
+
+- `tls13.Engine`, `TicketStore`, `TicketEntry`, `encodeMinimalClientHello` and
+  `encodeMinimalServerHello`. Use `tls13.Context`; see
+  `docs/ENGINE_TO_CONTEXT_MIGRATION.md`.
 
 ## [0.1.1] - 2026-04-27
 

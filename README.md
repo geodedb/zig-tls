@@ -1,6 +1,6 @@
 # ztls
 
-A **TLS 1.3** implementation for QUIC written in Zig, strictly adhering to RFC 8446 (TLS 1.3) and RFC 9001 (QUIC-TLS).
+A **TLS 1.3** implementation for QUIC and TCP written in Zig, strictly adhering to RFC 8446 (TLS 1.3) and RFC 9001 (QUIC-TLS).
 
 ## Status
 
@@ -24,7 +24,7 @@ record.
 ✅ **RFC Compliant** - Implements TLS 1.3 (RFC 8446) and QUIC-TLS (RFC 9001)
 ✅ **Few Dependencies** - The Zig standard library plus the `thread_pool` package; `-Dfips=true` also needs the `fips` package and OpenSSL
 ✅ **Interop Tested** - Conformance tests against BoringSSL and OpenSSL
-✅ **QUIC Native** - Designed for QUIC integration, no traditional record layer
+✅ **QUIC Native** - Designed for QUIC integration; `Config.transport_mode = .tls` runs the handshake over TCP records
 ✅ **Tested** - Unit tests, RFC test vectors and conformance tests
 
 ## Quick Start
@@ -42,6 +42,8 @@ zig build test
 
 - **Zig 0.16.0** or compatible
 - **OpenSSL development libraries** (optional, for conformance tests)
+- **OpenSSL 3.x with the FIPS provider, as shared libraries** (only for
+  `-Dfips=true`; static libraries are not accepted, see [docs/FIPS.md](docs/FIPS.md))
 
 ## Building
 
@@ -96,9 +98,9 @@ print the current test counts.
   - Cryptographic operations (HKDF, AEAD, signatures)
   - X.509 certificate validation and chain building
   - Advanced X.509 extensions (OCSP, CRL, AIA, name constraints, policies)
-  - TLS 1.3 protocol compliance (extensions, handshake flows)
-  - Security testing (fuzzing, input validation)
-  - Post-quantum algorithm readiness (parsing-only)
+  - TLS 1.3 protocol compliance (PSK, tickets, 0-RTT, key updates)
+- **Security tests** - Hostile peers and malformed input (`tests/security/`), and
+  parsers fed with mutated messages (`tests/fuzz/`)
 
 ## Project Structure
 
@@ -170,7 +172,12 @@ fn connect(allocator: std.mem.Allocator, transport_params: []const u8) !void {
 ```
 
 The client needs a trust anchor: set `Config.trusted_ca_der` or install a
-callback with `tls.x509.setTrustStore`.
+callback with `tls.x509.setTrustStore`. The callback sees only keys, so it must
+trust only unconstrained roots.
+
+Revoked certificates are accepted unless you set `Config.crls_der` or
+`Config.require_ocsp`. See [docs/API.md](docs/API.md) for plain TLS, mTLS,
+session resumption and 0-RTT.
 
 ## Architecture
 
@@ -187,6 +194,7 @@ callback with `tls.x509.setTrustStore`.
 - **Certificate Validation** - X.509 parsing with SNI matching and validity checks
 - **Key Exchange** - X25519; X25519MLKEM768 under `-Dfips=true`. P-256 and P-384 key exchange is not implemented
 - **Signature Verification** - ECDSA (P-256, P-384), RSA-PSS, Ed25519
+- **Certificate Chains** - Servers and clients send their certificate with the intermediates from `Config.server_intermediates_der` / `client_intermediates_der`
 - **Signing (server and client certificates)** - Ed25519 and ECDSA P-256. ECDSA P-384 and RSA-PSS keys can sign only under `-Dfips=true`
 
 ## Conformance Testing
@@ -195,15 +203,14 @@ The project includes comprehensive conformance tests to ensure compatibility wit
 
 ### BoringSSL Conformance
 
-- HKDF-Extract and HKDF-Expand parity
+- HKDF-Extract and HKDF-Expand-Label parity
 - QUIC initial secret derivation (RFC 9001)
-- AEAD cipher compatibility
 - Alert code mapping
 
 ### OpenSSL 3.x Conformance
 
-- EVP API compatibility
-- Cipher suite availability
+- Records protected with AES-GCM and ChaCha20-Poly1305
+- Signatures of certificates and CertificateVerify
 - Hash function parity
 - Key update procedures
 
@@ -261,10 +268,10 @@ make clean build
 - HKDF key schedule, including HKDF-Expand-Label (RFC 8446 §7, RFC 9001 §5.1)
 - AEAD record protection (AES-GCM, ChaCha20-Poly1305)
 - X.509 certificate parsing and chain validation
-- OCSP staple validation and SCT list parsing
+- OCSP staple validation, SCT signature verification and CRL checks of the leaf, all off by default
 - Signature verification (ECDSA, RSA-PSS, Ed25519)
 - Alert protocol
-- 0-RTT anti-replay
+- 0-RTT with an anti-replay store, off by default
 - QUIC integration interfaces
 
 ### 🚧 Future Work

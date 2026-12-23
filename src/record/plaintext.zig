@@ -47,6 +47,8 @@ pub const LegacyVersion = enum(u16) {
     tls_1_0 = 0x0301,
     tls_1_1 = 0x0302,
     tls_1_2 = 0x0303,
+    /// A peer may send any value, which is ignored (RFC 8446 §5.1).
+    _,
 };
 
 /// Default legacy version for TLS 1.3 records (0x0303 = TLS 1.2).
@@ -86,10 +88,14 @@ pub const ContentType = enum(u8) {
 /// RFC 8446 §5.1 - "The length MUST NOT exceed 2^14 bytes"
 pub const max_plaintext_fragment = 16384; // 2^14 bytes
 
-/// Maximum padding length for TLSInnerPlaintext.
-///
-/// RFC 8446 allows padding up to 2^14 bytes to obscure content length.
-/// We enforce the same bound as plaintext fragments for validation consistency.
+/// Maximum TLSCiphertext fragment length (2^14 + 256 bytes, RFC 8446 §5.2).
+pub const max_ciphertext_fragment = max_plaintext_fragment + 256;
+
+/// Maximum length of an encoded TLSInnerPlaintext (2^14 + 1 bytes, RFC 8446
+/// §5.4): the content, its type byte and the padding.
+const max_inner_plaintext = max_plaintext_fragment + 1;
+
+/// Maximum padding length for TLSInnerPlaintext, reached with empty content.
 ///
 /// ## RFC Reference
 /// RFC 8446 §5.4 - TLSInnerPlaintext.zeros can be arbitrary length
@@ -99,7 +105,7 @@ pub const max_inner_padding = max_plaintext_fragment;
 ///
 /// Covers record framing errors (RFC 8446 §5.1, §5.4) and AEAD errors (RFC 8446 §5.2, §5.5).
 pub const RecordError = error{
-    /// Record fragment exceeds 2^14 bytes (RFC 8446 §5.1)
+    /// Record exceeds the size limits of RFC 8446 §5.1, §5.2 or §5.4
     FragmentTooLarge,
     /// Record header is incomplete (less than 5 bytes)
     RecordTooShort,
@@ -111,7 +117,7 @@ pub const RecordError = error{
     MissingContentType,
     /// Padding exceeds maximum allowed length
     PaddingTooLarge,
-    /// Legacy version is not a known TLS version
+    /// `parseLegacyVersion` only: not a known TLS version
     UnsupportedLegacyVersion,
     /// AEAD key length doesn't match cipher suite requirements
     InvalidKeyLength,
@@ -154,7 +160,14 @@ pub const PlaintextView = struct {
     fragment: []const u8,
 };
 
-/// Encode a TLSPlaintext record from content type and fragment data.
+/// Largest fragment of a record with this outer type. Application data is never
+/// sent unprotected (RFC 8446 §5.1), so that type marks a TLSCiphertext.
+fn maxFragment(content_type: ContentType) usize {
+    return if (content_type == .application_data) max_ciphertext_fragment else max_plaintext_fragment;
+}
+
+/// Encode a TLSPlaintext record, or a TLSCiphertext record for the type
+/// application_data, from content type and fragment data.
 ///
 /// Creates a complete TLS record with 5-byte header followed by the fragment.
 /// The header format follows RFC 8446 §5.1:
@@ -171,21 +184,21 @@ pub const PlaintextView = struct {
 /// ## Parameters
 /// - `allocator`: Memory allocator for the output buffer
 /// - `content_type`: Record content type (handshake, alert, application_data, etc.)
-/// - `fragment`: Payload data to encode (must not exceed 2^14 bytes)
+/// - `fragment`: Payload data to encode (at most 2^14 bytes, or 2^14 + 256 for
+///   application_data, which must be protected)
 ///
 /// ## Returns
 /// Newly allocated buffer containing the complete TLS record. Caller owns the buffer.
 ///
 /// ## Errors
-/// - `FragmentTooLarge`: Fragment exceeds max_plaintext_fragment (2^14 bytes)
+/// - `FragmentTooLarge`: Fragment exceeds these limits
 /// - `OutOfMemory`: Allocation failed
 ///
 /// ## RFC References
 /// - RFC 8446 §5.1 - TLSPlaintext structure and encoding
 /// - RFC 8446 §5.1 - legacy_record_version must be 0x0303 for TLS 1.3
 pub fn encodePlaintext(allocator: std.mem.Allocator, content_type: ContentType, fragment: []const u8) ![]u8 {
-    // RFC 8446 §5.1 - Fragment length must not exceed 2^14 bytes
-    if (fragment.len > max_plaintext_fragment) return RecordError.FragmentTooLarge;
+    if (fragment.len > maxFragment(content_type)) return RecordError.FragmentTooLarge;
     const header_len: usize = 5;
     var out = try allocator.alloc(u8, header_len + fragment.len);
     // RFC 8446 §5.1 - ContentType byte
@@ -217,7 +230,7 @@ pub fn encodePlaintext(allocator: std.mem.Allocator, content_type: ContentType, 
 /// - `RecordTooShort`: Buffer has less than 5 bytes (incomplete header)
 /// - `LengthMismatch`: Declared length doesn't match actual buffer size
 /// - `InvalidContentType`: ContentType byte is not recognized
-/// - `UnsupportedLegacyVersion`: Legacy version is not a known TLS version
+/// - `FragmentTooLarge`: More than 2^14 bytes, or 2^14 + 256 for application_data
 ///
 /// ## RFC References
 /// - RFC 8446 §5.1 - TLSPlaintext structure and parsing
@@ -236,7 +249,8 @@ pub fn decodePlaintext(data: []const u8) RecordError!PlaintextView {
     if (data.len != total_len) return RecordError.LengthMismatch;
     // RFC 8446 §5.1 - Parse ContentType and legacy_record_version
     const ct = try parseContentType(data[0]);
-    const version = try parseLegacyVersion(data[1], data[2]);
+    const version: LegacyVersion = @enumFromInt(std.mem.readInt(u16, data[1..3], .big));
+    if (declared_len > maxFragment(ct)) return RecordError.FragmentTooLarge;
     // RFC 8446 §5.1 - Extract fragment (zero-copy slice)
     const fragment = data[5..total_len];
     return PlaintextView{
@@ -281,7 +295,7 @@ pub const InnerPlaintext = struct {
 /// ## Parameters
 /// - `allocator`: Memory allocator for the output buffer
 /// - `content_type`: True content type (handshake, application_data, alert)
-/// - `content`: Payload data to pack
+/// - `content`: Payload data to pack (at most 2^14 bytes)
 /// - `padding_len`: Number of zero bytes to append (for traffic analysis resistance)
 ///
 /// ## Returns
@@ -289,8 +303,8 @@ pub const InnerPlaintext = struct {
 ///
 /// ## Errors
 /// - `PaddingTooLarge`: Padding exceeds max_inner_padding
-/// - `FragmentTooLarge`: Total length exceeds max_plaintext_fragment
-/// - `InvalidContentType`: content_type is .invalid
+/// - `FragmentTooLarge`: Content, type byte and padding exceed 2^14 + 1 bytes
+/// - `InvalidContentType`: content_type is not alert, handshake or application_data
 /// - `OutOfMemory`: Allocation failed
 ///
 /// ## RFC References
@@ -299,10 +313,10 @@ pub const InnerPlaintext = struct {
 pub fn packInnerPlaintext(allocator: std.mem.Allocator, content_type: ContentType, content: []const u8, padding_len: usize) ![]u8 {
     // RFC 8446 §5.4 - Validate padding length
     if (padding_len > max_inner_padding) return RecordError.PaddingTooLarge;
-    // RFC 8446 §5.1 - Total cannot exceed record fragment limit
-    if (content.len + 1 + padding_len > max_plaintext_fragment) return RecordError.FragmentTooLarge;
-    // RFC 8446 §5.4 - ContentType must be valid
-    if (content_type == .invalid) return RecordError.InvalidContentType;
+    // RFC 8446 §5.4 - The type byte leaves room for 2^14 bytes of content
+    if (content.len > max_plaintext_fragment or content.len + 1 + padding_len > max_inner_plaintext)
+        return RecordError.FragmentTooLarge;
+    if (!mayBeProtected(content_type)) return RecordError.InvalidContentType;
 
     const total_len = content.len + 1 + padding_len;
     var out = try allocator.alloc(u8, total_len);
@@ -331,7 +345,8 @@ pub fn packInnerPlaintext(allocator: std.mem.Allocator, content_type: ContentTyp
 ///
 /// ## Errors
 /// - `MissingContentType`: Buffer is empty or all zeros (no content type found)
-/// - `InvalidContentType`: Content type byte is not recognized
+/// - `InvalidContentType`: Not alert, handshake or application_data
+/// - `FragmentTooLarge`: Buffer exceeds 2^14 + 1 bytes
 ///
 /// ## RFC References
 /// - RFC 8446 §5.4 - TLSInnerPlaintext structure and parsing
@@ -344,6 +359,7 @@ pub fn packInnerPlaintext(allocator: std.mem.Allocator, content_type: ContentTyp
 pub fn unpackInnerPlaintext(buffer: []const u8) RecordError!InnerPlaintext {
     // RFC 8446 §5.4 - Buffer must contain at least a content type byte
     if (buffer.len == 0) return RecordError.MissingContentType;
+    if (buffer.len > max_inner_plaintext) return RecordError.FragmentTooLarge;
 
     // RFC 8446 §5.4 - Scan backwards to strip zero padding
     var idx = buffer.len;
@@ -356,12 +372,22 @@ pub fn unpackInnerPlaintext(buffer: []const u8) RecordError!InnerPlaintext {
     // RFC 8446 §5.4 - Last non-zero byte is the ContentType
     const ct_byte = buffer[idx - 1];
     const ct = try parseContentType(ct_byte);
+    if (!mayBeProtected(ct)) return RecordError.InvalidContentType;
     // RFC 8446 §5.4 - Everything before content type is the actual content
     const content = buffer[0 .. idx - 1];
     return InnerPlaintext{
         .content_type = ct,
         .content = content,
         .padding_len = pad,
+    };
+}
+
+/// RFC 8446 §5: change_cipher_spec is only ever sent unprotected, and TLS 1.3
+/// has no other types than these.
+fn mayBeProtected(content_type: ContentType) bool {
+    return switch (content_type) {
+        .alert, .handshake, .application_data => true,
+        .invalid, .change_cipher_spec, .heartbeat => false,
     };
 }
 
@@ -382,8 +408,7 @@ pub fn parseContentType(byte: u8) RecordError!ContentType {
 
 /// Parse legacy version from two bytes (RFC 8446 §5.1).
 ///
-/// Used internally by decodePlaintext.
-/// Public for testing purposes.
+/// `decodePlaintext` does not use it: a receiver must ignore the field.
 pub fn parseLegacyVersion(hi: u8, lo: u8) RecordError!LegacyVersion {
     const value: u16 = (@as(u16, hi) << 8) | @as(u16, lo);
     return switch (value) {

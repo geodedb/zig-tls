@@ -7,6 +7,7 @@
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const zero_rtt = @import("zero_rtt");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
 
@@ -145,6 +146,118 @@ test "early data: a replayed ClientHello is refused on another connection" {
     }
 }
 
+/// The clock of the stores below, in milliseconds.
+const Clock = struct {
+    var now: u64 = 0;
+    fn read() u64 {
+        return now;
+    }
+};
+
+/// How long after its first arrival a ClientHello still has an acceptable
+/// ticket age (RFC 8446 §8.3): from 10 s too early to 10 s too late.
+const replayable_ms = 20_000;
+/// Longer than any store here has to refuse or remember anything.
+const long_ms = 60_000;
+
+fn acceptedWith(store: anytype, hello: []const u8) !bool {
+    var config = fixtures.earlyDataServerConfig(null);
+    config.persistent_anti_replay_store = store.interface();
+    var server = try Context.init(config, fixtures.early_data_callbacks);
+    defer server.deinit();
+    try server.processCrypto(.Initial, hello);
+    // Refused or not, the handshake goes on.
+    try testing.expect(server.secrets.slot(.Handshake, .send).valid);
+    return server.secrets.slot(.Initial, .recv).valid;
+}
+
+test "early data: other hellos do not push a replayable one out of the shared store" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
+    const hello = try client.clientHello(early_hello);
+    Clock.now = 1_000_000;
+    var store = zero_rtt.AntiReplayStore(4).initWithClock(Clock.read);
+    Clock.now += long_ms;
+    try testing.expect(try acceptedWith(&store, hello));
+    // A burst that is larger than the store: what does not fit gets no 0-RTT.
+    var recorded: usize = 0;
+    for (0..8) |i| {
+        if (store.interface().checkAndAdd(@splat(@intCast(i)))) |new| {
+            try testing.expect(new);
+            recorded += 1;
+        } else |err| try testing.expectEqual(error.BackendUnavailable, err);
+    }
+    try testing.expect(!try acceptedWith(&store, hello));
+    try testing.expectEqual(@as(usize, 3), recorded);
+    Clock.now += replayable_ms;
+    try testing.expect(!try acceptedWith(&store, hello));
+    // Once their time is over the entries make room again.
+    Clock.now += long_ms;
+    for (0..4) |i| try testing.expect(try store.interface().checkAndAdd(@splat(@intCast(0x80 + i))));
+    try testing.expectError(error.BackendUnavailable, store.interface().checkAndAdd(@splat(0x99)));
+}
+
+test "early data: a store that has just started refuses what an earlier one may have accepted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
+    const hello = try client.clientHello(early_hello);
+    Clock.now = 0;
+    var store = zero_rtt.AntiReplayStore(4).initWithClock(Clock.read);
+    try testing.expect(!try acceptedWith(&store, hello));
+    Clock.now += replayable_ms;
+    try testing.expect(!try acceptedWith(&store, hello));
+    Clock.now += long_ms;
+    // It was refused, not forgotten.
+    try testing.expect(!try acceptedWith(&store, hello));
+    try testing.expect(try store.interface().checkAndAdd(@splat(1)));
+    // Forgetting everything is a start, too.
+    store.interface().reset();
+    try testing.expect(!try acceptedWith(&store, hello));
+}
+
+test "early data: a hello refused while the store starts is not accepted later" {
+    // The client has sent its data again in 1-RTT by then.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
+    const hello = try client.clientHello(early_hello);
+    Clock.now = 1_000_000;
+    var store = zero_rtt.AntiReplayStore(4).initWithClock(Clock.read);
+    Clock.now += zero_rtt.replay_period_ms - 1000;
+    try testing.expect(!try acceptedWith(&store, hello));
+    Clock.now += 2000;
+    try testing.expect(!try acceptedWith(&store, hello));
+    // Another one is.
+    try testing.expect(try store.interface().checkAndAdd(@splat(1)));
+}
+
+test "early data: a hello refused by a full store is not accepted while it can be replayed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
+    const hello = try client.clientHello(early_hello);
+    Clock.now = 1_000_000;
+    var store = zero_rtt.AntiReplayStore(2).initWithClock(Clock.read);
+    Clock.now += long_ms;
+    for (0..2) |i| try testing.expect(try store.interface().checkAndAdd(@splat(@intCast(i))));
+    Clock.now += zero_rtt.replay_period_ms - 1000;
+    // There is no room to remember it.
+    try testing.expect(!try acceptedWith(&store, hello));
+    // Two seconds later there is.
+    Clock.now += 2000;
+    try testing.expect(!try acceptedWith(&store, hello));
+    try testing.expectError(error.BackendUnavailable, store.interface().checkAndAdd(@splat(8)));
+    // Once that is over and the entries make room, 0-RTT is back.
+    Clock.now += zero_rtt.replay_period_ms + 1;
+    try testing.expect(try store.interface().checkAndAdd(@splat(9)));
+}
+
 test "early data: a client sends the real age of its ticket" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -193,6 +306,7 @@ test "early data: the server confirms it in EncryptedExtensions" {
         defer server.deinit();
         var client = try hostile.Client.init(arena);
         defer client.deinit();
+        if (mode == .tls) client.quic_transport_parameters = null;
         try server.processCrypto(.Initial, try client.clientHello(early_hello));
         try testing.expect(server.secrets.slot(.Initial, .recv).valid);
         try testing.expect(try hostile.offersEarlyData(try poll(arena, &server, .Handshake)));
@@ -263,6 +377,7 @@ const Accepted = struct {
         errdefer self.server.deinit();
         self.client = try hostile.Client.init(arena);
         errdefer self.client.deinit();
+        self.client.quic_transport_parameters = null;
         self.client.psk = &fixtures.psk;
         try self.server.processCrypto(.Initial, try self.client.clientHello(early_hello));
         try self.client.absorbServerFlight(try poll(arena, &self.server, .Initial), try poll(arena, &self.server, .Handshake));
@@ -328,7 +443,7 @@ test "early data: over TLS records the server counts it against the limit" {
         try peer.server.recordEarlyData(500);
         try testing.expectError(error.UnexpectedMessage, peer.server.recordEarlyData(1));
         try testing.expectEqual(tls13.HandshakePhase.terminated, peer.server.phase);
-        try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(peer.arena_state.allocator(), &peer.server, .Handshake));
+        try fixtures.expectAlert(peer.arena_state.allocator(), &peer.server, .Handshake, .{ 2, 10 });
     }
 }
 

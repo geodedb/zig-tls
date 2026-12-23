@@ -200,39 +200,6 @@ test "ensureResponseTypeBasic - non-basic response rejection" {
 }
 
 // ============================================================================
-// Time Validation Tests
-// ============================================================================
-
-test "time validation - valid response times" {
-    const now: i64 = 1700000000; // Some timestamp
-    const produced_at = now - 3600; // 1 hour ago
-    const this_update = now - 3600;
-    const next_update = now + 86400; // Tomorrow
-
-    // Should not error for valid times
-    // Note: These would be used in validateStapledResponse
-    try testing.expect(produced_at <= now + 300); // Within clock skew
-    try testing.expect(this_update <= now + 300);
-    try testing.expect(now <= next_update + 900); // Within staleness window
-}
-
-test "time validation - future producedAt rejection" {
-    const now: i64 = 1700000000;
-    const future_produced = now + 400; // Beyond max clock skew (300s)
-
-    // Should detect future timestamp
-    try testing.expect(future_produced > now + 300);
-}
-
-test "time validation - stale response detection" {
-    const now: i64 = 1700000000;
-    const next_update = now - 1000; // Way past nextUpdate
-
-    // Should detect stale response
-    try testing.expect(now > next_update + 900);
-}
-
-// ============================================================================
 // Certificate ID Matching Tests
 // ============================================================================
 
@@ -435,24 +402,30 @@ test "normalizeInteger - empty input" {
 // Response without nextUpdate (RFC 6960 §4.2.2.1)
 // ============================================================================
 
-/// Validate the OpenSSL-made response that has no nextUpdate at `now`.
-/// Fixtures: tests/test_certs/gen_ocsp_no_next_update.sh.
-fn validateNoNextUpdate(now: i64) !void {
+/// Validate one of the responses signed by the CA itself at `now`. `set` names
+/// the fixtures: `<set>_ca.der` and `<set>_leaf.der`.
+fn validateAt(comptime set: []const u8, comptime response: []const u8, now: i64) !void {
     const a = testing.allocator;
-    const leaf_der = @embedFile("test_certs/ocsp_nnu_leaf.der");
-    const ca_der = @embedFile("test_certs/ocsp_nnu_ca.der");
+    const leaf_der = @embedFile("test_certs/" ++ set ++ "_leaf.der");
+    const ca_der = @embedFile("test_certs/" ++ set ++ "_ca.der");
     const leaf = try x509.parseCert(a, leaf_der);
     defer leaf.deinit(a);
     const ca = try x509.parseCert(a, ca_der);
     defer ca.deinit(a);
     return ocsp.validateStapledResponse(
         a,
-        @embedFile("test_certs/ocsp_nnu_response.der"),
+        @embedFile("test_certs/" ++ response ++ ".der"),
         &leaf,
         leaf_der,
         .{ .cert = &ca, .der = ca_der },
         now,
     );
+}
+
+/// The OpenSSL-made response that has no nextUpdate.
+/// Fixtures: tests/test_certs/gen_ocsp_no_next_update.sh.
+fn validateNoNextUpdate(now: i64) !void {
+    return validateAt("ocsp_nnu", "ocsp_nnu_response", now);
 }
 
 /// thisUpdate of ocsp_nnu_response.der: 2026-12-22T23:29:48Z.
@@ -466,6 +439,48 @@ test "validateStapledResponse - no nextUpdate: accepted for a day after thisUpda
 test "validateStapledResponse - no nextUpdate: stale after a day" {
     try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 24 * 60 * 60 + 1));
     try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 5 * 365 * 24 * 60 * 60));
+}
+
+// ============================================================================
+// Times and status of a response with nextUpdate (RFC 6960 §3.2, §4.2.2.1)
+// ============================================================================
+
+/// producedAt and thisUpdate of ocsp_response_good.der (gen_ocsp.sh),
+/// 2026-06-10T21:30:07Z, and its nextUpdate, 2036-06-07T21:30:07Z.
+const good_this_update: i64 = 1781127007;
+const good_next_update: i64 = 2096487007;
+
+fn validateGood(now: i64) !void {
+    return validateAt("ocsp", "ocsp_response_good", now);
+}
+
+test "validateStapledResponse - accepted from producedAt to nextUpdate, with a margin" {
+    try validateGood(good_this_update);
+    try validateGood(good_next_update);
+    // Five minutes for a slow clock, fifteen after nextUpdate.
+    try validateGood(good_this_update - 5 * 60);
+    try validateGood(good_next_update + 15 * 60);
+}
+
+test "validateStapledResponse - producedAt in the future is refused" {
+    try testing.expectError(error.FutureProducedAt, validateGood(good_this_update - 5 * 60 - 1));
+}
+
+test "validateStapledResponse - stale after nextUpdate" {
+    try testing.expectError(error.StaleResponse, validateGood(good_next_update + 15 * 60 + 1));
+}
+
+// ocsp_tm_*: tests/test_certs/gen_ocsp_times.py.
+
+test "validateStapledResponse - thisUpdate in the future is refused" {
+    const this_update: i64 = 2524608000; // 2050-01-01
+    try validateAt("ocsp_tm", "ocsp_tm_future", this_update - 5 * 60);
+    try testing.expectError(error.FutureThisUpdate, validateAt("ocsp_tm", "ocsp_tm_future", this_update - 5 * 60 - 1));
+}
+
+test "validateStapledResponse - status unknown is refused" {
+    const now: i64 = 1893456000; // 2030-01-01
+    try testing.expectError(error.CertStatusUnknown, validateAt("ocsp_tm", "ocsp_tm_unknown", now));
 }
 
 // ============================================================================
@@ -529,6 +544,46 @@ test "validateStapledResponse - including the issuer's certificate does not repl
     var tampered = issuer_signed.*;
     tampered[cert_at - 9] ^= 1; // before the two 4-byte headers: last signature byte
     try testing.expectError(error.SignatureInvalid, validateDelegatedDer(&tampered));
+}
+
+test "validateStapledResponse - out of memory is not the responder's fault" {
+    const a = testing.allocator;
+    const now: i64 = 1812585600; // 2027-06-10
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/ocsp_dg_leaf.der"));
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, @embedFile("test_certs/ocsp_dg_ca.der"));
+    defer ca.deinit(a);
+
+    // Two certificates: one whose SAN needs memory, then the signer's.
+    const signed = @embedFile("test_certs/ocsp_dg_direct_cert.der");
+    const response = try withCertificateFirst(a, signed, @embedFile("test_certs/ocsp_dg_ca.der"), @embedFile("test_certs/ocsp_dg_leaf.der"));
+    defer a.free(response);
+    try ocsp.validateStapledResponse(a, response, &leaf, "", .{ .cert = &ca }, now);
+    var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, ocsp.validateStapledResponse(failing.allocator(), response, &leaf, "", .{ .cert = &ca }, now));
+}
+
+/// `response` with `added` in front of `present`, the only certificate in it.
+fn withCertificateFirst(a: std.mem.Allocator, response: []const u8, present: []const u8, added: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, response, present).?;
+    const out = try std.mem.concat(a, u8, &.{ response[0..at], added, response[at..] });
+    // Every element open at `at` grows; walk down to them.
+    var pos: usize = 0;
+    while (pos < at) {
+        const long = response[pos + 1] >= 0x80;
+        const size: usize = if (long) response[pos + 1] & 0x7F else 0;
+        const header = 2 + size;
+        const length = if (long) std.mem.readVarInt(usize, response[pos + 2 ..][0..size], .big) else response[pos + 1];
+        const end = pos + header + length;
+        if (end <= at) {
+            pos = end; // ends before the certificate
+            continue;
+        }
+        if (size != 2) return error.TestUnsupportedLength;
+        std.mem.writeInt(u16, out[pos + 2 ..][0..2], @intCast(length + added.len), .big);
+        pos += header;
+    }
+    return out;
 }
 
 test "extractCertFromSequence - returns the complete certificate, header included" {

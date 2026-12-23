@@ -237,6 +237,82 @@ test "RFC 5280 §4.2.1.10: the work of checking many names is bounded" {
     );
 }
 
+test "PERF-266: a name costs work even if no constraint has its form" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const nc = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    const too_complex = error.NameConstraintsTooComplex;
+    // 16 for each: 4,000,000 allows a quarter of a million in one chain.
+    for ([_][]const u8{ "\x82\x01a", "\x86\x01a", "\x88\x01\x01" }) |name| {
+        const many = try a.alloc([]const u8, 250_001);
+        @memset(many, name);
+        try std.testing.expectError(too_complex, f.check(nc, leaf, many, ""));
+        try f.check(nc, leaf, many[0..200_000], "");
+    }
+}
+
+// SEC-160. All of these stay far below the number of comparisons that used to
+// be the only limit, so they fail only if the length of the names counts too.
+test "SEC-160: the work of checking names is bounded by their length" {
+    const too_complex = error.NameConstraintsTooComplex;
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const long_name = ("a" ** 60 ++ ".") ** 4 ++ "test"; // 248 bytes
+
+    // Long names against short constraints: 60,000 comparisons.
+    var names: [200][]const u8 = undefined;
+    for (&names) |*n| n.* = try b.dns(a, long_name);
+    var trees: [300][]const u8 = undefined;
+    for (&trees, 0..) |*t, i| t.* = try b.dns(a, try std.fmt.allocPrint(a, "d{d}.example", .{i}));
+    const many = try b.constraints(a, &.{}, &trees);
+    try std.testing.expectError(too_complex, f.check(many, leaf, &names, ""));
+
+    // Short names against one long constraint: 200 comparisons.
+    var short: [200][]const u8 = undefined;
+    for (&short, 0..) |*n, i| n.* = try b.dns(a, try std.fmt.allocPrint(a, "h{d}.good.test", .{i}));
+    const dots = try b.constraints(a, &.{}, &.{ try b.dns(a, "x" ++ "." ** 30_000), try b.dns(a, "y" ++ "." ** 30_000) });
+    try std.testing.expectError(too_complex, f.check(dots, leaf, &short, ""));
+
+    // A long directory name, which is folded for every constraint: 300.
+    var dirs: [300][]const u8 = undefined;
+    for (&dirs, 0..) |*t, i| t.* = try b.dirName(a, try b.cn(a, try std.fmt.allocPrint(a, "d{d}", .{i})));
+    const spaces = try b.cn(a, " " ** 30_000 ++ "leaf");
+    try std.testing.expectError(too_complex, f.check(try b.constraints(a, &.{}, &dirs), spaces, &.{}, ""));
+
+    // Ordinary names in such numbers stay valid.
+    try f.check(many, leaf, short[0..100], "h0.good.test");
+}
+
+test "SEC-160: a dNSName longer than any host name does not pass name constraints" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const nc = try b.constraints(a, &.{}, &.{try b.dns(a, "bad.test")});
+    const longest = "a." ** 124 ++ "abcde"; // 253 bytes
+    try f.check(nc, leaf, &.{try b.dns(a, longest)}, "");
+    try f.check(nc, leaf, &.{try b.dns(a, longest ++ ".")}, "");
+    for ([_][]const u8{ longest ++ "f", longest ++ "..", "." ** 32_000 }) |name| {
+        try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, name)}, ""));
+    }
+}
+
+test "SEC-160: names of unusual size match only byte for byte" {
+    const x509 = @import("x509");
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const short = try b.cn(a, "Example  CA");
+    try std.testing.expect(x509.namesMatch(short, try b.cn(a, "example CA")));
+    const long = try b.cn(a, "Example" ++ " " ** 5_000 ++ "CA");
+    try std.testing.expect(x509.namesMatch(long, long));
+    try std.testing.expect(!x509.namesMatch(long, short));
+}
+
 test "RFC 5280 §4.2.1.10: a dNSName or iPAddress with a constructed tag is constrained" {
     // The SAN parser goes by tag number, so such names do authenticate a host.
     var f = Fixture.init();
@@ -256,4 +332,50 @@ test "RFC 5280 §4.2.1.10: a wildcard that covers an excluded host is rejected" 
     const leaf = try b.cn(a, "leaf");
     try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, "*.good.test")}, "host.good.test"));
     try f.check(nc, leaf, &.{try b.dns(a, "*.sub.good.test")}, "h.sub.good.test");
+}
+
+test "RFC 5280 §4.2.1.10: a trailing dot does not escape a constraint" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    // No server name, as for a client certificate, so only constraints decide.
+    for ([_][]const u8{ "bad.test", "bad.test.", ".bad.test", "x.bad.test" }) |excluded| {
+        const nc = try b.constraints(a, &.{}, &.{try b.dns(a, excluded)});
+        for ([_][]const u8{ "x.bad.test", "x.bad.test.", "x.bad.test..", "*.bad.test." }) |san| {
+            try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, san)}, ""));
+        }
+        try f.check(nc, leaf, &.{try b.dns(a, "good.test")}, "");
+    }
+    const no_v4 = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(no_v4, leaf, &.{try b.dns(a, "10.0.0.1.")}, ""));
+}
+
+test "RFC 4291 §2.5.5.2: an IPv4-mapped address does not escape IPv4 constraints" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const prefix = [_]u8{0} ** 10 ++ [_]u8{0xff} ** 2;
+    const mapped = [_][]const u8{try b.ip(a, &(prefix ++ [_]u8{ 10, 0, 0, 1 }))};
+    const mapped_other = [_][]const u8{try b.ip(a, &(prefix ++ [_]u8{ 192, 0, 2, 1 }))};
+    const v4 = [_][]const u8{try b.ip(a, &.{ 10, 0, 0, 1 })};
+    const all_v6 = try b.ip(a, &([_]u8{0} ** 32));
+
+    const no_net10 = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(no_net10, leaf, &mapped, "::ffff:10.0.0.1"));
+    try f.check(no_net10, leaf, &mapped_other, "::ffff:192.0.2.1");
+
+    // Permitting every IPv6 address does not widen the IPv4 ones.
+    const some_v4 = try b.constraints(a, &.{ try b.ip(a, &net10), all_v6 }, &.{});
+    try f.check(some_v4, leaf, &mapped, "::ffff:10.0.0.1");
+    try std.testing.expectError(violation, f.check(some_v4, leaf, &mapped_other, "::ffff:192.0.2.1"));
+
+    // The other way round: the subtree is written as mapped addresses.
+    const mapped_net10 = prefix ++ [_]u8{ 10, 0, 0, 0 } ++ [_]u8{0xff} ** 13 ++ [_]u8{0} ** 3;
+    const no_mapped = try b.constraints(a, &.{}, &.{try b.ip(a, &mapped_net10)});
+    try std.testing.expectError(violation, f.check(no_mapped, leaf, &v4, "10.0.0.1"));
+    try std.testing.expectError(violation, f.check(no_mapped, leaf, &mapped, "::ffff:10.0.0.1"));
+    // Excluding all of IPv6 is common and says nothing about IPv4.
+    try f.check(try b.constraints(a, &.{}, &.{all_v6}), leaf, &v4, "10.0.0.1");
 }

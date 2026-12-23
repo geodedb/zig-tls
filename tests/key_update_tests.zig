@@ -17,6 +17,13 @@ const key_schedule = @import("quic_tls");
 // Key Update API Tests
 // ============================================================================
 
+/// What a finished handshake leaves behind, besides the secrets.
+fn completeHandshake(ctx: *tls13.Context) void {
+    ctx.phase = .application_ready;
+    ctx.flags.peer_finished_verified = true;
+    ctx.flags.local_finished_sent = true;
+}
+
 test "Context.sendKeyUpdate - before handshake complete fails" {
     // RFC 8446 §4.6.3: KeyUpdate only valid after handshake complete
 
@@ -57,6 +64,7 @@ test "Context.sendKeyUpdate - queues message" {
     // Simulate handshake complete by installing Application secrets manually
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xAA);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // Send KeyUpdate
@@ -92,6 +100,7 @@ test "Context.sendKeyUpdate - secret rotation" {
     // Install initial Application secret
     var initial_secret = key_schedule.Secret.initZero(.sha256);
     @memset(initial_secret.bytes[0..32], 0xEE);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, initial_secret);
 
     // Capture initial secret value
@@ -131,6 +140,7 @@ test "Context.sendKeyUpdate - both directions" {
     // Simulate handshake complete
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xBB);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // Send first KeyUpdate with request_peer_update=false
@@ -168,6 +178,7 @@ test "Context.sendKeyUpdate - RFC 8446 message format" {
     // Simulate handshake complete
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xFF);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // Send KeyUpdate
@@ -249,6 +260,7 @@ test "Context - generation tracking with sendKeyUpdate" {
     // Install initial application secret (generation 1)
     var initial_secret = key_schedule.Secret.initZero(.sha256);
     @memset(initial_secret.bytes[0..32], 0xAA);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, initial_secret);
 
     try testing.expectEqual(@as(u32, 1), ctx.getKeyGeneration(.Application, .send));
@@ -290,6 +302,7 @@ test "Context - bidirectional generation tracking" {
     // Install send secret
     var send_secret = key_schedule.Secret.initZero(.sha256);
     @memset(send_secret.bytes[0..32], 0xBB);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, send_secret);
 
     gens = ctx.getBidirKeyGenerations(.Application);
@@ -437,6 +450,7 @@ test "Context.checkAndTriggerKeyUpdate - triggers at 90% threshold" {
     // Simulate handshake complete
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xAA);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     const limit: u64 = 1000;
@@ -485,6 +499,7 @@ test "Context.checkAndTriggerKeyUpdate - triggers at 100% threshold" {
 
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xBB);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     const limit: u64 = 1000;
@@ -516,6 +531,7 @@ test "Context.checkAndTriggerKeyUpdate - multiple thresholds" {
 
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xCC);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     const limit: u64 = 10000;
@@ -559,6 +575,7 @@ test "Context.checkAndTriggerKeyUpdate - edge cases" {
 
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xDD);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // Zero limit: should never trigger
@@ -613,6 +630,7 @@ test "Context.checkAndTriggerKeyUpdate - realistic AES-GCM limits" {
 
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xEE);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // RFC 8446 §5.5: AES-GCM confidentiality limit is 2^24 = 16,777,216
@@ -651,6 +669,7 @@ test "Context.checkAndTriggerKeyUpdate - realistic ChaCha20 limits" {
 
     var dummy_secret = key_schedule.Secret.initZero(.sha256);
     @memset(dummy_secret.bytes[0..32], 0xFF);
+    completeHandshake(&ctx);
     ctx.secrets.slot(.Application, .send).store(.Application, .sha256, dummy_secret);
 
     // RFC 8446 §5.5: ChaCha20-Poly1305 confidentiality limit is 2^32

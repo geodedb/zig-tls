@@ -1,17 +1,11 @@
-//! X.509 Certificate Parsing Conformance Tests with OpenSSL
-//!
-//! These tests validate that our X.509 implementation produces identical
-//! parsing results to OpenSSL for real certificates. We generate test
-//! certificates using OpenSSL and verify that our parser extracts the
-//! same fields.
-//!
-//! This ensures interoperability with OpenSSL-based implementations.
+//! X.509 tests with certificates that OpenSSL made: the parsed fields, chain
+//! validation, and for each signature algorithm the same verdict as OpenSSL's
+//! X509_verify.
 
 const std = @import("std");
 const testing = std.testing;
 const x509 = @import("x509");
 const asn1 = @import("asn1");
-const sigmod = @import("sig");
 
 // ============================================================================
 // OpenSSL FFI Declarations
@@ -19,43 +13,15 @@ const sigmod = @import("sig");
 
 const X509_st = opaque {};
 const EVP_PKEY_st = opaque {};
-const X509_NAME_st = opaque {};
-const ASN1_TIME_st = opaque {};
-const STACK_OF_X509_EXTENSION_st = opaque {};
-const X509_EXTENSION_st = opaque {};
-const ASN1_OBJECT_st = opaque {};
-const ASN1_STRING_st = opaque {};
-const BASIC_CONSTRAINTS_st = opaque {};
 
 extern "c" fn d2i_X509(a: ?*?*X509_st, pp: [*c]const [*c]const u8, length: c_long) ?*X509_st;
 extern "c" fn X509_free(a: ?*X509_st) void;
-extern "c" fn X509_get_subject_name(a: ?*const X509_st) ?*X509_NAME_st;
-extern "c" fn X509_get_issuer_name(a: ?*const X509_st) ?*X509_NAME_st;
-extern "c" fn X509_NAME_oneline(a: ?*const X509_NAME_st, buf: [*c]u8, size: c_int) [*c]u8;
-extern "c" fn X509_get_serialNumber(a: ?*const X509_st) ?*const ASN1_STRING_st;
-extern "c" fn X509_get0_notBefore(a: ?*const X509_st) ?*const ASN1_TIME_st;
-extern "c" fn X509_get0_notAfter(a: ?*const X509_st) ?*const ASN1_TIME_st;
 extern "c" fn X509_get_pubkey(a: ?*X509_st) ?*EVP_PKEY_st;
 extern "c" fn EVP_PKEY_free(pkey: ?*EVP_PKEY_st) void;
-extern "c" fn EVP_PKEY_get1_RSA(pkey: ?*EVP_PKEY_st) ?*opaque {};
-extern "c" fn EVP_PKEY_get1_EC_KEY(pkey: ?*EVP_PKEY_st) ?*opaque {};
-extern "c" fn X509_get_ext_count(x: ?*const X509_st) c_int;
-extern "c" fn X509_get_ext(x: ?*const X509_st, loc: c_int) ?*X509_EXTENSION_st;
-extern "c" fn X509_EXTENSION_get_object(ex: ?*const X509_EXTENSION_st) ?*ASN1_OBJECT_st;
-extern "c" fn X509_EXTENSION_get_data(ex: ?*const X509_EXTENSION_st) ?*const ASN1_STRING_st;
-extern "c" fn ASN1_STRING_get0_data(x: ?*const ASN1_STRING_st) [*c]const u8;
-extern "c" fn ASN1_STRING_length(x: ?*const ASN1_STRING_st) c_int;
-extern "c" fn OBJ_obj2nid(o: ?*const ASN1_OBJECT_st) c_int;
 // X509_verify checks `cert`'s signature against `pkey` (the issuer's public
 // key). Returns 1 on success, 0 on failure, <0 on error. This is OpenSSL's
 // single-link signature check — the reference for our verifyCertificateSignedBy.
 extern "c" fn X509_verify(cert: ?*X509_st, pkey: ?*EVP_PKEY_st) c_int;
-
-// OpenSSL NIDs (Numeric IDs) for common OIDs
-const NID_subject_alt_name = 85;
-const NID_basic_constraints = 87;
-const NID_key_usage = 83;
-const NID_ext_key_usage = 126;
 
 // ============================================================================
 // Helper Functions
@@ -245,18 +211,6 @@ test "parseCert - ExtendedKeyUsage conformance with OpenSSL" {
 }
 
 // ============================================================================
-// Time Parsing Conformance Tests
-// ============================================================================
-
-test "parseDerTime conformance - UTCTime with OpenSSL" {
-    // Compare our UTCTime parsing with OpenSSL's ASN1_TIME_to_tm
-}
-
-test "parseDerTime conformance - GeneralizedTime with OpenSSL" {
-    // Compare our GeneralizedTime parsing with OpenSSL
-}
-
-// ============================================================================
 // Certificate Chain Validation Conformance Tests
 // ============================================================================
 
@@ -319,10 +273,6 @@ test "validateChain conformance - signature verification" {
     try testing.expectEqual(ossl, ours);
 }
 
-test "validateChain conformance - path validation" {
-    // Ensure path validation (path length, CA constraints) matches OpenSSL
-}
-
 // ============================================================================
 // Signature Algorithm Conformance Tests
 // ============================================================================
@@ -346,117 +296,6 @@ test "verifyCertificateSignedBy conformance - RSA PKCS#1 v1.5 (NEWGAP-01)" {
     // key) must be rejected by both.
     try assertSignatureAgrees(TEST_CERT_RSA_2048, TEST_CERT_RSA_2048);
     try assertSignatureAgrees(TEST_CERT_RSA_2048, TEST_CERT_ED25519_SELF_SIGNED);
-}
-
-// ============================================================================
-// Real-World Certificate Tests
-// ============================================================================
-
-test "parseCert - Let's Encrypt certificate" {
-    // Parse a real Let's Encrypt certificate and verify all fields
-}
-
-test "parseCert - DigiCert certificate" {
-    // Parse a real DigiCert certificate
-}
-
-test "parseCert - Google Trust Services certificate" {
-    // Parse a real GTS certificate
-}
-
-// ============================================================================
-// Certificate Generation and Round-Trip Tests
-// ============================================================================
-
-test "OpenSSL certificate round-trip - generate and parse" {
-    // Generate a certificate with OpenSSL, parse it with our code,
-    // and verify all fields match
-}
-
-test "OpenSSL chain validation round-trip" {
-    // Generate a chain with OpenSSL, validate with our code,
-    // and ensure validation results match OpenSSL's
-}
-
-// ============================================================================
-// Edge Case Conformance Tests
-// ============================================================================
-
-test "parseCert conformance - maximum certificate size" {
-    // Test parsing a very large certificate (max extensions, long DNs)
-}
-
-test "parseCert conformance - minimum valid certificate" {
-    // Test parsing the smallest possible valid certificate
-}
-
-test "parseCert conformance - certificate with unknown extensions" {
-    // Verify unknown extensions are gracefully ignored (RFC 5280 compliance)
-}
-
-test "parseCert conformance - critical extension handling" {
-    // Verify handling of critical vs non-critical extensions
-}
-
-// ============================================================================
-// Certificate Validation Error Cases
-// ============================================================================
-
-test "validateChain conformance - expired certificate" {
-    // Verify our expired cert rejection matches OpenSSL
-}
-
-test "validateChain conformance - not yet valid certificate" {
-    // Verify our not-yet-valid rejection matches OpenSSL
-}
-
-test "validateChain conformance - invalid signature" {
-    // Verify our signature failure matches OpenSSL
-}
-
-test "validateChain conformance - name mismatch" {
-    // Verify our hostname validation matches OpenSSL
-}
-
-test "validateChain conformance - missing BasicConstraints" {
-    // Verify CA constraint enforcement matches OpenSSL
-}
-
-// ============================================================================
-// Helper Function - Parse Certificate with OpenSSL
-// ============================================================================
-
-fn parseWithOpenSSL(der: []const u8) !struct {
-    subject: []const u8,
-    issuer: []const u8,
-    not_before: i64,
-    not_after: i64,
-    serial: []const u8,
-} {
-    var ptr: [*c]const u8 = der.ptr;
-    const cert = d2i_X509(null, &ptr, @intCast(der.len)) orelse return error.OpenSSLParseFailed;
-    defer X509_free(cert);
-
-    var subject_buf: [256]u8 = undefined;
-    var issuer_buf: [256]u8 = undefined;
-
-    const subject_name = X509_get_subject_name(cert) orelse return error.NoSubject;
-    const issuer_name = X509_get_issuer_name(cert) orelse return error.NoIssuer;
-
-    _ = X509_NAME_oneline(subject_name, &subject_buf, 256);
-    _ = X509_NAME_oneline(issuer_name, &issuer_buf, 256);
-
-    // Convert to Unix timestamps (simplified - real implementation would use ASN1_TIME_to_tm)
-    const not_before: i64 = 0; // Placeholder
-    const not_after: i64 = 0; // Placeholder
-
-    return .{
-        .subject = &subject_buf,
-        .issuer = &issuer_buf,
-        .not_before = not_before,
-        .not_after = not_after,
-        .serial = &[_]u8{},
-    };
 }
 
 // ============================================================================

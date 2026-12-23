@@ -25,6 +25,7 @@ const key_derivation_mod = @import("../key_derivation.zig");
 const handshake_state_mod = @import("../handshake_state.zig");
 const messages_mod = @import("../messages.zig");
 const early_data = @import("early_data.zig");
+const tls13_full = @import("tls13_full");
 // fips-exempt: non-security — constant-time comparison primitives, not crypto algorithms.
 const timing_safe = std.crypto.timing_safe;
 
@@ -40,9 +41,9 @@ pub const ClientHelloPskIdentityView = handshake_state_mod.ClientHelloPskIdentit
 /// cast it back to their concrete type inside the shim.
 pub const TicketLookupFn = *const fn (ctx: *anyopaque, identity: []const u8) ?[]const u8;
 
-/// How many of the client's PSK identities the server looks at (SEC-100).
-/// Clients offer one or two.
-pub const max_considered_identities = 16;
+/// How many of the client's PSK identities the server looks at (SEC-100). The
+/// parser keeps no more.
+pub const max_considered_identities = tls13_full.PreSharedKey.max_psk_identities;
 
 /// Callback that describes a ticket whose PSK was found, or null if nothing
 /// more is known about it.
@@ -55,6 +56,9 @@ pub const PskInput = struct {
     offered_identities: []const ClientHelloPskIdentityView,
     /// HMAC binders (one per identity, same order).
     offered_binders: []const []const u8,
+    /// Length of all binders in `ch_raw`, each with its length byte, if
+    /// `offered_binders` leaves some out.
+    all_binders_len: ?usize = null,
     /// psk_key_exchange_modes extension contents (RFC 8446 §4.2.9). MUST be
     /// present when PSK is offered; otherwise caller is expected to pass null.
     psk_key_exchange_modes: ?[]const u8,
@@ -66,6 +70,8 @@ pub const PskInput = struct {
     external_psk: ?[]const u8,
     /// Identity associated with `external_psk`.
     external_psk_identity: ?[]const u8,
+    /// Hash `external_psk` is tied to.
+    external_psk_hash: Hash = .sha256,
     /// Type-erased ticket lookup callback (used for resumption PSKs).
     /// Caller wraps production `on_ticket_lookup` to cast `ctx` back to
     /// `*Context`. Pass null to disable resumption PSK lookup.
@@ -133,8 +139,8 @@ fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, trunc
 /// Returns null when:
 ///   - `offered_identities` is empty (no PSK offered)
 ///   - both `external_psk` is unset AND `ticket_lookup` is null (nothing to match)
-///   - no offered identity matches either the external PSK or a resumption
-///     ticket
+///   - no offered identity matches an external PSK or a resumption ticket of
+///     the hash `hash_kind`
 ///
 /// Returns an error when:
 ///   - `psk_key_exchange_modes` is null → MissingPskKeyExchangeModes
@@ -196,6 +202,8 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             input.external_psk_identity != null and
             ident.identity.len == input.external_psk_identity.?.len and
             timing_safe.compare(u8, ident.identity, input.external_psk_identity.?, .big) == .eq;
+        // RFC 8446 §4.2.11: this PSK is not for the chosen suite.
+        if (is_external_psk and input.external_psk_hash != input.hash_kind) continue;
         const psk_bytes_opt: ?[]const u8 = if (is_external_psk)
             input.external_psk
         else if (input.ticket_lookup) |cb|
@@ -203,6 +211,11 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         else
             null;
         if (psk_bytes_opt) |psk_bytes| {
+            // Derive early secret (RFC 8446 §7.1), HKDF-Extract(0, psk), now: the
+            // embedder may reuse the memory of the PSK in its next callback.
+            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            defer secureZero(u8, &early_secret.bytes);
+
             // RFC 8446 §4.2.11.1: the wire age only means something together
             // with the ticket's age_add; §4.2.11: it is ignored for external PSKs.
             const ticket: ?early_data.TicketInfo = if (is_external_psk)
@@ -211,16 +224,18 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
                 info(input.ticket_lookup_ctx.?, ident.identity)
             else
                 null;
-            if (ticket) |info| if (info.expired(ident.obfuscated_ticket_age)) continue;
+            if (ticket) |info| {
+                if (info.expired(ident.obfuscated_ticket_age)) continue;
+                // RFC 8446 §4.2.11: a PSK goes with one hash only. This one is
+                // not for the chosen suite; the handshake can do without it.
+                if (types.cipherSuiteHash(info.cipher_suite) != input.hash_kind) continue;
+            }
 
             // Found a matching PSK. Now verify the binder.
             // RFC 8446 §4.2.11: Binder validation
             // NOTE: Without ticket_info, the lookup callback MUST have validated the ticket lifetime itself
 
-            // 1. Derive early secret and binder key (RFC 8446 §7.1)
-            // early_secret = HKDF-Extract(0, psk)
-            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
-            defer secureZero(u8, &early_secret.bytes);
+            // 1. Derive binder key (RFC 8446 §7.1)
             // binder_key = Derive-Secret(early_secret, "ext binder" | "res binder", "")
             // RFC 8446 §7.1: Use "ext binder" for external PSKs, "res binder" for resumption PSKs.
             var binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
@@ -228,11 +243,12 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
 
             // 2. Calculate truncated ClientHello for binder verification (RFC 8446 §4.2.11.2)
             // The transcript for binder computation is the ClientHello truncated before the binders list.
-            // Calculate binders length (each binder is 1-byte length + binder bytes)
-            var binders_len: usize = 0;
-            for (input.offered_binders) |b| {
-                binders_len += 1 + b.len;
-            }
+            const binders_len = input.all_binders_len orelse len: {
+                // Each binder is a length byte and its content.
+                var sum: usize = 0;
+                for (input.offered_binders) |b| sum += 1 + b.len;
+                break :len sum;
+            };
 
             // Validate we have enough bytes for truncation
             // binders_len + 2 = binders list length (2 bytes) + binder entries
@@ -243,6 +259,10 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             // Check if we have a binder for this identity
             if (idx >= input.offered_binders.len) return HandshakeError.UnexpectedMessage;
             const received_binder = input.offered_binders[idx];
+
+            // A binder is as long as the hash of its PSK. Another length: the
+            // client uses this PSK with the other hash, so pass over it.
+            if (received_binder.len != ks.digestLength(input.hash_kind)) continue;
 
             // 3. Compute transcript hash for binder (RFC 8446 §4.2.11.2)
             // The transcript includes the handshake header (Type + Length) + truncated body.

@@ -16,6 +16,8 @@ pub const max_ticket_lifetime_ms: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// How far the client's idea of the ticket age may be from the server's.
 /// RFC 8446 §8.3: ten seconds suits clients on the Internet.
+/// An anti-replay store has to remember a ClientHello for twice as long
+/// (`zero_rtt.replay_period_ms`, compared with this in context.zig).
 pub const age_tolerance_ms: u64 = 10_000;
 
 /// What the server knows about a ticket it issued, besides the PSK.

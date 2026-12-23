@@ -21,33 +21,9 @@
 //!
 //! ## Test Coverage
 //!
-//! 1. Message encoding/decoding (update_not_requested, update_requested)
-//! 2. Client-initiated key update
-//! 3. Server-initiated key update
-//! 4. Bidirectional update flow (peer requests update)
-//! 5. Sequential key updates (multiple generations)
-//! 6. AEAD limit-triggered automatic update
-//! 7. Error cases (before handshake, malformed messages)
-//! 8. Key generation tracking
-//!
-//! ## BoringSSL Compatibility
-//!
-//! These tests validate that ztls KeyUpdate behavior matches BoringSSL:
-//! - Message format (1-byte body)
-//! - Traffic secret derivation (HKDF-Expand-Label "traffic upd")
-//! - Update request handling (bidirectional flow)
-//! - Error handling (unexpected messages)
-//!
-//! ## Test Methodology
-//!
-//! Due to the complexity of full handshake orchestration and the need for actual
-//! traffic secret rotation, these tests focus on:
-//! - Message parsing and encoding correctness
-//! - Key update flow logic validation
-//! - AEAD limit integration verification
-//! - Error detection and handling
-//!
-//! Future enhancement: Integration with BoringSSL test runner for live handshakes.
+//! Encoding, decoding and malformed bodies of the message, and that each
+//! generation of traffic secrets differs. Their values:
+//! tests/rfc8446/section_7_1_key_schedule.zig.
 
 const std = @import("std");
 const testing = std.testing;
@@ -259,38 +235,6 @@ test "KeyUpdate: sequential updates produce distinct secrets" {
     // Verify deterministic generation (regenerate generation 2 from generation 1)
     const secret_gen2_check = ks.updateTrafficSecretHash(.sha256, &secrets[1]);
     try testing.expectEqualSlices(u8, secrets[2].bytes[0..32], secret_gen2_check.bytes[0..32]);
-}
-
-// ============================================================================
-// Test 9: AEAD Limit Threshold Calculation
-// ============================================================================
-
-test "KeyUpdate: AEAD limit threshold calculation" {
-    // RFC 8446 §5.5: AEAD confidentiality limits
-    // - AES-128-GCM: 2^24 records (~16 million)
-    // - AES-256-GCM: 2^24 records
-    // - ChaCha20-Poly1305: 2^32 records (~4 billion)
-    //
-    // This test verifies threshold calculation for automatic key updates
-
-    const aes_gcm_limit: u64 = 1 << 24; // 2^24 = 16,777,216
-
-    // Test 90% threshold (recommended)
-    const threshold_90: u64 = (aes_gcm_limit * 90) / 100;
-    try testing.expectEqual(@as(u64, 15_099_494), threshold_90);
-
-    // Test 95% threshold (aggressive)
-    const threshold_95: u64 = (aes_gcm_limit * 95) / 100;
-    try testing.expectEqual(@as(u64, 15_938_355), threshold_95);
-
-    // Test 75% threshold (conservative)
-    const threshold_75: u64 = (aes_gcm_limit * 75) / 100;
-    try testing.expectEqual(@as(u64, 12_582_912), threshold_75);
-
-    // ChaCha20-Poly1305 has higher limit
-    const chacha_limit: u64 = 1 << 32; // 2^32
-    const chacha_threshold_90: u64 = (chacha_limit * 90) / 100;
-    try testing.expectEqual(@as(u64, 3_865_470_566), chacha_threshold_90);
 }
 
 // ============================================================================

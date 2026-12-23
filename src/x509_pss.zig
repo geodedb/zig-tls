@@ -115,7 +115,8 @@ fn expectEnd(d: *const asn1.Decoder) !void {
     if (d.off != d.buf.len) return error.TrailingData;
 }
 
-/// RSASSA-PSS-VERIFY (RFC 8017 §8.1.2) for the key sizes `sig` accepts.
+/// RSASSA-PSS-VERIFY (RFC 8017 §8.1.2) for moduli of 256, 384 or 512 bytes.
+/// The caller has checked the key with `sig.rsaKeySizeAccepted`.
 pub fn verify(params: Params, modulus_der: []const u8, exponent: u64, msg: []const u8, signature: []const u8) bool {
     return switch (params.digest) {
         .sha256 => verifyWith(sha2.Sha256, params.salt_len, modulus_der, exponent, msg, signature),
@@ -127,7 +128,7 @@ pub fn verify(params: Params, modulus_der: []const u8, exponent: u64, msg: []con
 fn verifyWith(comptime Hash: type, salt_len: usize, modulus_der: []const u8, exponent: u64, msg: []const u8, signature: []const u8) bool {
     const modulus = std.mem.trimStart(u8, modulus_der, &.{0});
     switch (modulus.len) {
-        128, 256, 384, 512 => {},
+        256, 384, 512 => {},
         else => return false,
     }
     // With 8k+1 bits the encoded message is one byte shorter; not supported.

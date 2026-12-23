@@ -112,6 +112,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.UnsupportedVersion => .protocol_version,
         error.MissingKeyShare => .missing_extension,
         error.UnsupportedKeyShareGroup => .illegal_parameter,
+        error.NoSharedGroup => .handshake_failure, // RFC 8446 §4.1.1
         error.NoCipherSuite => .handshake_failure,
         error.MissingTransportParameters => .missing_extension,
         error.AlpnNegotiationFailed => .no_application_protocol,
@@ -142,6 +143,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.ReentrantCall => .internal_error, // embedder mistake, not the peer's
         error.MissingServerName => .handshake_failure,
         error.OutOfMemory => .internal_error,
+        error.MismatchedCertificateAndKey => .internal_error, // our configuration, not the peer
         error.ClientHelloTooLarge => .internal_error, // the message this side cannot build
 
         // QUAL-394: explicit RFC 8446 §6.2 codes for the remaining

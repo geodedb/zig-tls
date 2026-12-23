@@ -54,7 +54,7 @@ test "RFC 9001 §A.1: QUIC v1 Initial Secret Derivation" {
     hexToBytes(dcid_hex, &dcid);
 
     // Derive initial secret using QUIC v1 salt
-    const initial_secret = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
+    const initial_secret = key_schedule.extract(&key_schedule.initial_salt_v1, &dcid);
 
     // Expected initial secret from RFC 9001 §A.1
     const expected_initial_secret_hex =
@@ -230,7 +230,7 @@ test "RFC 9001 §A: Complete client initial key derivation" {
     hexToBytes(dcid_hex, &dcid);
 
     // Step 1: Derive initial_secret
-    const initial_secret = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
+    const initial_secret = key_schedule.extract(&key_schedule.initial_salt_v1, &dcid);
 
     // Step 2: Derive client_initial_secret
     var client_initial_secret: [32]u8 = undefined;

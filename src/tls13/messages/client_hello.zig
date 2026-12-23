@@ -92,6 +92,9 @@ pub const ClientHello = struct {
     signature_algorithms: ?[]core_types.SignatureScheme = null, // RFC 8446 §4.2.3: Signature algorithms
     supported_versions: ?[]const u8 = null, // RFC 8446 §4.2.1: TLS version list (REQUIRED)
     key_share: ?KeyShareEntry = null, // RFC 8446 §4.2.8: ECDHE public key
+    /// The key_share extension is there but lists no share: the client asks for
+    /// a HelloRetryRequest (RFC 8446 §4.2.8). `key_share` is null then.
+    key_share_empty: bool = false,
     alpn_list: ?[][]const u8 = null, // RFC 7301: Application protocols
     quic_transport_parameters: ?[]const u8 = null, // RFC 9001 §8.2: QUIC parameters
     psk_key_exchange_modes: ?[]const u8 = null, // RFC 8446 §4.2.9: PSK modes (psk_ke, psk_dhe_ke)
@@ -165,6 +168,9 @@ pub const PskIdentity = struct {
 /// Contains PSK identities and corresponding binders. The binder is an HMAC
 /// over the partial ClientHello transcript, proving the client possesses the PSK.
 ///
+/// The parser checks both lists to their end, but keeps only the first
+/// `max_psk_identities` of each: a server uses no others (SEC-100, PERF-265).
+///
 /// ## Structure
 ///
 /// ```
@@ -188,8 +194,16 @@ pub const PskIdentity = struct {
 /// - pre_shared_key extension MUST be last in ClientHello (RFC 8446 §4.2.11)
 /// - Binder covers all preceding extensions (prevents tampering)
 pub const PreSharedKey = struct {
+    /// How many identities and binders a parsed ClientHello keeps. Clients offer
+    /// one or two.
+    pub const max_psk_identities = 16;
+
     identities: []PskIdentity, // RFC 8446 §4.2.11: List of offered PSK identities
     binders: [][]const u8, // RFC 8446 §4.2.11: HMAC binders for each identity
+    /// Length of all binders the client sent, each with its length byte, also of
+    /// those not kept. The signed part of the ClientHello ends before them and
+    /// the two length bytes of their list (RFC 8446 §4.2.11.2).
+    binders_len: usize,
 };
 
 /// Parse a full TLS 1.3 ClientHello message (RFC 8446 §4.1.2).
@@ -225,7 +239,7 @@ pub const PreSharedKey = struct {
 /// ## INTEROP FIRST Implementation
 ///
 /// - Supports all standard extension types from RFC 8446, RFC 6066, RFC 7301, RFC 9001
-/// - Filters cipher suites to TLS 1.3 suites only (0x1301-0x1305)
+/// - Keeps only the cipher suites it implements (0x1301 to 0x1303)
 /// - Recognizes but skips unsupported extensions (no handshake failure)
 /// - Currently focuses on X25519 for key_share parsing
 ///
@@ -523,8 +537,9 @@ pub const ClientHelloParams = struct {
 /// Result from `buildClientHello` containing the encoded body and optional
 /// PSK binder metadata needed by the caller to compute and patch the binder.
 pub const ClientHelloResult = struct {
-    /// The fully-encoded ClientHello body (NOT including the 4-byte handshake
-    /// header). Caller owns this memory and must free it via the same allocator.
+    /// The encoded ClientHello body, after the 4-byte handshake header if
+    /// `ClientHelloParams.prepend_handshake_header` was set. The caller owns
+    /// this memory and must free it with the same allocator.
     body: []u8,
 
     /// If a PSK extension was written, this is the byte offset (within `body`)
@@ -542,9 +557,9 @@ pub const ClientHelloResult = struct {
 
 /// Build a TLS 1.3 ClientHello message body (RFC 8446 §4.1.2).
 ///
-/// Encodes the ClientHello body bytes suitable for wrapping in a handshake
-/// message (type 0x01 + 3-byte length prefix). The caller is responsible for
-/// adding the handshake header and, when PSK is used, computing and patching
+/// Encodes the ClientHello body, with `prepend_handshake_header` as a complete
+/// handshake message (type 0x01 + 3-byte length prefix). The caller is responsible
+/// for adding the header otherwise and, when PSK is used, computing and patching
 /// the binder into the placeholder returned via `ClientHelloResult`.
 ///
 /// ## Parameters

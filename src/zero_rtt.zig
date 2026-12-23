@@ -15,13 +15,13 @@
 //!
 //! ## Key Challenges
 //!
-//! ### Replay Attacks (RFC 8446 §8.1)
+//! ### Replay Attacks (RFC 8446 §8)
 //!
 //! Unlike regular TLS handshakes, 0-RTT data is **not replay-protected** by the protocol.
 //! An attacker can capture and replay a ClientHello with 0-RTT data to the server.
 //! This module provides mechanisms to detect and prevent such replays.
 //!
-//! ### Ticket Management (RFC 8446 §8.2)
+//! ### Ticket Management (RFC 8446 §8.1, §8.2)
 //!
 //! Session tickets must be carefully managed to prevent replay attacks:
 //! - Single-use tickets: Each ticket can only be used once
@@ -31,10 +31,10 @@
 //! ## RFC Coverage
 //!
 //! ### TLS 1.3 (RFC 8446)
-//! - §8: 0-RTT Data
-//! - §8.1: Anti-Replay mechanisms (client random tracking, time windows)
-//! - §8.2: Client Hello Recording (single-use tickets)
-//! - §8.3: 0-RTT and Anti-Replay security considerations
+//! - §8: 0-RTT and Anti-Replay
+//! - §8.1: Single-Use Tickets
+//! - §8.2: Client Hello Recording (random tracking within a time window)
+//! - §8.3: Freshness Checks (ticket age)
 //! - §4.2.10: Early Data Indication extension
 //! - §4.6.1: NewSessionTicket message
 //!
@@ -44,7 +44,7 @@
 //! - §4.6.2: Accepting and Rejecting 0-RTT
 //! - §5.2: Early Data protection (0-RTT packet encryption)
 //!
-//! ## Security Considerations (RFC 8446 §8.3)
+//! ## Security Considerations (RFC 8446 §8, App. E.5)
 //!
 //! ### Replay Risks
 //!
@@ -93,20 +93,18 @@
 //!
 //! ## Implementation Notes
 //!
-//! - Anti-replay window is a simple sliding FIFO (configurable size)
-//! - Ticket state tracking is in-memory (not persistent across restarts)
-//! - Window size trade-off: larger = better replay detection, more memory
-//! - For production: consider distributed cache (Redis, etc.) for multi-server setups
-//!
-//! ## Limitations
-//!
-//! - Current implementation: in-memory only (single-server)
-//! - No persistence across server restarts
-//! - No distributed synchronization for multi-server deployments
-//! - Future work: pluggable anti-replay backends (Redis, database, etc.)
+//! - The server asks `Config.persistent_anti_replay_store` before it accepts
+//!   0-RTT, and refuses 0-RTT without one
+//! - `AntiReplayStore` is such a store for a server that is one process: it keeps
+//!   every ClientHello for as long as it could be replayed, and refuses 0-RTT
+//!   when it cannot (full, or just started)
+//! - Servers that accept each other's tickets need a store they share: implement
+//!   `PersistentAntiReplayStore` on a database or cache
+//! - `AntiReplayWindow` drops its oldest entry by count, whatever its age. It is
+//!   not sufficient as that store
 const std = @import("std");
 
-/// Session ticket state for 0-RTT replay prevention (RFC 8446 §8.2).
+/// Session ticket state for 0-RTT replay prevention (RFC 8446 §8.1).
 ///
 /// Tracks the usage state of session tickets issued via NewSessionTicket.
 /// Single-use tickets are a critical anti-replay mechanism: each ticket can
@@ -120,7 +118,7 @@ const std = @import("std");
 ///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.2: ClientHello Recording (single-use ticket enforcement)
+/// - RFC 8446 §8.1: Single-Use Tickets
 /// - RFC 8446 §4.6.1: NewSessionTicket message
 ///
 /// ## Security Critical
@@ -135,32 +133,28 @@ const std = @import("std");
 /// to track which tickets have been consumed. For production systems, ticket
 /// state must be synchronized across all servers in a cluster.
 pub const TicketState = enum {
-    unused, // RFC 8446 §8.2: Ticket issued but not yet used
-    used, // RFC 8446 §8.2: Ticket consumed for 0-RTT (prevent replay)
+    unused, // RFC 8446 §8.1: Ticket issued but not yet used
+    used, // RFC 8446 §8.1: Ticket consumed for 0-RTT (prevent replay)
     revoked, // Ticket explicitly invalidated (security event, expiration, etc.)
 };
 
-/// Default window size for anti-replay protection.
-/// 64 entries is suitable for low-to-moderate traffic scenarios.
+/// Default size of `AntiReplayWindow`.
 pub const default_window_size: usize = 64;
 
-/// Configurable anti-replay window size recommendations.
+/// Capacities for `AntiReplayStore`.
 ///
-/// ## Sizing Guidelines (RFC 8446 §8.1)
+/// An entry is needed for `replay_period_ms` (30 seconds), so
 ///
-/// The window should be sized based on expected 0-RTT connection rate:
-/// - **64 entries**: Low traffic (<100 0-RTT connections/sec) - 2KB memory
-/// - **256 entries**: Moderate traffic (~500 0-RTT connections/sec) - 8KB memory
-/// - **1024 entries**: High traffic (~2000 0-RTT connections/sec) - 32KB memory
-/// - **4096 entries**: Very high traffic (~8000 0-RTT connections/sec) - 128KB memory
+///     capacity >= 0-RTT handshakes per second × 30
 ///
-/// For traffic exceeding these levels, consider using a distributed cache
-/// (Redis, Memcached) instead of this in-memory window.
+/// - **64 entries**: 2 per second, 2.5 KB
+/// - **256 entries**: 8 per second, 10 KB
+/// - **1024 entries**: 34 per second, 40 KB
+/// - **4096 entries**: 136 per second, 160 KB
 ///
-/// ## Formula
-///
-/// window_size >= connections_per_second × ticket_lifetime_seconds / safety_factor
-/// Example: 500 conn/sec × 0.5 sec window ÷ 2 ≈ 125 → use 256 entries
+/// Beyond that rate all handshakes are completed without 0-RTT, until the store
+/// has had room for every ClientHello of the last 30 seconds. For more, use a
+/// store with an index and expiry of its own (`PersistentAntiReplayStore`).
 pub const WindowSizeRecommendations = struct {
     pub const low_traffic: usize = 64;
     pub const moderate_traffic: usize = 256;
@@ -168,7 +162,12 @@ pub const WindowSizeRecommendations = struct {
     pub const very_high_traffic: usize = 4096;
 };
 
-/// Sliding window anti-replay cache for 0-RTT replay detection (RFC 8446 §8.1).
+/// Sliding window anti-replay cache for 0-RTT replay detection (RFC 8446 §8.2).
+///
+/// **Do not use it as the anti-replay store of a server.** It drops its oldest
+/// entry when it is full, even if that ClientHello can still be replayed: whoever
+/// causes `size` other 0-RTT handshakes can then replay it. It is empty after a
+/// restart, too. `AntiReplayStore` has neither problem.
 ///
 /// Implements a simple FIFO-based cache that remembers recently seen ClientHello
 /// random values. When a ClientHello with early_data is received, the server checks
@@ -199,12 +198,9 @@ pub const WindowSizeRecommendations = struct {
 /// var window = AntiReplayWindow.init(allocator);
 /// ```
 ///
-/// See `WindowSizeRecommendations` for sizing guidance.
-///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.1: Single-Use Tickets (anti-replay window)
-/// - RFC 8446 §8.2: ClientHello Recording
+/// - RFC 8446 §8.2: Client Hello Recording
 ///
 /// ## Trade-offs
 ///
@@ -218,17 +214,9 @@ pub const WindowSizeRecommendations = struct {
 ///
 /// ## Security Considerations
 ///
-/// - Window must be large enough to cover expected 0-RTT traffic volume
-/// - For high-traffic servers, consider distributed cache (Redis, etc.)
+/// - The window knows no time, so it cannot tell whether an entry it drops still
+///   matters
 /// - Window does NOT persist across server restarts (replay risk)
-/// - Combine with ticket freshness checks (obfuscated_ticket_age)
-///
-/// ## Production Deployment
-///
-/// For multi-server deployments, this in-memory window is insufficient:
-/// - Use distributed cache (Redis, Memcached) shared across all servers
-/// - Store (client_random, timestamp) pairs with TTL
-/// - Alternative: use stateless time-window approach (RFC 8446 §8.1.3)
 ///
 /// ## Performance
 ///
@@ -297,7 +285,7 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
         ///
         /// ## RFC Compliance
         ///
-        /// - RFC 8446 §8.1: Anti-replay mechanism based on ClientHello recording
+        /// - RFC 8446 §8.2: Client Hello Recording
         ///
         /// ## Security Note
         ///
@@ -332,7 +320,7 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
         ///
         /// ## RFC Compliance
         ///
-        /// - RFC 8446 §8.2: ClientHello Recording (single-use enforcement)
+        /// - RFC 8446 §8.2: Client Hello Recording
         ///
         /// ## Security Critical
         ///
@@ -343,13 +331,13 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
             // SEC-067: Serialize the check-then-insert sequence. Without the
             // mutex two threads could both observe `contains == false`,
             // each reach the insert, and silently accept a replayed
-            // ClientHello (violating RFC 8446 §8.1 single-use guarantee).
+            // ClientHello (violating RFC 8446 §8).
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
 
             if (self.contains(random)) {
-                return error.ReplayDetected; // RFC 8446 §8.1: Reject replay
+                return error.ReplayDetected; // RFC 8446 §8.2: Reject replay
             }
             const idx = self.count % window_size; // FIFO eviction
             self.randoms[idx] = random;
@@ -375,13 +363,13 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
 /// For custom sizes, use `AntiReplayWindowSized(N)` instead.
 pub const AntiReplayWindow = AntiReplayWindowSized(default_window_size);
 
-/// Interface for persistent anti-replay storage backends (RFC 8446 §8.1).
+/// Interface for persistent anti-replay storage backends (RFC 8446 §8.2).
 ///
 /// ## Overview
 ///
-/// For single-server deployments, the in-memory `AntiReplayWindow` is sufficient.
-/// However, production multi-server deployments require shared persistent storage
-/// to prevent cross-server replay attacks and survive server restarts.
+/// `AntiReplayStore` implements this interface for a server that is one process.
+/// Servers that accept each other's tickets need storage they share, or a
+/// ClientHello can be replayed once to each of them.
 ///
 /// This interface defines the contract that persistent backends must implement.
 /// Implementations can use Redis, Memcached, PostgreSQL, or any other backend
@@ -391,53 +379,95 @@ pub const AntiReplayWindow = AntiReplayWindowSized(default_window_size);
 ///
 /// Implementations MUST:
 /// - Provide atomic check-and-add semantics (no race conditions)
-/// - Expire entries after the configured TTL (typically ticket lifetime)
+/// - Keep every entry for at least `replay_period_ms`, and report an error rather
+///   than drop one earlier (watch out for caches that evict when memory is short)
+/// - Report an error for the first `replay_period_ms` after losing their entries
+/// - Record a ClientHello even when they report an error for it, or report errors
+///   for another `replay_period_ms`: its client sends the data again in 1-RTT, so
+///   it must not be accepted later
 /// - Be available across all servers in the deployment
 /// - Handle network failures gracefully (fail-closed: reject 0-RTT on errors)
 ///
 /// ## Example Implementation (Redis)
 ///
+/// The entry alone is not enough: every server has to refuse 0-RTT for one more
+/// period when Redis was started, lost its data or failed over, and when any
+/// server missed an answer, because then nobody knows whether that ClientHello
+/// was recorded. The script keeps the start of that period in Redis, where all
+/// servers see it. Redis runs a script atomically.
+///
 /// ```zig
 /// const RedisPersistentStore = struct {
 ///     const Self = @This();
+///
 ///     client: *RedisClient,
-///     ttl_seconds: u32,
+///     /// `replay_period_ms`, plus twice the largest difference between the
+///     /// clocks of the servers.
+///     period_ms: u64 = replay_period_ms,
+///     /// Missed answers, and how many of them Redis has been told about. A
+///     /// server that starts does not know what it missed.
+///     missed: std.atomic.Value(u32) = .init(1),
+///     reported: std.atomic.Value(u32) = .init(0),
+///
+///     const script =
+///         \\-- KEYS: entry, state. ARGV: period in ms, 1 if the caller missed an answer.
+///         \\local time = redis.call('TIME')
+///         \\local now = time[1] * 1000 + math.floor(time[2] / 1000)
+///         \\local period = tonumber(ARGV[1])
+///         \\local run = string.match(redis.call('INFO', 'server'), 'run_id:(%x+)')
+///         \\local since = tonumber(redis.call('HGET', KEYS[2], 'since'))
+///         \\if ARGV[2] == '1' or not since or since > now
+///         \\    or redis.call('HGET', KEYS[2], 'run') ~= run then
+///         \\  since = now
+///         \\  redis.call('HSET', KEYS[2], 'since', now, 'run', run)
+///         \\end
+///         \\if not redis.call('SET', KEYS[1], 1, 'NX', 'PX', period + 1) then return 0 end
+///         \\if now - since <= period then return -1 end
+///         \\return 1
+///     ;
 ///
 ///     pub fn checkAndAdd(self: *Self, random: [32]u8) PersistentStoreError!bool {
-///         const key = formatKey(&random);
-///         // SETNX returns 1 if key was set (not seen before)
-///         // SETNX returns 0 if key already exists (replay detected)
-///         const result = self.client.setnxWithExpiry(key, "1", self.ttl_seconds)
-///             catch return error.BackendUnavailable;
-///         return result == 1; // true = added (not a replay), false = replay detected
-///     }
-///
-///     fn formatKey(random: *const [32]u8) []const u8 {
-///         // Format as "tls13:ar:{hex}" for namespacing
-///         // ...
+///         const missed = self.missed.load(.acquire);
+///         const report = missed != self.reported.load(.acquire);
+///         // The braces keep both keys on one node of a Redis Cluster.
+///         // formatKey: "{tls13:ar}:" and the random in hex.
+///         const answer = self.client.eval(
+///             script,
+///             &.{ formatKey(&random), "{tls13:ar}:state" },
+///             .{ self.period_ms, @intFromBool(report) },
+///         ) catch {
+///             _ = self.missed.fetchAdd(1, .acq_rel);
+///             return error.BackendUnavailable;
+///         };
+///         if (report) self.reported.store(missed, .release);
+///         return switch (answer) {
+///             1 => true, // new
+///             0 => false, // seen before
+///             else => error.BackendUnavailable, // recorded, but refused
+///         };
 ///     }
 /// };
 /// ```
 ///
-/// ## TTL Considerations
+/// Run Redis with `maxmemory-policy noeviction`: any other policy can drop an
+/// entry early, and nothing notices. All servers must use the same primary, never
+/// a replica.
 ///
-/// The TTL should match or exceed the maximum ticket lifetime:
-/// - Typical ticket lifetime: 7 days (604800 seconds)
-/// - Recommended TTL: 7 days + clock skew tolerance (e.g., 605000 seconds)
-/// - Storage requirement: ~40 bytes per entry (32-byte random + overhead)
+/// What this cannot do: while one server does not reach Redis, the others do not
+/// know. A copy of a ClientHello that only this server saw can be accepted once
+/// by another one, although the client sends the data again in 1-RTT. RFC 8446
+/// §8 leaves such duplicates, caused by a client that retries, to the
+/// application: 0-RTT data must be safe to process twice.
 ///
 /// ## Error Handling
 ///
-/// When the backend is unavailable, servers SHOULD:
-/// - Reject 0-RTT and fall back to 1-RTT (fail-closed, more secure)
-/// - NOT accept 0-RTT without replay protection (fail-open, dangerous)
+/// Return an error when the backend is unavailable. The server then refuses
+/// 0-RTT and goes on with 1-RTT. Never return true without an answer.
 ///
-/// ## Future Work
+/// ## Use
 ///
-/// This interface is designed for future integration. To use it:
-/// 1. Implement the interface for your chosen backend
-/// 2. Inject the implementation into your TLS server configuration
-/// 3. The TLS engine will call checkAndAdd() before accepting 0-RTT
+/// Set `Config.persistent_anti_replay_store`. The server calls checkAndAdd()
+/// before it accepts 0-RTT.
 pub const PersistentAntiReplayStore = struct {
     /// Opaque pointer to backend-specific state
     ptr: *anyopaque,
@@ -482,7 +512,130 @@ pub const PersistentAntiReplayStore = struct {
     }
 };
 
-/// Limits on 0-RTT early data usage (RFC 8446 §8.3).
+/// How long an anti-replay store has to remember a ClientHello, in milliseconds.
+///
+/// The server accepts 0-RTT while the ticket age the client claims is within
+/// 10 seconds of its own (RFC 8446 §8.3), so a recorded ClientHello passes that
+/// check for up to 20 seconds. The other 10 allow for a coarse clock behind
+/// `TicketInfo.age_ms` and for delay between that check and the store.
+pub const replay_period_ms: u64 = 30_000;
+
+/// Anti-replay store for a server that is one process: one instance, shared by
+/// all its connections through `Config.persistent_anti_replay_store`. Servers
+/// that accept each other's tickets need a store they share instead.
+///
+/// It never forgets a ClientHello that could still be replayed. 0-RTT is refused
+/// (the handshake goes on as 1-RTT) when
+/// - the ClientHello was seen before,
+/// - all `capacity` entries are younger than `replay_period_ms`, so that
+///   recording one more would mean forgetting one of them, or
+/// - it cannot know every ClientHello of the last `replay_period_ms`, because it
+///   was started or reset (RFC 8446 §8.2) or had no room for one since then.
+///
+/// A refused ClientHello stays refused: its client sends the data again in
+/// 1-RTT, so accepting a copy later would deliver the data twice.
+///
+/// Up to `capacity` 0-RTT handshakes are accepted every 30 seconds. One more
+/// stops 0-RTT until 30 seconds after the last one that found no room, so leave
+/// a margin; see `WindowSizeRecommendations`. A client with a valid ticket can
+/// cause that, but it costs others only the round trip. Lookup is a linear scan. The entries (40 bytes
+/// each) are stored inline: keep a large store in static or heap memory. It must
+/// not move while a `Config` refers to it. It may be used from several threads.
+///
+/// ```zig
+/// var replay_store = tls.zero_rtt.AntiReplayStore(1024).init(); // once per process
+/// config.persistent_anti_replay_store = replay_store.interface();
+/// ```
+pub fn AntiReplayStore(comptime capacity: usize) type {
+    if (capacity == 0) @compileError("AntiReplayStore needs room for at least one entry");
+    return struct {
+        const Self = @This();
+        const Entry = struct { random: [32]u8, added_ms: u64 };
+
+        /// Oldest first, starting at `next` once all are in use.
+        entries: [capacity]Entry = undefined,
+        used: usize = 0,
+        next: usize = 0,
+        /// Every ClientHello since then is in `entries` or expired.
+        complete_since_ms: u64,
+        now_ms: *const fn () u64,
+        mutex: std.Io.Mutex = .init,
+
+        /// Start with the system's monotonic clock.
+        pub fn init() Self {
+            return initWithClock(monotonicMillis);
+        }
+
+        /// Start with another clock. It must not go backwards, and time the
+        /// system spends suspended must count.
+        pub fn initWithClock(now_ms: *const fn () u64) Self {
+            return .{ .complete_since_ms = now_ms(), .now_ms = now_ms };
+        }
+
+        /// The value for `Config.persistent_anti_replay_store`.
+        pub fn interface(self: *Self) PersistentAntiReplayStore {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: PersistentAntiReplayStore.VTable = .{ .checkAndAdd = checkAndAdd, .reset = reset };
+
+        fn checkAndAdd(ptr: *anyopaque, random: [32]u8) PersistentAntiReplayStore.PersistentStoreError!bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+
+            const now = self.now_ms();
+            // A ClientHello random is public, so comparing it may take any time.
+            for (self.entries[0..self.used]) |*entry| {
+                if (std.mem.eql(u8, &entry.random, &random)) return false;
+            }
+            if (self.used == capacity and isRecent(self.entries[self.next].added_ms, now)) {
+                self.complete_since_ms = now;
+                return error.BackendUnavailable;
+            }
+            self.entries[self.next] = .{ .random = random, .added_ms = now };
+            self.next = (self.next + 1) % capacity;
+            self.used = @min(self.used + 1, capacity);
+            // Recorded all the same: it must not be accepted later either.
+            if (isRecent(self.complete_since_ms, now)) return error.BackendUnavailable;
+            return true;
+        }
+
+        fn reset(ptr: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.used = 0;
+            self.next = 0;
+            self.complete_since_ms = self.now_ms();
+        }
+
+        /// A time in the future counts as recent.
+        fn isRecent(then: u64, now: u64) bool {
+            return now -| then <= replay_period_ms;
+        }
+    };
+}
+
+fn monotonicMillis() u64 {
+    const ts = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot);
+    return @intCast(@max(0, @divTrunc(ts.nanoseconds, std.time.ns_per_ms)));
+}
+
+test "AntiReplayStore: the system clock starts with a refusal" {
+    var store = AntiReplayStore(2).init();
+    try std.testing.expectError(error.BackendUnavailable, store.interface().checkAndAdd(@splat(1)));
+    // As if it had been started one period earlier.
+    try std.testing.expect(store.complete_since_ms > 0);
+    store.complete_since_ms -|= replay_period_ms + 1;
+    try std.testing.expect(!try store.interface().checkAndAdd(@splat(1)));
+    try std.testing.expect(try store.interface().checkAndAdd(@splat(2)));
+    try std.testing.expect(!try store.interface().checkAndAdd(@splat(2)));
+}
+
+/// Limits on 0-RTT early data usage (RFC 8446 §4.2.10).
 ///
 /// Defines constraints on the amount and timing of 0-RTT data that can be sent.
 /// These limits mitigate replay attack risks and ensure bounded resource consumption.
@@ -493,7 +646,7 @@ pub const PersistentAntiReplayStore = struct {
 ///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.3: 0-RTT and Anti-Replay security considerations
+/// - RFC 8446 §8: 0-RTT and Anti-Replay
 /// - RFC 8446 §4.2.10: early_data extension (max_early_data_size in NewSessionTicket)
 /// - RFC 9001 §4.6.1: Enabling 0-RTT in QUIC (early_data_size limit)
 ///

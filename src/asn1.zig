@@ -585,7 +585,14 @@ pub const Decoder = struct {
         if (tlv.val.len == 0) return error.Truncated;
         const unused_bits = tlv.val[0];
         if (unused_bits > 7) return error.InvalidBitString;
-        return tlv.val[1..];
+        const bytes = tlv.val[1..];
+        if (unused_bits > 0) {
+            // X.690 §11.2.1: unused bits are zero, and an empty string has none.
+            if (bytes.len == 0) return error.InvalidBitString;
+            const padding = (@as(u8, 1) << @intCast(unused_bits)) - 1;
+            if (bytes[bytes.len - 1] & padding != 0) return error.InvalidBitString;
+        }
+        return bytes;
     }
 
     /// Read an OBJECT IDENTIFIER and return its encoded bytes.

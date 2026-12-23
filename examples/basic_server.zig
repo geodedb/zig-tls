@@ -36,15 +36,6 @@ fn onPeerFinished(ctx: *ztls.Context) anyerror!void {
     std.debug.print("[Server] Client Finished verified\n", .{});
 }
 
-/// Callback: Fetch certificate chain for server authentication.
-/// RFC 8446 Section 4.4.2: Certificate message structure.
-fn fetchCertificateChain(ctx: *ztls.Context) anyerror![]const u8 {
-    _ = ctx;
-    // In real implementation: return DER-encoded certificate chain
-    // The first certificate should be the leaf (server identity)
-    return &[_]u8{};
-}
-
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -119,7 +110,6 @@ pub fn main(init: std.process.Init) !void {
         .on_secret_available = onSecretAvailable,
         .on_handshake_complete = onHandshakeComplete,
         .on_peer_finished = onPeerFinished,
-        .fetch_certificate_chain = fetchCertificateChain,
     };
 
     // Initialize TLS server context
@@ -143,9 +133,14 @@ pub fn main(init: std.process.Init) !void {
     //    - CertificateVerify (sent at Handshake level)
     //    - Finished (sent at Handshake level)
     //
-    // 3. Retrieve outgoing data:
-    //    while (ctx.getOutgoingCrypto()) |frame| {
-    //        try quic_conn.sendCryptoFrame(frame.level, frame.data);
+    // 3. Send what is queued at each level:
+    //    for ([_]ztls.EncryptionLevel{ .Initial, .Handshake, .Application }) |level| {
+    //        const data = ctx.pollCrypto(allocator, level) catch |err| switch (err) {
+    //            error.NothingToRead => continue,
+    //            else => return err,
+    //        };
+    //        defer allocator.free(data);
+    //        try quic_conn.sendCrypto(level, data);
     //    }
     //
     // 4. Receive client Finished:

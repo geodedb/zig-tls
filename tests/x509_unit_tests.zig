@@ -367,27 +367,6 @@ test "matchDnsName - no CN or SAN" {
 }
 
 // ============================================================================
-// Certificate Extension Parsing Tests
-// ============================================================================
-
-test "parseCert - extract BasicConstraints" {
-    // This test requires a real DER certificate with BasicConstraints
-    // For demonstration, we test the parsing logic with minimal structures
-}
-
-test "parseCert - extract SubjectAltName" {
-    // Test SAN extraction from certificate extensions
-}
-
-test "parseCert - extract KeyUsage" {
-    // Test KeyUsage bit extraction
-}
-
-test "parseCert - extract ExtendedKeyUsage" {
-    // Test EKU OID extraction
-}
-
-// ============================================================================
 // Signature Algorithm Inference Tests
 // ============================================================================
 
@@ -1081,22 +1060,38 @@ test "RSA-PSS certificate: tampered TBS and tampered signature are rejected" {
     try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, bad_sig, alloc));
 }
 
+// The functions answer yes or no, so running out of memory would look like a
+// forged signature.
+test "verifySignedData needs no memory from the caller" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        @embedFile("test_certs/rsa_pss_cert.der"),
+        @embedFile("test_certs/rsa2048_cert.der"),
+        @embedFile("test_certs/p256_cert.der"),
+        @embedFile("test_certs/p384_cert.der"),
+        @embedFile("test_certs/ed25519_cert.der"),
+    }) |der| {
+        const cert = try x509.parseCert(alloc, der);
+        defer cert.deinit(alloc);
+        try std.testing.expect(x509.verifySignedData(cert.spki, cert.tbs, cert.sig_algo, cert.sig_value, std.testing.failing_allocator));
+    }
+}
+
 // std's EMSA-PSS verifier asserts that the encoded message is as long as the
 // modulus, which is false when the modulus has 8k+1 bits. The key comes from a
 // certificate that is not trusted yet, so this must be a rejection.
 test "RSA-PSS certificate: issuer key with an 8k+1 bit modulus is rejected" {
     const alloc = std.testing.allocator;
-    const der = try alloc.dupe(u8, @embedFile("test_certs/rsa_pss_cert.der"));
-    defer alloc.free(der);
-    const integer_header = [_]u8{ 0x02, 0x82, 0x01, 0x01, 0x00 };
-    const modulus = std.mem.indexOf(u8, der, &integer_header).? + integer_header.len;
-    der[modulus] = 0x01; // 2041 bits, still 256 bytes
+    const spki = try alloc.dupe(u8, @embedFile("test_certs/rsa3072_spki.der"));
+    defer alloc.free(spki);
+    const integer_header = [_]u8{ 0x02, 0x82, 0x01, 0x81, 0x00 };
+    const modulus = std.mem.indexOf(u8, spki, &integer_header).? + integer_header.len;
+    spki[modulus] = 0x01; // 3065 bits, still 384 bytes
 
-    var cert = try x509.parseCert(alloc, der);
-    defer cert.deinit(alloc);
-    var signature = [_]u8{0} ** 256; // numerically below the modulus
-    signature[255] = 2;
-    try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, &signature, alloc));
+    const rsassa_pss = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A };
+    var signature = [_]u8{0} ** 384; // numerically below the modulus
+    signature[383] = 2;
+    try std.testing.expect(!x509.verifyCertSig(spki, "signed", &rsassa_pss, &signature, alloc));
 }
 
 // RFC 4055 §3.1: hash, MGF1 hash and salt length come from the
@@ -1181,18 +1176,47 @@ test "RSA-PSS certificate: malformed and unsupported parameters are refused" {
     }
 }
 
-// A peer chooses its own keys, and verification time grows with their size.
-// Fixtures: tests/test_certs/gen_rsa8192.sh, all genuine signatures.
-test "RSA keys above 4096 bits are refused in both builds" {
-    const pkcs1 = @embedFile("test_certs/rsa8192_pkcs1.der");
-    try std.testing.expect(!try selfSigned(pkcs1, pkcs1));
-    const pss = @embedFile("test_certs/rsa8192_pss.der");
-    try std.testing.expect(!try selfSigned(pss, pss));
-
+// RSA keys from 2048 to 4096 bits verify signatures; a peer chooses its own
+// keys, weak ones can be factored and large ones are slow to use.
+// Fixtures: tests/test_certs/gen_rsa_key_sizes.sh, all genuine signatures.
+fn rsaKeyVerifies(comptime name: []const u8) !struct { pkcs1: bool, pss: bool, certificate_verify: bool } {
     const alloc = std.testing.allocator;
+    const pkcs1 = @embedFile("test_certs/" ++ name ++ "_pkcs1.der");
+    const pss = @embedFile("test_certs/" ++ name ++ "_pss.der");
     const cert = try x509.parseCert(alloc, pkcs1);
     defer cert.deinit(alloc);
-    const signature = @embedFile("test_certs/rsa8192_verify.sig");
+    const signature = @embedFile("test_certs/" ++ name ++ "_verify.sig");
     const transcript_hash = [_]u8{0x11} ** 32;
-    try std.testing.expect(!try sigmod.verifyCertificateVerify(.rsa_pss_sha256, cert.spki, signature, "TLS 1.3, server CertificateVerify", &transcript_hash, alloc));
+    return .{
+        .pkcs1 = try selfSigned(pkcs1, pkcs1),
+        .pss = try selfSigned(pss, pss),
+        .certificate_verify = try sigmod.verifyCertificateVerify(.rsa_pss_sha256, cert.spki, signature, "TLS 1.3, server CertificateVerify", &transcript_hash, alloc),
+    };
+}
+
+fn expectRsaKey(comptime name: []const u8, accepted: bool) !void {
+    const got = try rsaKeyVerifies(name);
+    try std.testing.expectEqual(accepted, got.pkcs1);
+    try std.testing.expectEqual(accepted, got.pss);
+    try std.testing.expectEqual(accepted, got.certificate_verify);
+}
+
+test "RSA keys above 4096 bits are refused in both builds" {
+    try expectRsaKey("rsa8192", false);
+}
+
+test "RSA keys below 2048 bits are refused in both builds" {
+    try expectRsaKey("rsa1024", false);
+}
+
+test "RSA keys of 2047 bits are refused though they fill 256 bytes" {
+    try expectRsaKey("rsa2047", false);
+}
+
+test "RSA keys of 4096 bits are accepted in both builds" {
+    try expectRsaKey("rsa4096", true);
+}
+
+test "RSA keys with the public exponent 3: only FIPS 186-5 forbids them" {
+    try expectRsaKey("rsa2048e3", !build_options.fips);
 }

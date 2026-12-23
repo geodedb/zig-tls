@@ -36,6 +36,8 @@ test "PERF-249: client handshake outbound has at most 2 reallocs" {
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
         .quic_transport_parameters = &[_]u8{},
+        // Alerts are only queued over TLS records.
+        .transport_mode = .tls,
     }, .{});
     defer ctx.deinit();
 

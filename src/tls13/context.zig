@@ -4,7 +4,7 @@
 //! TLS 1.3 Context and Callbacks
 //!
 //! This module provides the Context struct (main TLS 1.3 driver) and Callbacks
-//! interface for QUIC integration.
+//! interface for transport integration.
 //!
 //! # RFC References
 //! - **RFC 8446 §4**: Handshake Protocol
@@ -27,6 +27,7 @@
 //! - cert_handlers.zig          Cert chain + CertificateVerify
 //! - key_update.zig             Post-handshake KeyUpdate (CWE-226 fixed)
 //! - peer_flight.zig            Which message the peer may send next
+//! - early_data.zig             0-RTT conditions and ticket age check
 //!
 //! Each module is value-in / value-out — no *Context parameter. Context
 //! reads its own fields, builds state-slice literals (or passes explicit
@@ -34,15 +35,14 @@
 //! Context for flows whose Context-state breadth makes pure extraction
 //! impractical (emitServerFlight, negotiateCipherAndKeys, driveServerHandshakeFlight).
 //!
-//! See docs/superpowers/specs/2026-04-20-context-decomposition-design.md
-//! for the full architecture rationale.
+//! See docs/adr/0004-context-decomposition.md for the rationale.
 //!
-//! **Callbacks**: Function pointers for QUIC layer integration
+//! **Callbacks**: Function pointers for transport integration, among them
 //! - on_secret_available: Install traffic secrets for packet protection
 //! - on_handshake_metadata: Receive negotiated ALPN and transport params
 //! - on_peer_finished: Notification of peer Finished verification
 //! - on_handshake_complete: Full handshake completion notification
-//! - fetch_certificate_chain: Dynamic certificate retrieval (server)
+//! - on_ticket_lookup, on_ticket_info, on_session_ticket: Session resumption
 //!
 //! # Usage
 //!
@@ -55,8 +55,15 @@
 //! var ctx = try Context.init(config, callbacks);
 //! defer ctx.deinit();
 //!
+//! // Client only: queue the ClientHello
+//! try ctx.startClientHandshake();
+//!
 //! // Process incoming CRYPTO frame data
 //! try ctx.processCrypto(.Initial, crypto_data);
+//!
+//! // Drain what each level has to send; error.NothingToRead means nothing
+//! const out = try ctx.pollCrypto(config.allocator, .Handshake);
+//! defer config.allocator.free(out);
 //! ```
 
 const std = @import("std");
@@ -74,10 +81,14 @@ const logger = @import("quic_logger");
 const transport_params = @import("quic_transport_params");
 // GAP-0133/0134: Inbound alert dispatch + outbound close_notify/fatal alert API.
 const alert_mod = @import("alert");
-// Observability seam (otel). Every helper collapses to a no-op when
-// -Dwith_otel=false, so unconditionally calling them here is free at
-// runtime (the optimizer drops the calls entirely).
+// Observability seam (otel). Every helper is a no-op in this version, so
+// calling them unconditionally here is free at runtime.
 const observability = @import("observability");
+
+comptime {
+    // What a store may forget must no longer pass the ticket age check.
+    if (zero_rtt_mod.replay_period_ms <= 2 * early_data_mod.age_tolerance_ms) @compileError("zero_rtt.replay_period_ms is too short");
+}
 
 /// Zig 0.16 compat: unixTimestamp() was removed; use Io clock to get unix seconds.
 fn unixTimestamp() i64 {
@@ -113,6 +124,7 @@ const server_flight_builders = @import("context/server_flight_builders.zig");
 const key_update_mod = @import("context/key_update.zig");
 // RFC 8446 App. A: legal order of the peer's handshake messages.
 const peer_flight_mod = @import("context/peer_flight.zig");
+const response_extensions = @import("context/response_extensions.zig");
 const early_data_mod = @import("context/early_data.zig");
 
 // Note: ApiError and HandshakeError are now imported from types.zig (canonical source).
@@ -217,13 +229,21 @@ const cipherSuiteHash = types.cipherSuiteHash;
 ///
 /// # Callback Invocation Order (Typical Client)
 ///
-/// 1. `on_secret_available(.Handshake, .recv, server_hs_secret)` - After ServerHello
-/// 2. `on_secret_available(.Handshake, .send, client_hs_secret)` - After ServerHello
+/// 1. `on_secret_available(.Handshake, client_hs_secret)` - After ServerHello, to send
+/// 2. `on_secret_available(.Handshake, server_hs_secret)` - After ServerHello, to receive
 /// 3. `on_handshake_metadata(meta)` - After EncryptedExtensions parsed
-/// 4. `on_secret_available(.Application, .recv, server_app_secret)` - After Finished verified
-/// 5. `on_secret_available(.Application, .send, client_app_secret)` - After Finished verified
+/// 4. `on_secret_available(.Application, client_app_secret)` - After Finished verified, to send
+/// 5. `on_secret_available(.Application, server_app_secret)` - After Finished verified, to receive
 /// 6. `on_peer_finished()` - After server Finished verified
-/// 7. `on_handshake_complete()` - After both Finished messages exchanged
+/// 7. `on_handshake_complete()` - After our Finished is queued
+///
+/// Both roles get the secret to send with before the one to receive with. The
+/// callback is not told the direction; `ctx.secrets.slot(level, dir)` holds the
+/// secrets installed so far.
+///
+/// With 0-RTT the 0-RTT traffic secret comes first, at level `.Initial`: a
+/// client gets it, to send with, from `startClientHandshake`; a server that
+/// accepts 0-RTT gets it, to receive with, before the Handshake secrets.
 ///
 /// # RFC 9001 Integration
 ///
@@ -258,8 +278,10 @@ pub const Callbacks = struct {
     /// 3. Enable decryption/encryption at this level
     ///
     /// Invoked multiple times as handshake progresses:
+    /// - Initial level: only the 0-RTT traffic secret, if 0-RTT is used
     /// - Handshake level: After ServerHello (both send/recv)
-    /// - Application level: After Finished verified (both send/recv)
+    /// - Application level: After Finished verified (both send/recv), and in
+    ///   `.tls` mode again on every KeyUpdate
     ///
     /// null = Secrets not propagated (testing only).
     on_secret_available: ?*const fn (ctx: *Context, level: EncryptionLevel, secret: []const u8) anyerror!void = null,
@@ -269,11 +291,18 @@ pub const Callbacks = struct {
     ///
     /// Metadata includes:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3)
-    /// - local_transport_parameters: Our advertised QUIC parameters
+    /// - local_transport_parameters: Our QUIC parameters, from
+    ///   `setTransportParameters` or `Config.quic_transport_parameters`
+    /// - peer_transport_parameters: The peer's QUIC parameters
+    ///
+    /// The handshake is not authenticated yet at this point.
     ///
     /// QUIC implementation uses this to:
     /// - Configure protocol handler based on ALPN
-    /// - Store local parameters for connection state
+    /// - Read the peer's transport parameters
+    ///
+    /// The slices in `meta` are borrowed: copy what is needed after the call,
+    /// or after calling `setTransportParameters` in it.
     ///
     /// null = Metadata not propagated.
     on_handshake_metadata: ?*const fn (ctx: *Context, meta: HandshakeMetadata) anyerror!void = null,
@@ -298,7 +327,7 @@ pub const Callbacks = struct {
     /// At this point:
     /// - Application secrets installed
     /// - Safe to send/receive application data
-    /// - Handshake messages no longer expected
+    /// - Only NewSessionTicket and, in `.tls` mode, KeyUpdate may still follow
     ///
     /// QUIC implementation typically:
     /// - Transitions to Application Data state
@@ -311,6 +340,10 @@ pub const Callbacks = struct {
     /// Called when the server receives a pre_shared_key extension.
     /// The application should look up the PSK associated with the ticket identity.
     /// Returns the PSK if found, or null if not found.
+    ///
+    /// The slice is read as soon as the callback returns and not again: it must
+    /// not point into the callback's own stack frame, but may be a buffer that
+    /// the next callback (including `on_ticket_info`) reuses or wipes.
     on_ticket_lookup: ?*const fn (ctx: *Context, identity: []const u8) ?[]const u8 = null,
 
     /// Called after `on_ticket_lookup` returned a PSK for `identity`, to learn
@@ -321,22 +354,17 @@ pub const Callbacks = struct {
     /// the callback is not registered or returns null, 0-RTT is refused and the
     /// handshake goes on as 1-RTT resumption; the lookup callback then has to
     /// refuse expired tickets itself.
+    ///
+    /// This callback stays optional in later versions.
     on_ticket_info: ?*const fn (ctx: *Context, identity: []const u8) ?early_data_mod.TicketInfo = null,
 
-    /// Called to fetch certificate chain for local authentication (Server role).
-    /// RFC 8446 §4.4.2: Certificate message contains certificate_list.
-    ///
-    /// Implementation should return DER-encoded certificate chain:
-    /// - First certificate: Leaf (server identity)
-    /// - Subsequent certificates: Intermediates (optional)
-    ///
-    /// Currently only leaf certificate used; full chain validation planned.
-    /// null = Use Config.server_cert_der directly (no dynamic fetch).
+    /// **Not implemented: this callback is never called.** The server always
+    /// sends `Config.server_cert_der` and `Config.server_intermediates_der`.
     fetch_certificate_chain: ?*const fn (ctx: *Context) anyerror![]const u8 = null,
 
-    /// GAP-0133: Invoked when an inbound TLS alert is decoded. The Context
-    /// is terminal after a fatal alert. Callers SHOULD map fatal alerts to
-    /// QUIC CONNECTION_CLOSE(0x01xx) via `alert.toQuicCryptoError(desc)`.
+    /// GAP-0133: Invoked when `Context.deliverAlert` decodes an alert of the
+    /// peer, not for alerts this endpoint sends. The Context is terminal after
+    /// a fatal alert.
     ///
     /// The callback receives the decoded `AlertDescription`; the level
     /// (warning/fatal) is available via `ctx.flags.alert` and the terminal
@@ -355,6 +383,15 @@ pub const Callbacks = struct {
     /// who need to retain them across the callback boundary MUST copy.
     /// Errors propagate back through `processCrypto` and terminate the
     /// connection; to ignore a ticket, return normally.
+    ///
+    /// `ctx.resumptionPsk(ticket.ticket_nonce, &buf)` gives the PSK to store
+    /// with the ticket (`Config.resumption_psk`), and
+    /// `ctx.negotiated_cipher_suite` the `Config.resumption_cipher_suite`.
+    ///
+    /// Store the server name, port and service too, and use the ticket only for
+    /// them: a resumed handshake checks no certificate and no name. Store none
+    /// from a connection with `Config.allow_insecure`. The ticket expires after
+    /// `ticket.ticket_lifetime` seconds, 7 days at most.
     ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
@@ -587,39 +624,40 @@ const CryptoStreams = struct {
     }
 };
 
-/// TLS 1.3 driver that orchestrates QUIC CRYPTO data flow (RFC 8446 §4,
+/// TLS 1.3 driver that orchestrates the handshake data flow (RFC 8446 §4,
 /// RFC 9001 §4.1.4).
 ///
 /// # Overview (QUAL-348)
 ///
 /// `Context` owns the full state machine for a single TLS 1.3 endpoint
-/// (client or server) during handshake and post-handshake traffic. It is
-/// QUIC-native: CRYPTO frame data flows in via `processCrypto(level, data)`
-/// and produced flights are drained via the outbound `streams` buffers. It
-/// does **not** own a network socket or framing layer; the embedder wires
-/// that up.
+/// (client or server) during handshake and post-handshake traffic. Handshake
+/// bytes flow in via `processCrypto(level, data)` and produced flights are
+/// drained via `pollCrypto(allocator, level)`. It does **not** own a network
+/// socket, protect packets or, in `.tls` mode, build records; the embedder
+/// does that with the secrets it gets.
 ///
 /// # Lifecycle
 ///
-/// 1. `Context.init(allocator, config, callbacks)` — allocate and configure.
+/// 1. `Context.init(config, callbacks)` — allocate and configure.
 /// 2. Client: call `startClientHandshake` to enqueue ClientHello on the
 ///    Initial encryption level. Server: wait for inbound ClientHello.
 /// 3. Feed inbound CRYPTO bytes via `processCrypto` as they arrive at each
-///    encryption level; drive outbound via the emitted buffers.
+///    encryption level; after each call send what `pollCrypto` returns for
+///    each level.
 /// 4. When `handshakeComplete()` returns true, traffic keys for the
 ///    Application level are installed and the embedder may forward
 ///    application data.
-/// 5. Post-handshake: accept `NewSessionTicket`, send/receive `KeyUpdate`.
+/// 5. Post-handshake: accept `NewSessionTicket`; in `.tls` mode send and
+///    receive `KeyUpdate`.
 /// 6. `deinit()` must be called to release heap-owned handshake state,
 ///    secrets, and transcript hashes.
 ///
 /// # Thread safety
 ///
 /// A `Context` is **not** thread-safe: all mutating methods (processCrypto,
-/// queueKeyUpdate, etc.) must be serialized by the caller. Immutable reads
-/// such as `currentPhase()` are safe to call from any thread that already
-/// holds a synchronization barrier with the last mutator. See `parallel.zig`
-/// for the shared pool used for handshake signature verification.
+/// sendKeyUpdate, etc.) must be serialized by the caller. Immutable reads
+/// such as `negotiatedAlpn()` are safe to call from any thread that already
+/// holds a synchronization barrier with the last mutator.
 ///
 /// # Field ordering (PERF-043)
 ///
@@ -655,6 +693,8 @@ pub const Context = struct {
     client_priv: ?[32]u8 = null,
     client_pub: ?[32]u8 = null,
     client_kem: if (fips_cb.fips_enabled) ?fips_cb.Kem.KeyPair else void = if (fips_cb.fips_enabled) null else {},
+    /// See `sentAlert`.
+    sent_alert: ?alert_mod.AlertDescription = null,
     local_transport_parameters: ?[]u8 = null,
     peer_quic_transport_parameters: ?[]u8 = null,
     negotiated_alpn: ?[]u8 = null,
@@ -702,6 +742,13 @@ pub const Context = struct {
     // clients and servers that do not use 0-RTT.
     anti_replay: ?*zero_rtt_mod.AntiReplayWindow = null,
 
+    /// The peer asked for a KeyUpdate before our Finished was sent. The answer
+    /// follows it.
+    key_update_owed: bool = false,
+
+    /// Client: the last ClientHello offered a PSK.
+    psk_offered: bool = false,
+
     /// What became of 0-RTT (RFC 8446 §4.2.10). Final on the server once its
     /// flight is queued, on the client once EncryptedExtensions was processed.
     /// A client that finds `.accepted` must also find the cipher suite and ALPN
@@ -715,9 +762,8 @@ pub const Context = struct {
     // Observability seam (otel). One span per handshake. Started in
     // `init`, ended on success in `bumpPhaseAfterFinished`, or as a
     // failure in `deinit` if `obs_span_ended` is still false (handshake
-    // aborted before reaching `application_ready`). When
-    // -Dwith_otel=false, `Span` is a zero-sized struct and these fields
-    // contribute nothing to the Context layout.
+    // aborted before reaching `application_ready`). While the seam is
+    // off, `Span` is a zero-sized struct.
     obs_span: observability.Span = .{},
     obs_span_ended: bool = false,
 
@@ -746,6 +792,14 @@ pub const Context = struct {
         if (config.require_client_cert and !config.request_client_cert) {
             return types.ConfigError.ClientCertificateNotRequested;
         }
+
+        const own_leaf, const own_intermediates = switch (config.role) {
+            .Server => .{ config.server_cert_der, config.server_intermediates_der },
+            .Client => .{ config.client_cert_der, config.client_intermediates_der },
+        };
+        if (own_intermediates) |list| if (own_leaf) |leaf| {
+            if (!cert_handlers.canSendChain(leaf, list)) return types.ConfigError.InvalidIntermediates;
+        };
 
         // GAP-0080: Validate that config.supported_groups only contains
         // implemented groups. x25519 is the classical ECDHE group; under
@@ -779,7 +833,7 @@ pub const Context = struct {
         // Context is constructed. The span is closed in
         // `bumpPhaseAfterFinished` on success, or in `deinit` as a
         // failure if the handshake aborted before reaching
-        // `application_ready`. When -Dwith_otel=false the call is a
+        // `application_ready`. While the seam is off the call is a
         // comptime no-op returning a zero-sized Span.
         const obs_role: observability.Role = switch (config.role) {
             .Client => .client,
@@ -818,11 +872,6 @@ pub const Context = struct {
         // The QUIC layer needs to set transport parameters FIRST via setTransportParameters(),
         // then explicitly call startClientHandshake(). If we call it here, the ClientHello
         // will be generated without transport parameters.
-
-        // SEC-005: allow_insecure disables ALL certificate validation.
-        // This is a runtime opt-in (caller must explicitly pass the flag),
-        // so we permit it in all build modes. The security boundary is the
-        // CLI flag / API parameter, not a compile-time gate.
 
         return ctx;
     }
@@ -943,13 +992,18 @@ pub const Context = struct {
 
     /// Update transport parameters for this Context.
     /// This allows setting transport parameters after Context creation (e.g., when
-    /// they're computed lazily after connection establishment).
+    /// they're computed lazily after connection establishment). They replace
+    /// `Config.quic_transport_parameters`.
     ///
     /// Parameters:
     /// - tp_bytes: Encoded transport parameters (TLV format from quic_transport_params.zig)
     ///
-    /// Note: This updates the config's quic_transport_parameters pointer to reference
-    /// the provided bytes. Caller must ensure the bytes remain valid for the Context's lifetime.
+    /// The bytes are copied. Parameters set earlier are freed: slices of them from
+    /// `localTransportParameters`, `metadataView` or the `HandshakeMetadata` given
+    /// to `on_handshake_metadata` are invalid afterwards.
+    ///
+    /// A server may call this up to and including `on_handshake_metadata`, a client
+    /// before `startClientHandshake`; later calls change nothing the peer sees.
     pub fn setTransportParameters(self: *Context, tp_bytes: []const u8) !void {
         // Store in the mutable local_transport_parameters field instead of trying to modify the immutable config
         // The config's quic_transport_parameters is set at Context creation time; this allows updating it later
@@ -995,8 +1049,8 @@ pub const Context = struct {
     /// - Any error returned by a callback
     ///
     /// Every error is terminal: all secrets are wiped, `phase` becomes
-    /// `.terminated`, and one fatal alert (RFC 8446 §6.2) is queued, which
-    /// `pollCrypto` still returns afterwards. Handshake messages of ours that
+    /// `.terminated`, and `sentAlert` returns the fatal alert for it (RFC 8446
+    /// §6.2). In `.tls` mode `pollCrypto` still returns its bytes afterwards. Handshake messages of ours that
     /// were not polled yet are dropped if the handshake was not complete.
     ///
     /// # Calls from inside a callback
@@ -1019,8 +1073,8 @@ pub const Context = struct {
     /// // Internally:
     /// // 1. Parses ServerHello message
     /// // 2. Extracts key_share, derives handshake secrets
-    /// // 3. Calls on_secret_available(.Handshake, ...)
-    /// // 4. Updates phase to .keys_installed
+    /// // 3. Updates phase to .keys_installed
+    /// // 4. Calls on_secret_available(.Handshake, ...) twice
     /// ```
     ///
     /// # Notes
@@ -1029,9 +1083,9 @@ pub const Context = struct {
     /// - Transcript hash critical: messages added in exact receive order
     /// - State transitions happen in afterHandshakeMessage()
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
-        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
-        self.processInbound(level, data) catch |err| {
+        const handled = self.processInbound(level, data) catch |err| {
+            defer secrets_mod.clearUsedStack();
             // The phase is already terminal if a callback closed the connection
             // or received a fatal alert; never queue another alert then.
             // Queuing is best effort: the caller sees the abort regardless.
@@ -1039,6 +1093,8 @@ pub const Context = struct {
             self.abortHandshake();
             return err;
         };
+        // A fragment touches no secret, and a peer can send many.
+        if (handled) secrets_mod.clearUsedStack();
     }
 
     /// Call after every embedder callback: if it closed the connection, the
@@ -1061,9 +1117,14 @@ pub const Context = struct {
         }) orelse return HandshakeError.InternalError;
     }
 
-    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
+    /// Returns whether a message was complete and handled.
+    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !bool {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
+
+        // The ClientHello is not queued yet: nothing can answer it. This is a
+        // call from the callback that announces the 0-RTT key.
+        if (self.config.role == .Client and self.phase == .initial) return HandshakeError.UnexpectedMessage;
 
         // Called from a callback of the message being processed at this level:
         // appending would move the bytes the outer call still reads.
@@ -1077,9 +1138,9 @@ pub const Context = struct {
             return HandshakeError.UnexpectedMessage;
         }
 
-        // SEC-018: Enforce maximum CRYPTO buffer size per RFC 9001 §7.5 recommendation.
+        // SEC-018: Enforce a maximum CRYPTO buffer size. RFC 9000 §7.5 asks for at least 4096 bytes.
         // Prevents memory exhaustion from excessively large or fragmented handshake messages.
-        const max_crypto_buffer = 65536; // 64KB per RFC 9001 §7.5
+        const max_crypto_buffer = 65536;
         if (stream.readableLength() + data.len > max_crypto_buffer) {
             return HandshakeError.UnexpectedMessage;
         }
@@ -1091,9 +1152,13 @@ pub const Context = struct {
         try stream.inbound.ensureTotalCapacity(self.allocator, needed_capacity);
         try stream.inbound.appendSlice(self.allocator, data);
 
-        if (self.awaiting_end_of_early_data) return self.receiveEndOfEarlyData(level, stream);
+        if (self.awaiting_end_of_early_data) {
+            try self.receiveEndOfEarlyData(level, stream);
+            return !self.awaiting_end_of_early_data;
+        }
 
         // Process all complete messages in buffer
+        var handled = false;
         while (true) {
             const buffer = stream.data();
             if (self.config.role == .Client and level == .Handshake) {
@@ -1101,7 +1166,8 @@ pub const Context = struct {
                 logger.debugPrint("[TLS-HS-CLIENT] buffer len={} head={any}\n", .{ buffer.len, buffer[0..head_len] });
             }
             const parsed_opt = try parseHandshakeOne(buffer);
-            if (parsed_opt == null) break; // Need more data for complete message
+            if (parsed_opt == null) return handled; // Need more data for complete message
+            handled = true;
 
             // SAFETY: null case handled by the break above; parsed_opt is guaranteed non-null here.
             const parsed = parsed_opt.?;
@@ -1198,6 +1264,51 @@ pub const Context = struct {
         self.secrets.slot(.Initial, .recv).clear();
     }
 
+    /// The cipher suite whose AEAD protects early data: that of the ticket (RFC
+    /// 8446 §4.2.10). It goes with the secret `on_secret_available` announces at
+    /// Initial, and is known by then.
+    ///
+    /// Null if there is no early data, or on a client that did not set
+    /// `Config.resumption_cipher_suite` and has several suites the PSK fits.
+    pub fn earlyDataCipherSuite(self: *const Context) ?tls13_full.CipherSuite {
+        if (self.config.role == .Server) return if (self.early_data == .accepted) self.negotiated_cipher_suite else null;
+        if (self.early_data == .not_offered) return null;
+        if (self.config.resumption_cipher_suite) |suite| return suite;
+        const hash = self.resumptionHash(self.config.resumption_psk orelse return null);
+        var only: ?tls13_full.CipherSuite = null;
+        for (self.config.supported_cipher_suites) |suite| {
+            if (cipherSuiteHash(suite) != hash) continue;
+            if (only != null) return null;
+            only = suite;
+        }
+        return only;
+    }
+
+    /// Fills the start of `out` with the PSK of a ticket this connection issues
+    /// or received, and returns that part (RFC 8446 §4.6.1):
+    ///
+    ///   HKDF-Expand-Label(resumption_master_secret, "resumption",
+    ///                     ticket_nonce, Hash.length)
+    ///
+    /// Both sides derive the same value from the `ticket_nonce` of the
+    /// NewSessionTicket. A server gives every ticket of a connection its own
+    /// nonce. The PSK is as long as the hash of the cipher suite: 48 bytes of
+    /// room always suffice. It is a secret: the caller wipes it.
+    ///
+    /// Fails with `HandshakeError.UnexpectedMessage` before the client's Finished
+    /// was sent or verified and once the context is terminated,
+    /// `error.BufferTooSmall`, and `error.ContextTooLong` for a nonce over 255
+    /// bytes.
+    pub fn resumptionPsk(self: *Context, ticket_nonce: []const u8, out: []u8) ![]u8 {
+        defer secrets_mod.clearUsedStack();
+        const master = &self.secrets.resumption_master;
+        if (self.phase == .terminated or !master.valid) return HandshakeError.UnexpectedMessage;
+        const len = ks.digestLength(master.hash);
+        if (out.len < len) return error.BufferTooSmall;
+        try ks.expandLabelHash(master.hash, &master.value, "resumption", ticket_nonce, out[0..len]);
+        return out[0..len];
+    }
+
     /// Account for `len` bytes of early data the record layer has decrypted
     /// (content without padding and AEAD tag; RFC 8446 §4.2.10). Call it before
     /// passing the data on, on a server in .tls mode.
@@ -1219,6 +1330,17 @@ pub const Context = struct {
     }
 
     /// Produce outbound CRYPTO payload for the given encryption level when available.
+    /// The caller owns the result and frees it with `allocator`.
+    ///
+    /// Returns `error.NothingToRead` when nothing is queued for `level`.
+    ///
+    /// `allocator` must be `Config.allocator`: the buffer that holds the payload
+    /// is handed over without a copy.
+    ///
+    /// In `.tls` mode, after `sendCloseNotify`, `sendFatalAlert` or an error of
+    /// `processCrypto`, the last 2 bytes queued at one level are an alert: send
+    /// them as an alert record. In `.quic` mode there are none, because QUIC
+    /// carries no alerts in CRYPTO frames; see `sentAlert`.
     pub fn pollCrypto(self: *Context, allocator: std.mem.Allocator, level: EncryptionLevel) ![]u8 {
         var stream = self.streams.buffer(level);
         if (stream.outbound.items.len == 0) return ApiError.NothingToRead;
@@ -1232,7 +1354,7 @@ pub const Context = struct {
     /// verified Finished messages. At this point:
     /// - Application traffic secrets are installed
     /// - Safe to send/receive application data
-    /// - Handshake messages no longer expected
+    /// - Only NewSessionTicket and, in `.tls` mode, KeyUpdate may still follow
     ///
     /// # Returns
     /// - true: Both Finished messages exchanged, application keys ready
@@ -1257,7 +1379,8 @@ pub const Context = struct {
     /// # Returns
     /// HandshakeMetadata containing:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3), null if not negotiated
-    /// - local_transport_parameters: Our advertised QUIC parameters, null if not set
+    /// - local_transport_parameters: see `localTransportParameters`
+    /// - peer_transport_parameters: The peer's QUIC parameters, null if it sent none
     ///
     /// # Availability
     /// - Server: Available after sending EncryptedExtensions
@@ -1265,7 +1388,7 @@ pub const Context = struct {
     pub fn metadataView(self: *const Context) HandshakeMetadata {
         return .{
             .alpn = self.negotiated_alpn,
-            .local_transport_parameters = self.local_transport_parameters,
+            .local_transport_parameters = self.localTransportParameters(),
             .peer_transport_parameters = self.peer_quic_transport_parameters,
         };
     }
@@ -1277,10 +1400,12 @@ pub const Context = struct {
     /// - Server: Sent in EncryptedExtensions (extension 0x0039)
     ///
     /// # Returns
-    /// - Encoded transport parameters if configured (opaque to TLS layer)
-    /// - null if not configured (will cause handshake failure in QUIC)
+    /// - The parameters given to `setTransportParameters`, or else those in
+    ///   `Config.quic_transport_parameters`, also before they are sent. In `.tls`
+    ///   mode they are never sent
+    /// - null if neither was set
     pub fn localTransportParameters(self: *const Context) ?[]const u8 {
-        return self.local_transport_parameters;
+        return self.local_transport_parameters orelse self.config.quic_transport_parameters;
     }
 
     /// Install a traffic secret and notify QUIC layer via callback.
@@ -1296,9 +1421,9 @@ pub const Context = struct {
     /// 3. QUIC layer derives packet protection keys and installs them
     ///
     /// # Parameters
-    /// - level: Encryption level (Handshake or Application)
+    /// - level: Encryption level (`.Initial` is used for the 0-RTT secret)
     /// - dir: Traffic direction (send = encrypt outbound, recv = decrypt inbound)
-    /// - secret: 32-byte traffic secret from key schedule
+    /// - secret: 32-byte or 48-byte traffic secret from key schedule
     ///
     /// # Invocation Timeline (Server)
     /// ```
@@ -1344,7 +1469,7 @@ pub const Context = struct {
         // not_registered). Length-only — never logs the secret bytes.
         // See `docs/QUIC_INTEROP_HRR_ISSUE.md` (2026-04-27 entries).
         const role_str: []const u8 = if (self.config.role == .Server) "Server" else "Client";
-        logger.info(
+        logger.debug(
             "[TLS-HS] secret installed: role={s}, level={s}, dir={s}, secret_len={d}, on_secret_available={s}",
             .{ role_str, @tagName(level), @tagName(dir), secret.slice().len, cb_state },
         );
@@ -1450,6 +1575,11 @@ pub const Context = struct {
                 self.obs_span_ended = true;
             }
 
+            if (self.key_update_owed) {
+                self.key_update_owed = false;
+                try self.sendKeyUpdate(false);
+            }
+
             if (self.callbacks.on_handshake_complete) |cb| {
                 try cb(self);
                 try self.ensureOpen();
@@ -1462,7 +1592,8 @@ pub const Context = struct {
         return self.state.clientHello();
     }
 
-    /// Returns the negotiated ALPN protocol after EncryptedExtensions is generated (server role).
+    /// Returns the negotiated ALPN protocol, or null: on a server after it built
+    /// EncryptedExtensions, on a client after it received them.
     pub fn negotiatedAlpn(self: *const Context) ?[]const u8 {
         if (self.negotiated_alpn) |proto| {
             return proto;
@@ -1470,7 +1601,10 @@ pub const Context = struct {
         return null;
     }
 
-    /// Returns the negotiated SignatureScheme once selected during the server flight.
+    /// Returns the scheme this endpoint signs its CertificateVerify with, once
+    /// selected. Null if it signs nothing: a server that resumes with a PSK, and
+    /// a client that was not asked for a certificate or has none the server
+    /// accepts.
     pub fn negotiatedSignatureScheme(self: *const Context) ?tls13_full.SignatureScheme {
         return self.negotiated_signature;
     }
@@ -1523,7 +1657,7 @@ pub const Context = struct {
         // transport-level CRYPTO drop. See
         // docs/QUIC_INTEROP_HRR_ISSUE.md.
         self.state.setClientHelloForGroup(self.allocator, parsed.body, active_group) catch |err| {
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] ClientHello parse failed at level={s}: {s} (body_len={d}, hrr_sent={})",
                 .{ @tagName(level), @errorName(err), parsed.body.len, self.hrr_sent },
             );
@@ -1534,12 +1668,11 @@ pub const Context = struct {
         // CH state so interop logs distinguish "client offered X25519"
         // from "client offered group X classified as Y". Includes the
         // RAW codepoint (preserved by parseKeyShare/QUAL-369) so
-        // PQ-hybrid (0x6399) shows up verbatim. Logged at err level so
-        // it lands in the same stream as the existing HRR / cookie-
-        // verify diagnostics.
+        // PQ-hybrid (0x6399) shows up verbatim. At debug level: every
+        // hello gets here, before anything is authenticated.
         if (self.state.clientHello()) |ch_snap| {
             const ch_index: u8 = if (self.hrr_sent) 2 else 1;
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] ClientHello#{d} parsed at level={s}: " ++
                     "key_share.group={s}, raw_group_code=0x{x:0>4}, " ++
                     "key_len={d}, cipher_suites={d}, has_cookie={}",
@@ -1563,36 +1696,47 @@ pub const Context = struct {
         }
     }
 
+    /// RFC 9001 §8.2: over QUIC the peer must send transport parameters, over
+    /// anything else it must not ("unsupported_extension").
+    fn transportParametersFrom(self: *const Context, received: ?[]const u8) HandshakeError!?[]const u8 {
+        if (self.config.transport_mode == .tls) {
+            if (received != null) return HandshakeError.UnsolicitedExtension;
+            return null;
+        }
+        return received orelse HandshakeError.MissingTransportParameters;
+    }
+
     /// Phase 36 / RFC 9001 §8.2: pull the QUIC transport_parameters
     /// extension out of the parsed ClientHello, run the GAP-0081
     /// client-role validation, and stash the bytes on the Context.
+    ///
+    /// `InvalidTransportParameters` queues an illegal_parameter alert, but a QUIC
+    /// stack must close with TRANSPORT_PARAMETER_ERROR (0x08) instead of the
+    /// alert's CRYPTO_ERROR (RFC 9000 §7.4).
     fn absorbClientTransportParameters(self: *Context) !void {
         const ch = self.state.clientHello() orelse return;
         // NEWGAP-11: RFC 9001 §8.2 — an endpoint that receives a ClientHello
         // WITHOUT the quic_transport_parameters extension MUST abort with
         // missing_extension. Symmetric with the client-side EE check. An empty
         // extension body is permitted; only a fully absent extension violates.
-        const tp = ch.quic_transport_parameters orelse {
-            // RFC 8446 plain TLS: peer transport parameters are optional; a
-            // ClientHello without the 0x0039 extension is valid. (.quic mode
-            // still requires it below — RFC 9001 §8.2.)
-            if (self.config.transport_mode == .tls) return;
-            return HandshakeError.MissingTransportParameters;
-        };
+        const tp = try self.transportParametersFrom(ch.quic_transport_parameters) orelse return;
 
-        var decoded_tp = transport_params.TransportParameters.decode(tp, self.allocator) catch {
-            return HandshakeError.InvalidTransportParameters;
+        try self.storePeerTransportParameters(tp);
+    }
+
+    /// Check the peer's transport parameters (RFC 9000 §7.4, §18.2) and keep a
+    /// copy. What depends on the connection, such as the connection IDs of RFC
+    /// 9000 §7.3, is for the QUIC stack to check.
+    fn storePeerTransportParameters(self: *Context, tp: []const u8) !void {
+        var decoded = transport_params.TransportParameters.decode(tp, self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return HandshakeError.InvalidTransportParameters,
         };
-        defer decoded_tp.deinit(self.allocator);
-        decoded_tp.validateClientRole() catch {
-            return HandshakeError.InvalidTransportParameters;
-        };
+        defer decoded.deinit(self.allocator);
+        if (self.config.role == .Server) decoded.validateClientRole() catch return HandshakeError.InvalidTransportParameters;
 
         const tp_copy = try self.allocator.dupe(u8, tp);
-        errdefer self.allocator.free(tp_copy);
-        if (self.peer_quic_transport_parameters) |old| {
-            self.allocator.free(old);
-        }
+        if (self.peer_quic_transport_parameters) |old| self.allocator.free(old);
         self.peer_quic_transport_parameters = tp_copy;
     }
 
@@ -1653,24 +1797,30 @@ pub const Context = struct {
 
         // RFC 8446 §4.4.3: Client selects a signature scheme from the
         // CertificateRequest's signature_algorithms that it supports.
-        self.negotiated_signature = self.chooseSigningScheme(self.config.client_cert_der, cr_parsed.signature_algorithms);
+        self.negotiated_signature = try self.chooseSigningScheme(self.config.client_cert_der, cr_parsed.signature_algorithms);
 
         traceHandshake("Client: Received CertificateRequest from server\n", .{});
     }
 
     /// The scheme to sign with, given our certificate and what the peer accepts
-    /// (RFC 8446 §4.4.3): one that fits the certificate's key. For a certificate
-    /// whose key type is unknown it is the first shared scheme.
+    /// (RFC 8446 §4.4.3): one that fits the certificate's key, or null, also if
+    /// this build cannot sign with such a key. For a certificate we cannot parse
+    /// it is the first shared scheme.
+    ///
+    /// `init` does not refuse such a certificate: a client may never be asked for
+    /// it, and a server does not need it to resume.
     fn chooseSigningScheme(
         self: *Context,
         cert_der: ?[]const u8,
         accepted: []const tls13_full.SignatureScheme,
-    ) ?tls13_full.SignatureScheme {
+    ) error{OutOfMemory}!?tls13_full.SignatureScheme {
         const ours = self.config.supported_signature_schemes;
         const der = cert_der orelse return cipher_negotiation.chooseSignatureScheme(accepted, ours);
-        const fitting = cert_handlers.schemeForCertificate(self.allocator, der) orelse
-            return cipher_negotiation.chooseSignatureScheme(accepted, ours);
-        return cipher_negotiation.chooseSignatureScheme(accepted, if (std.mem.indexOfScalar(tls13_full.SignatureScheme, ours, fitting) != null) &.{fitting} else &.{});
+        return switch (try cert_handlers.ownKey(self.allocator, der)) {
+            .scheme => |fitting| cipher_negotiation.chooseSignatureScheme(accepted, if (std.mem.indexOfScalar(tls13_full.SignatureScheme, ours, fitting) != null) &.{fitting} else &.{}),
+            .unusable => null,
+            .unreadable => cipher_negotiation.chooseSignatureScheme(accepted, ours),
+        };
     }
 
     /// KeyUpdate handler. RFC 8446 §4.6.3 — only at Application level, and
@@ -1809,6 +1959,7 @@ pub const Context = struct {
         // For client: this is server Finished (needed for Application secret derivation)
         // For server: this is client Finished (NOT used for Application secret derivation - already derived above)
         self.transcripts.handshake.update(raw);
+        if (self.config.role == .Server) try self.deriveResumptionMaster();
     }
 
     /// Post-Finished processing: derive application secrets and update state.
@@ -1892,6 +2043,19 @@ pub const Context = struct {
         }
     }
 
+    /// Derive the resumption master secret once the client's Finished is in the
+    /// transcript (RFC 8446 §7.1), and wipe the handshake secret: everything it
+    /// leads to is derived, and later secrets come from these.
+    fn deriveResumptionMaster(self: *Context) !void {
+        const hs_secret = if (self.handshake_secret) |*secret| secret else return HandshakeError.UnexpectedMessage;
+        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
+        var resumption_master = key_derivation_mod.deriveResumptionMaster(self.hash_kind, hs_secret, transcript_hash);
+        defer secureZero(u8, &resumption_master.bytes);
+        self.secrets.resumption_master.store(.Application, self.hash_kind, resumption_master);
+        secureZero(u8, &hs_secret.bytes);
+        self.handshake_secret = null;
+    }
+
     fn appendOutbound(self: *Context, level: EncryptionLevel, msg: []const u8, update_transcript: bool) !void {
         var stream = self.streams.buffer(level);
         // PERF-249: Pre-size before appending so an intermediate
@@ -1931,12 +2095,16 @@ pub const Context = struct {
             self.negotiated_alpn_owned = false;
         }
 
-        const server_list = self.config.alpn_protocols orelse return null;
-        if (server_list.len == 0) return null;
-
-        // If the client sent ALPN at all, they MUST get a match or we abort.
-        const client_list = client.alpn_list orelse return HandshakeError.AlpnNegotiationFailed;
-        if (client_list.len == 0) return HandshakeError.AlpnNegotiationFailed;
+        const server_list = self.config.alpn_protocols orelse &.{};
+        const client_list = client.alpn_list orelse &.{};
+        if (server_list.len == 0 or client_list.len == 0) {
+            // Only one side uses ALPN: fatal over QUIC (RFC 9001 §8.1). RFC 7301
+            // §3.2 lets a server go on without it.
+            if (self.config.transport_mode == .quic and server_list.len != client_list.len) {
+                return HandshakeError.AlpnNegotiationFailed;
+            }
+            return null;
+        }
 
         // QUAL-317: pure match step delegated to alpn_selection module.
         const matched = alpn_selection.selectServerAlpn(client_list, server_list) orelse
@@ -1997,6 +2165,8 @@ pub const Context = struct {
         self.hrr_cipher_suite = hrr_suite;
 
         if (parsed.supported_version != 0x0304) return HandshakeError.UnsupportedVersion;
+        // The cookie is the one extension a server may send unasked (§4.2.2).
+        try response_extensions.checkServerHello(.hello_retry_request, body);
         if (parsed.selected_group) |group| {
             if (std.mem.indexOfScalar(tls13_full.NamedGroup, self.config.supported_groups, group) == null)
                 return HandshakeError.UnsupportedKeyShareGroup;
@@ -2166,11 +2336,13 @@ pub const Context = struct {
         const input = psk_selection_mod.PskInput{
             .offered_identities = psk_ext.identities,
             .offered_binders = psk_ext.binders,
+            .all_binders_len = psk_ext.binders_len,
             .psk_key_exchange_modes = ch_view.psk_key_exchange_modes,
             .ch_raw = ch_view.raw,
             .hash_kind = self.hash_kind,
             .external_psk = self.config.external_psk,
             .external_psk_identity = self.config.external_psk_identity,
+            .external_psk_hash = self.config.external_psk_hash,
             .ticket_lookup = if (has_lookup_cb) Shim.lookup else null,
             .ticket_lookup_ctx = @ptrCast(self),
             .ticket_info = Shim.info,
@@ -2207,7 +2379,7 @@ pub const Context = struct {
             // parsed ClientHello — almost always a callsite bug, but
             // surfacing it is cheap and disambiguates from cipher / sig /
             // key_share failures below.
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate UnexpectedMessage: clientHello state slot empty (hrr_sent={})",
                 .{self.hrr_sent},
             );
@@ -2223,7 +2395,7 @@ pub const Context = struct {
             // (0x1301-0x1303) so a non-empty offered list with no overlap
             // means the server config disagrees with the client's TLS 1.3
             // suite set.
-            logger.err(
+            logger.debug(
                 "[TLS-HRR] negotiate NoCipherSuite (no_overlap): client_offered={d} suites, server_supports={d} suites, hrr_sent={}",
                 .{
                     ch_view.cipher_suites.len,
@@ -2240,46 +2412,10 @@ pub const Context = struct {
         // PERF-004: Lock transcript to the negotiated hash for the server path.
         self.transcripts.handshake.lockHash(self.hash_kind);
 
-        // QUAL-317: signature-scheme selection is now a pure helper. The
-        // shell (Context) owns the mutation of `self.negotiated_signature`.
-        // Preserve original semantics exactly: reset to null on entry,
-        // require a non-empty server list and a non-null peer list, then
-        // assign on successful overlap.
-        //
-        // QUIC-INTEROP-HRR (2026-04-27): tag each NoSignatureScheme
-        // sub-path so interop logs name the actual cause.
-        if (self.config.supported_signature_schemes.len == 0) {
-            logger.err(
-                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
-                    "Config.supported_signature_schemes is empty (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        }
-        const peer_sig_schemes = ch_view.signature_algorithms orelse {
-            logger.err(
-                "[TLS-HRR] negotiate NoSignatureScheme (peer_list_missing): " ++
-                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        // Refuse a client we could not sign for before answering it, unless a PSK
+        // may make a signature unnecessary.
         self.negotiated_signature = null;
-        self.negotiated_signature = cipher_negotiation.chooseSignatureScheme(
-            peer_sig_schemes,
-            self.config.supported_signature_schemes,
-        ) orelse {
-            logger.err(
-                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
-                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
-                .{
-                    peer_sig_schemes.len,
-                    self.config.supported_signature_schemes.len,
-                    self.hrr_sent,
-                },
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        if (ch_view.pre_shared_key == null) _ = try self.sharedSchemes(ch_view);
 
         if (ch_view.key_share.group != active_group) {
             if (self.hrr_sent) return HandshakeError.UnsupportedKeyShareGroup;
@@ -2287,7 +2423,7 @@ pub const Context = struct {
             return null;
         }
         if (ch_view.key_share.key.len != client_share_len) {
-            logger.err("[TLS-HRR] negotiate UnsupportedKeyShareGroup ({s}): key.len={d}, expected={d}, raw_group_code=0x{x:0>4}", .{
+            logger.debug("[TLS-HRR] negotiate UnsupportedKeyShareGroup ({s}): key.len={d}, expected={d}, raw_group_code=0x{x:0>4}", .{
                 if (fips_cb.fips_enabled) "hybrid_bad_len" else "x25519_short_key",
                 ch_view.key_share.key.len,
                 client_share_len,
@@ -2304,18 +2440,18 @@ pub const Context = struct {
         // illegal_parameter on the wire).
         //
         // QUIC-INTEROP-HRR (2026-04-27): each failure branch surfaces a
-        // `logger.err` so interop logs distinguish "cookie mismatch" from
+        // line so interop logs distinguish "cookie mismatch" from
         // "handshake just timed out" without rebuilding for a debug pass.
         if (self.hrr_sent) {
             const ch1_hash = self.ch1_transcript_hash orelse {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: server lost CH1 transcript hash before CH2 arrived",
                     .{},
                 );
                 return HandshakeError.InvalidCookie;
             };
             const cookie_bytes = ch_view.cookie orelse {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: ClientHello#2 missing cookie extension (RFC 8446 §4.2.2)",
                     .{},
                 );
@@ -2331,7 +2467,7 @@ pub const Context = struct {
                 max_age_seconds,
             );
             if (!ok) {
-                logger.err(
+                logger.debug(
                     "[TLS-HRR] post-HRR cookie verify failed: HMAC mismatch or stale cookie (cookie_len={d}, ch1_hash_len={d}, max_age_s={d})",
                     .{ cookie_bytes.len, ch1_hash.slice().len, max_age_seconds },
                 );
@@ -2371,10 +2507,17 @@ pub const Context = struct {
         const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         // Only a server that authenticates with its certificate has to sign.
         if (psk_selection == null) {
-            self.negotiated_signature = self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
-                logger.err("[TLS-HRR] negotiate NoSignatureScheme (key_type): no scheme the client accepts fits the server certificate", .{});
+            const peer_sig_schemes = try self.sharedSchemes(ch_view);
+            self.negotiated_signature = try self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
+                logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): this build has no scheme that the client accepts for the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
             };
+            // Not in `init`: a server that only resumes needs no key, and a QUIC
+            // stack may drop a failed `init` without telling the client.
+            if (self.config.server_cert_der != null and self.config.server_key_der == null) {
+                logger.debug("[TLS] server_cert_der is set without server_key_der: only resumption works", .{});
+                return types.ConfigError.MismatchedCertificateAndKey;
+            }
         }
         const selected_psk_index: ?u16 = if (psk_selection) |sel| sel.selected_index else null;
 
@@ -2389,6 +2532,40 @@ pub const Context = struct {
             .ch_view = ch_view,
             .session_id_opt = session_id_opt,
         };
+    }
+
+    /// The client's signature_algorithms, for a server that has to sign: an
+    /// error if the client sent none (RFC 8446 §4.2.3, §9.2) or none of ours.
+    ///
+    /// QUIC-INTEROP-HRR (2026-04-27): each path is tagged so interop logs name
+    /// the actual cause.
+    fn sharedSchemes(self: *const Context, ch_view: ClientHelloView) HandshakeError![]const tls13_full.SignatureScheme {
+        const ours = self.config.supported_signature_schemes;
+        if (ours.len == 0) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
+                    "Config.supported_signature_schemes is empty (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        const theirs = ch_view.signature_algorithms orelse {
+            logger.debug(
+                "[TLS-HRR] negotiate MissingSignatureAlgorithms (peer_list_missing): " ++
+                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.MissingSignatureAlgorithms;
+        };
+        if (cipher_negotiation.chooseSignatureScheme(theirs, ours) == null) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
+                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
+                .{ theirs.len, ours.len, self.hrr_sent },
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        return theirs;
     }
 
     /// QUAL-095 step 2 / QUAL-317: thin adapter around
@@ -2411,12 +2588,15 @@ pub const Context = struct {
     /// `server_flight_builders.buildEncryptedExtensionsMsg`. Context performs the
     /// stateful pre-work (ensureLocalTransportParameters, notifyMetadata), then delegates the byte encoding.
     fn buildEncryptedExtensionsMsg(self: *Context) ![]u8 {
+        // The callback sees our transport parameters and may replace them with
+        // setTransportParameters, which frees these: take them afterwards.
+        if (self.config.transport_mode != .tls) _ = try self.ensureLocalTransportParameters();
+        try self.notifyMetadata();
         // .tls mode: emit EE with no quic_transport_parameters extension.
         const server_tp: ?[]const u8 = if (self.config.transport_mode == .tls)
             null
         else
             try self.ensureLocalTransportParameters();
-        try self.notifyMetadata();
         return server_flight_builders.buildEncryptedExtensionsMsg(self.scratch_arena.allocator(), .{
             .alpn = self.negotiated_alpn,
             .quic_transport_parameters = server_tp,
@@ -2439,6 +2619,7 @@ pub const Context = struct {
         return server_flight_builders.buildCertificateMsg(
             self.scratch_arena.allocator(),
             self.config.server_cert_der,
+            self.config.server_intermediates_der orelse &.{},
             psk_selected,
         );
     }
@@ -2455,10 +2636,7 @@ pub const Context = struct {
 
         traceHandshake("Server: Signing CertificateVerify with scheme: {s}\n", .{@tagName(sig_scheme)});
 
-        const priv_key = self.config.server_key_der orelse {
-            traceHandshake("Server: ERROR - No private key configured!\n", .{});
-            return HandshakeError.UnexpectedMessage;
-        };
+        const priv_key = self.config.server_key_der orelse return types.ConfigError.MismatchedCertificateAndKey;
 
         return server_flight_builders.buildCertificateVerifyMsg(self.scratch_arena.allocator(), .{
             .signature_scheme = sig_scheme,
@@ -2490,7 +2668,7 @@ pub const Context = struct {
         const offered = neg.ch_view.pre_shared_key orelse return false;
         const cipher_suite = self.negotiated_cipher_suite orelse return false;
         if (early_data_mod.refusal(neg.ticket, offered.identities[0].obfuscated_ticket_age, cipher_suite, self.negotiated_alpn)) |reason| {
-            logger.info("[TLS] 0-RTT refused ({s}); continuing with 1-RTT", .{@tagName(reason)});
+            logger.debug("[TLS] 0-RTT refused ({s}); continuing with 1-RTT", .{@tagName(reason)});
             return false;
         }
         return self.recordEarlyHello(neg.ch_view.random);
@@ -2505,7 +2683,7 @@ pub const Context = struct {
         const store = self.config.persistent_anti_replay_store orelse return false;
         const window = self.anti_replay orelse return false;
         const is_new = store.checkAndAdd(client_random) catch |err| {
-            logger.warn("[TLS] 0-RTT refused: anti-replay store error {s}", .{@errorName(err)});
+            logger.debug("[TLS] 0-RTT refused: anti-replay store error {s}", .{@errorName(err)});
             return false;
         };
         if (!is_new) return false;
@@ -2649,9 +2827,11 @@ pub const Context = struct {
         }
     }
 
-    /// GAP-0133: Public entry point — QUIC transport invokes this when a
-    /// TLS alert content type is seen on the CRYPTO stream. Payload must be
-    /// exactly 2 bytes per RFC 8446 §6.
+    /// GAP-0133: Public entry point — a TLS transport calls this with the
+    /// content of each alert record. QUIC sends no alert messages (RFC 9001
+    /// §4.8): on a CONNECTION_CLOSE with an error code from 0x0100 to 0x01ff a
+    /// QUIC transport may pass `.{ 2, code - 0x0100 }`. Payload must be exactly
+    /// 2 bytes per RFC 8446 §6.
     ///
     /// Behavior:
     /// - Decodes the alert via `alert.Alert.decode`.
@@ -2672,9 +2852,12 @@ pub const Context = struct {
     }
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
-    /// ("close_notify"). Writes a 2-byte payload to the Application-level
-    /// outbound stream. Caller retrieves bytes via the Application outbound
-    /// buffer and schedules them on the QUIC CRYPTO stream. The Context is
+    /// ("close_notify"). In `.tls` mode its 2 bytes are queued, for a record of
+    /// type alert, at the highest level this side can send at. Unlike
+    /// `sendFatalAlert`, a server uses Handshake also while its ServerHello is still
+    /// queued: that is not dropped, so the client has the keys when it reads the
+    /// alert. In `.quic` mode nothing is queued: close with CONNECTION_CLOSE and
+    /// NO_ERROR. The Context is
     /// transitioned to `.terminated`; no further handshake/application
     /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
     ///
@@ -2682,23 +2865,59 @@ pub const Context = struct {
     /// queued, and the traffic secrets stay in place to protect the alert until
     /// `deinit`. Called from a callback inside `processCrypto`, the secrets are
     /// wiped before that call returns; use the ones `on_secret_available` gave.
+    ///
+    /// On a context that is already `.terminated` it does nothing: the first
+    /// alert is final, and none is sent after a fatal one from the peer.
     pub fn sendCloseNotify(self: *Context) !void {
+        if (self.phase == .terminated) return;
         self.clearClientKeyShare();
         self.phase = .terminated;
-        const a = alert_mod.Alert{ .level = .warning, .description = .close_notify };
-        const payload = a.encode();
-        const app_level = @intFromEnum(EncryptionLevel.Application);
-        // PERF-249: pre-size outbound for the 2-byte alert payload.
-        try self.streams.buffers[app_level].outbound.ensureUnusedCapacity(self.allocator, payload.len);
-        try self.streams.buffers[app_level].outbound.appendSlice(self.allocator, &payload);
-        self.phase = .terminated;
+        try self.queueAlert(self.sendLevel(), .{ .level = .warning, .description = .close_notify });
     }
 
-    /// GAP-0134: Send a fatal alert per RFC 8446 §6. The alert is queued on
+    /// The highest level at which we have a key and the peer reads. A client's
+    /// server reads with Handshake keys until it has the client's Finished.
+    ///
+    /// For a server between its own Finished and the client's this is Handshake,
+    /// though the client already reads with Application keys; see
+    /// `sendFatalAlert`.
+    fn sendLevel(self: *const Context) EncryptionLevel {
+        const application = self.secrets.application.send.valid and
+            (self.config.role == .Server or self.flags.local_finished_sent);
+        if (application) return .Application;
+        return if (self.secrets.handshake.send.valid) .Handshake else .Initial;
+    }
+
+    /// Keep the alert for `sentAlert` and, over TLS records, queue its bytes. A
+    /// CRYPTO stream carries handshake messages only (RFC 9001 §4.8).
+    fn queueAlert(self: *Context, level: EncryptionLevel, message: alert_mod.Alert) !void {
+        self.sent_alert = message.description;
+        if (self.config.transport_mode == .quic) return;
+        const payload = message.encode();
+        const outbound = &self.streams.buffer(level).outbound;
+        // PERF-249: pre-size outbound for the 2-byte alert payload.
+        try outbound.ensureUnusedCapacity(self.allocator, payload.len);
+        try outbound.appendSlice(self.allocator, &payload);
+    }
+
+    /// GAP-0134: Send a fatal alert per RFC 8446 §6.
+    ///
+    /// In `.quic` mode nothing is queued: the transport sends a CONNECTION_CLOSE
+    /// of type 0x1c with `alert.toQuicCryptoError(desc)` (RFC 9001 §4.8).
+    /// `sentAlert` returns `desc`, also after an error of `processCrypto`.
+    ///
+    /// In `.tls` mode its 2 bytes are queued, for a record of type alert, on
     /// the highest currently-installed encryption level (Initial until there
     /// is a Handshake send key; then Handshake; Application once the handshake
     /// is complete). Wipes all secrets (§6.2) and transitions the Context to
     /// `.terminated`.
+    ///
+    /// Limit: once a server has sent its Finished, the client expects Application
+    /// keys, but the server gets those only with the client's Finished. A client
+    /// refused in between, for example because of its certificate, cannot read
+    /// the alert and sees a record it cannot decrypt. The key is not announced
+    /// earlier, because the application could take that for permission to send
+    /// to a client that is not authenticated yet.
     ///
     /// Before the handshake is complete, our own handshake bytes that were not
     /// polled yet are dropped: they may be half a flight. If a hello was among
@@ -2706,27 +2925,26 @@ pub const Context = struct {
     /// Afterwards nothing is dropped: the peer needs our Finished, and any
     /// KeyUpdate, to read the alert.
     ///
-    /// Callers typically follow with drain-and-emit on the QUIC CRYPTO
-    /// stream and a QUIC CONNECTION_CLOSE frame of type 0x1c (CRYPTO_ERROR)
-    /// carrying `alert.toQuicCryptoError(desc)` per RFC 9001 §4.8.
+    /// On a context that is already `.terminated` it only wipes the secrets: the
+    /// first alert is final, and none is sent after a fatal one from the peer.
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
-        const a = alert_mod.Alert{ .level = .fatal, .description = desc };
-        const payload = a.encode();
-        const level: EncryptionLevel = switch (self.phase) {
-            .initial => .Initial,
-            // A client with Handshake keys has had an answer to its hello; what
-            // it may still have queued at Initial is EndOfEarlyData.
-            .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
-                (self.config.role == .Client or self.streams.buffer(.Initial).outbound.items.len == 0)) .Handshake else .Initial,
-            .application_ready, .post_handshake, .terminated => .Application,
+        if (self.phase == .terminated) return self.abortHandshake();
+        const hello_pending = self.config.role == .Server and self.streams.buffer(.Initial).outbound.items.len != 0;
+        const level: EncryptionLevel = switch (self.sendLevel()) {
+            .Handshake => if (hello_pending) .Initial else .Handshake,
+            else => |level| level,
         };
         if (level != .Application) {
             for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();
         }
         self.abortHandshake();
-        // PERF-249: pre-size outbound for the 2-byte alert payload.
-        try self.streams.buffers[@intFromEnum(level)].outbound.ensureUnusedCapacity(self.allocator, payload.len);
-        try self.streams.buffers[@intFromEnum(level)].outbound.appendSlice(self.allocator, &payload);
+        try self.queueAlert(level, .{ .level = .fatal, .description = desc });
+    }
+
+    /// The alert this side ended the connection with, or null. A QUIC transport
+    /// closes with `alert.toQuicCryptoError` of it (RFC 9001 §4.8).
+    pub fn sentAlert(self: *const Context) ?alert_mod.AlertDescription {
+        return self.sent_alert;
     }
 
     /// GAP-0134: Convenience wrapper — send fatal `internal_error` (RFC 8446
@@ -2743,8 +2961,6 @@ pub const Context = struct {
         return self.sendFatalAlert(.handshake_failure);
     }
 
-    /// Construct and queue a ClientHello with QUIC extensions when acting as the client.
-    /// This must be called by the QUIC layer before polling for Initial CRYPTO data.
     fn supportsActiveGroup(self: *const Context) bool {
         return std.mem.indexOfScalar(tls13_full.NamedGroup, self.config.supported_groups, active_group) != null;
     }
@@ -2788,6 +3004,11 @@ pub const Context = struct {
         }
     }
 
+    /// Construct and queue the ClientHello. Call it once, before polling for
+    /// Initial data; further calls and calls on a server do nothing.
+    ///
+    /// In `.quic` mode the transport parameters must be set before, in the
+    /// config or with `setTransportParameters`.
     pub fn startClientHandshake(self: *Context) !void {
         defer secrets_mod.clearUsedStack();
         if (self.config.role != .Client) return;
@@ -2799,8 +3020,11 @@ pub const Context = struct {
             return types.ConfigError.MismatchedCertificateAndKey;
         }
         errdefer self.abortHandshake();
-        if (self.config.supported_cipher_suites.len != 0) {
-            self.hash_kind = cipherSuiteHash(self.config.supported_cipher_suites[0]);
+        const suites = self.config.supported_cipher_suites;
+        if (try self.offeredPsk()) |psk| {
+            self.hash_kind = psk.hash;
+        } else if (suites.len != 0) {
+            self.hash_kind = cipherSuiteHash(suites[0]);
         }
         var client_share: [client_share_len]u8 = undefined;
         try self.generateClientKeyShare(&client_share);
@@ -2811,6 +3035,50 @@ pub const Context = struct {
         self.client_random = rnd; // Save for potential HRR handling
 
         try self.emitClientHello(rnd, &client_share, null, false);
+    }
+
+    const OfferedPsk = struct { key: []const u8, identity: []const u8, hash: Hash, external: bool };
+
+    /// The PSK this client offers in its first ClientHello, if any: the one of
+    /// the ticket, else the external one. Neither without a cipher suite of its
+    /// hash (RFC 8446 §4.2.11).
+    fn offeredPsk(self: *const Context) !?OfferedPsk {
+        const config = &self.config;
+        if (config.resumption_psk) |key| {
+            const identity = config.resumption_ticket orelse return HandshakeError.MissingResumptionTicket;
+            const hash = self.resumptionHash(key);
+            if (self.hasSuiteOf(hash)) return .{ .key = key, .identity = identity, .hash = hash, .external = false };
+        }
+        const key = config.external_psk orelse return null;
+        const identity = config.external_psk_identity orelse return null;
+        if (!self.hasSuiteOf(config.external_psk_hash)) return null;
+        return .{ .key = key, .identity = identity, .hash = config.external_psk_hash, .external = true };
+    }
+
+    /// The hash of the ticket's connection. A PSK from a ticket is as long as
+    /// its hash (RFC 8446 §4.6.1); any other length goes with the first suite.
+    fn resumptionHash(self: *const Context, key: []const u8) Hash {
+        if (self.config.resumption_cipher_suite) |suite| return cipherSuiteHash(suite);
+        for ([_]Hash{ .sha256, .sha384 }) |hash| {
+            if (ks.digestLength(hash) == key.len) return hash;
+        }
+        const suites = self.config.supported_cipher_suites;
+        return if (suites.len != 0) cipherSuiteHash(suites[0]) else .sha256;
+    }
+
+    fn hasSuiteOf(self: *const Context, hash: Hash) bool {
+        for (self.config.supported_cipher_suites) |suite| {
+            if (cipherSuiteHash(suite) == hash) return true;
+        }
+        return false;
+    }
+
+    /// RFC 8446 §4.2.10: early data takes the suite of the ticket, so the client
+    /// has to offer that suite.
+    fn mayOfferEarlyData(self: *const Context) bool {
+        if (!self.config.enable_early_data) return false;
+        const suite = self.config.resumption_cipher_suite orelse return true;
+        return std.mem.indexOfScalar(tls13_full.CipherSuite, self.config.supported_cipher_suites, suite) != null;
     }
 
     /// Whether the client asks for a staple. `trusted_ct_logs` also reads the
@@ -2825,27 +3093,18 @@ pub const Context = struct {
     }
 
     fn emitClientHello(self: *Context, rnd: [32]u8, client_share: []const u8, cookie: ?[]const u8, retry: bool) !void {
-        // Determine PSK parameters
-        const has_resumption_psk = self.config.resumption_psk != null;
-        const has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
-        const has_any_psk = has_resumption_psk or has_external_psk;
-        const using_external_psk = has_external_psk and !has_resumption_psk;
+        // RFC 8446 §4.1.4: after a retry, offer no PSK whose hash is not that of
+        // the suite the server chose (`hash_kind`).
+        const offered: ?OfferedPsk = if (try self.offeredPsk()) |psk| (if (psk.hash == self.hash_kind) psk else null) else null;
+        self.psk_offered = offered != null;
+        const using_external_psk = if (offered) |psk| psk.external else false;
         // RFC 8446 §4.2.10: a client MUST NOT offer 0-RTT again after a retry.
-        const offers_early_data = !retry and has_resumption_psk and self.config.enable_early_data;
+        const offers_early_data = !retry and offered != null and !using_external_psk and self.mayOfferEarlyData();
         if (offers_early_data) {
             self.early_data = .offered;
         } else if (self.early_data == .offered) {
             self.early_data = .rejected;
         }
-
-        // SAFETY: .? on external_psk_identity is guarded by has_external_psk which
-        // checks external_psk_identity != null; using_external_psk implies has_external_psk.
-        const psk_identity: ?[]const u8 = if (has_any_psk) blk: {
-            break :blk if (using_external_psk)
-                self.config.external_psk_identity.?
-            else
-                (self.config.resumption_ticket orelse return HandshakeError.MissingResumptionTicket);
-        } else null;
 
         // QUAL-096: Use shared ClientHello builder.
         // PERF-208: Request a framed ClientHello so the 4-byte handshake
@@ -2864,16 +3123,17 @@ pub const Context = struct {
             .alpn_protocols = self.config.alpn_protocols,
             // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
             .server_name = self.config.server_name,
-            .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
+            // RFC 9001 §8.2: not on a connection that does not use QUIC.
+            .quic_transport_parameters = if (self.config.transport_mode == .tls) null else self.localTransportParameters(),
             .request_ocsp = self.requestsOcsp(),
             .request_scts = self.requestsScts(),
             .cookie = cookie,
             .include_early_data = offers_early_data,
-            .include_psk = has_any_psk,
-            .psk_identity = psk_identity,
+            .include_psk = offered != null,
+            .psk_identity = if (offered) |psk| psk.identity else null,
             // RFC 8446 §4.2.11.1: age in milliseconds plus ticket_age_add, mod 2^32.
             .psk_ticket_age = if (using_external_psk) 0 else self.config.resumption_ticket_age_ms +% self.config.resumption_ticket_age_add,
-            .psk_binder_len = if (has_any_psk) @intCast(ks.digestLength(self.hash_kind)) else 0,
+            .psk_binder_len = if (offered != null) @intCast(ks.digestLength(self.hash_kind)) else 0,
             .prepend_handshake_header = true,
         });
 
@@ -2901,10 +3161,9 @@ pub const Context = struct {
             const binder_len = ch_result.binder_len;
             if (binder_len == 0) return HandshakeError.CryptoError;
 
-            // SAFETY: using_external_psk implies external_psk != null (checked via has_external_psk);
-            // otherwise has_any_psk implies resumption_psk != null (has_resumption_psk).
-            const psk = if (using_external_psk) self.config.external_psk.? else self.config.resumption_psk.?;
-            var early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
+            // Only a ClientHello with a PSK has a binder.
+            const psk = offered orelse return HandshakeError.InternalError;
+            var early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk.key);
             defer secureZero(u8, &early_secret.bytes);
             var binder_key = key_derivation_mod.deriveBinderKey(self.hash_kind, &early_secret, using_external_psk);
             defer secureZero(u8, &binder_key.bytes);
@@ -2913,11 +3172,9 @@ pub const Context = struct {
             // framed msg including the handshake header).
             const truncated_len = msg.len - ch_result.binders_tail_len;
 
-            // Lock the main transcript to the negotiated hash before
-            // mutating it. `lockHash` is idempotent. Without locking,
-            // both SHA variants would be fed and `clone().finalize()`
-            // could produce a digest from the unused tree.
-            self.transcripts.handshake.lockHash(self.hash_kind);
+            // The transcript is not locked to `hash_kind` here: the server may
+            // decline the PSK and choose a suite with the other hash. The
+            // ServerHello or HelloRetryRequest decides.
 
             // Hash the truncated prefix into the main transcript exactly
             // once, then clone to compute the binder hash without
@@ -3087,28 +3344,21 @@ pub const Context = struct {
         // RFC 8446 §4.2.1: supported_versions is REQUIRED in ServerHello
         if (!found_supported_versions) return HandshakeError.UnsupportedVersion;
         if (pos != exts_end or exts_end != body.len) return HandshakeError.UnexpectedMessage;
+        try response_extensions.checkServerHello(.server_hello, body);
         const peer_share = server_share orelse return HandshakeError.MissingKeyShare;
 
         // RFC 8446 §4.2.11: Validate pre_shared_key extension from server
         var early_secret = if (server_selected_psk_index) |psk_idx| blk: {
-            // Server selected a PSK -- validate and use it
-            // Check for external PSK first, then resumption PSK
-            const client_has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
-            const client_has_resumption_psk = self.config.resumption_psk != null;
-            // SAFETY: .? unwraps are guarded by the != null checks directly above.
-            const psk = if (client_has_resumption_psk)
-                self.config.resumption_psk.?
-            else if (client_has_external_psk)
-                self.config.external_psk.?
-            else {
-                // Server sent pre_shared_key but client didn't offer PSK
-                return HandshakeError.UnexpectedPskExtension;
-            };
+            // Never offered, or dropped after a HelloRetryRequest.
+            if (!self.psk_offered) return HandshakeError.UnexpectedPskExtension;
+            const psk = try self.offeredPsk() orelse return HandshakeError.InternalError;
             // We only offer one PSK identity, so index must be 0
             if (psk_idx != 0) {
                 return HandshakeError.PskIndexOutOfRange;
             }
-            break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
+            // RFC 8446 §4.2.11: the suite must have the hash of the PSK.
+            if (psk.hash != self.hash_kind) return HandshakeError.IllegalCipherSuiteSelected;
+            break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, psk.key);
         } else blk: {
             // No PSK selected by server -- use zero early secret
             break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
@@ -3164,9 +3414,13 @@ pub const Context = struct {
             // includes one whose key fits no scheme the server accepts.
             const suitable = if (self.negotiated_signature != null) self.config.client_cert_der else null;
             if (suitable) |cert_der| {
-                // Client has a certificate: send Certificate with the cert
-                const cert_entries = [_]tls13_full.CertificateEntryData{.{ .cert = cert_der }};
-                const cert_body = try tls13_full.buildCertificate(self.scratch_arena.allocator(), request_context, &cert_entries);
+                // Client has a certificate: send it with its intermediates
+                const cert_body = try cert_handlers.buildOwnCertificate(
+                    self.scratch_arena.allocator(),
+                    request_context,
+                    cert_der,
+                    self.config.client_intermediates_der orelse &.{},
+                );
 
                 // PERF-038: Use appendOutboundFramed to write handshake header + body
                 // directly into the outbound buffer, avoiding encodeHandshake allocation.
@@ -3222,6 +3476,7 @@ pub const Context = struct {
         const verify_data = deriveFinishedVerifyData(slot.hash, &slot.value, hash_before);
         // PERF-038: Use appendOutboundFramed instead of encodeHandshake for Finished message.
         try self.appendOutboundFramed(.Handshake, .finished, verify_data.slice(), true);
+        try self.deriveResumptionMaster();
         try self.markLocalFinished();
         _ = self.scratch_arena.reset(.retain_capacity);
     }
@@ -3257,9 +3512,10 @@ pub const Context = struct {
     ///
     /// Both ends of a connection derive the same value. Fails with
     /// `HandshakeError.UnexpectedMessage` before the exporter master secret
-    /// exists and once the context is terminated, `error.ExporterLengthTooLarge` when `out` is longer than
-    /// HKDF-Expand can produce (255 * Hash.length), and
-    /// `error.LabelTooLong` for a label over 249 bytes (RFC 8446 §7.1).
+    /// exists and once the context is terminated,
+    /// `error.ExporterLengthTooLarge` when `out` is longer than HKDF-Expand can
+    /// produce (255 * Hash.length), and `error.LabelTooLong` for a label over
+    /// 249 bytes (RFC 8446 §7.1).
     pub fn exportKeyingMaterial(self: *Context, label: []const u8, context: []const u8, out: []u8) !void {
         defer secrets_mod.clearUsedStack();
         const exp_slot = &self.secrets.exporter_master;
@@ -3315,16 +3571,17 @@ pub const Context = struct {
     /// ```
     ///
     /// # Notes
-    /// - Can only be called after handshake complete (Application secrets installed)
+    /// - Can only be called once `handshakeComplete` is true: not from
+    ///   `on_secret_available` during the handshake, but from `on_handshake_complete`
     /// - New keys take effect immediately for outgoing packets
     pub fn sendKeyUpdate(self: *Context, request_peer_update: bool) !void {
         defer secrets_mod.clearUsedStack();
         // RFC 9001 §6: the peer would have to close the connection.
         if (self.config.transport_mode == .quic) return HandshakeError.UnexpectedMessage;
-        // RFC 8446 §4.6.3: KeyUpdate only valid at Application encryption level
-        // Handshake must be complete and application secrets must be installed
+        // RFC 8446 §4.6.3: a KeyUpdate may only follow our Finished. The secret
+        // callbacks run before that, with the application secret installed.
         const send_slot = self.secrets.slot(.Application, .send);
-        if (self.phase == .terminated or !send_slot.valid) return HandshakeError.UnexpectedMessage;
+        if (!self.handshakeComplete() or !send_slot.valid) return HandshakeError.UnexpectedMessage;
 
         // QUAL-317: delegate HKDF-Expand-Label derivation + wire-message
         // framing to the pure key_update module. The shell retains:
@@ -3384,7 +3641,7 @@ pub const Context = struct {
     /// ## Parameters
     /// - `encrypted_count`: Number of records encrypted with current send key
     /// - `confidentiality_limit`: Maximum records allowed (from AEAD suite)
-    /// - `threshold_percent`: Percentage of limit at which to trigger (default: 90)
+    /// - `threshold_percent`: Percentage of limit at which to trigger
     ///   - 90 = Trigger at 90% of limit (recommended for proactive updates)
     ///   - 100 = Trigger only at hard limit (not recommended)
     ///
@@ -3449,17 +3706,6 @@ pub const Context = struct {
         return true; // Key update was triggered
     }
 
-    /// RFC 8446 §4.2: refuse a staple or SCT list, on any certificate of a
-    /// Certificate message, that this endpoint did not ask for.
-    fn refuseUnsolicited(self: *Context, body: []const u8, asked: struct { ocsp: bool, scts: bool }) !void {
-        const parsed = try tls13_full.parseCertificate(self.allocator, body);
-        defer self.allocator.free(parsed.entries);
-        for (parsed.entries) |entry| {
-            if (entry.ocsp_response != null and !asked.ocsp) return HandshakeError.UnsolicitedExtension;
-            if (entry.sct_list != null and !asked.scts) return HandshakeError.UnsolicitedExtension;
-        }
-    }
-
     /// RFC 8446 §4.4.2: Parse and store server Certificate message.
     /// The certificate chain will be validated when CertificateVerify is processed.
     fn handleCertificate(self: *Context, body: []const u8) !void {
@@ -3469,7 +3715,10 @@ pub const Context = struct {
         if (try cert_handlers.certificateRequestContextLen(body) != 0) {
             return HandshakeError.IllegalCertificateRequestContext;
         }
-        try self.refuseUnsolicited(body, .{ .ocsp = self.requestsOcsp(), .scts = self.requestsScts() });
+        try response_extensions.checkCertificate(body, .init(.{
+            .status_request = self.requestsOcsp(),
+            .signed_certificate_timestamp = self.requestsScts(),
+        }));
         // QUAL-317: delegate parsing to cert_handlers (pure module). Empty chain
         // is NOT allowed on the server-cert path (RFC 8446 §4.4.2) — the module
         // returns HandshakeError.EmptyCertificateChain for us.
@@ -3558,7 +3807,7 @@ pub const Context = struct {
             server_name,
             self.config.allow_insecure,
             self.cached_trust_store,
-            self.config.trusted_ca_der orelse &.{},
+            self.config.trusted_ca_der,
         );
         defer chain_parsed.deinit(self.allocator);
         const leaf_parsed = &chain_parsed.leaf;
@@ -3571,7 +3820,22 @@ pub const Context = struct {
             return;
         }
 
-        // QUAL-357 step 2: OCSP stapled-response validation (RFC 6960 +
+        // QUAL-357 step 2: CertificateVerify signature (RFC 8446 §4.4.3), before
+        // anything else the server sent or the caller configured is checked: that
+        // work is only for a peer that has the certificate's key.
+        // RFC 8446 §4.2.3: signature-algorithm policy check first.
+        // PERF-037: leaf_parsed reused instead of re-parsing chain[0].
+        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
+        try cert_handlers.validateSignatureAlgorithm(parsed.algorithm, self.config.supported_signature_schemes);
+        try cert_handlers.verifyCertVerifySignature(.{
+            .role = .server,
+            .leaf_spki = leaf_parsed.spki,
+            .signature = parsed.signature,
+            .signature_scheme = @intFromEnum(parsed.algorithm),
+            .transcript_hash = transcript_hash.slice(),
+        }, self.allocator);
+
+        // QUAL-357 step 3: OCSP stapled-response validation (RFC 6960 +
         // RFC 8446 §4.4.2.1). PERF-037: reuses leaf_parsed from step 1.
         // PERF-262: reuses the issuer parsed in step 1.
         try cert_handlers.validateOcspStaple(
@@ -3598,7 +3862,7 @@ pub const Context = struct {
             now_unix,
         );
 
-        // QUAL-357 step 3: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
+        // QUAL-357 step 4: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
         if (self.config.trusted_ct_logs) |trusted_logs| {
             try cert_handlers.verifyScts(self.allocator, .{
                 .leaf = leaf_parsed,
@@ -3620,21 +3884,8 @@ pub const Context = struct {
         }
         try self.ensureOpen();
 
-        // QUAL-357 step 4: CertificateVerify signature (RFC 8446 §4.4.3).
-        // RFC 8446 §4.2.3: signature-algorithm policy check first.
-        // PERF-037: leaf_parsed reused instead of re-parsing chain[0].
-        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
-        try cert_handlers.validateSignatureAlgorithm(parsed.algorithm, self.config.supported_signature_schemes);
-        try cert_handlers.verifyCertVerifySignature(.{
-            .role = .server,
-            .leaf_spki = leaf_parsed.spki,
-            .signature = parsed.signature,
-            .signature_scheme = @intFromEnum(parsed.algorithm),
-            .transcript_hash = transcript_hash.slice(),
-        }, self.allocator);
-
         self.peer_authentication = .certificate;
-        traceHandshake("Client: Certificate chain + OCSP + SCT validated; CertificateVerify signature verified\\n", .{});
+        traceHandshake("Client: Certificate chain, CertificateVerify, OCSP and SCT checks passed\\n", .{});
     }
 
     /// RFC 8446 §4.4.2: Parse and store client Certificate message (server-side mTLS).
@@ -3649,7 +3900,7 @@ pub const Context = struct {
             return HandshakeError.IllegalCertificateRequestContext;
         }
         // Our CertificateRequest never asks for a staple or SCTs.
-        try self.refuseUnsolicited(body, .{ .ocsp = false, .scts = false });
+        try response_extensions.checkCertificate(body, .initEmpty());
         // QUAL-317: delegate parsing to cert_handlers. Empty chain IS allowed
         // here per RFC 8446 §4.4.2 — the client signals "no cert" with an
         // empty Certificate, and handleClientCertificateVerify infers this
@@ -3711,8 +3962,7 @@ pub const Context = struct {
             // SONNY-6457: with configured anchors (trusted_ca_der), trust only
             // them and complete a leaf-only client chain from them, as the
             // server-certificate path does.
-            const client_anchors = self.config.trusted_ca_der orelse &.{};
-            var client_parsed = (if (client_anchors.len > 0)
+            var client_parsed = (if (self.config.trusted_ca_der) |client_anchors|
                 cert_handlers.validateClientChainLeafAndIssuer(self.allocator, chain, now_unix, client_anchors)
             else
                 x509.validateChainReturnLeafAndIssuer(
@@ -3724,19 +3974,11 @@ pub const Context = struct {
                     .client_auth,
                     self.cached_trust_store,
                 )) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 traceHandshake("Server: Client certificate chain validation failed: {}\n", .{err});
                 return HandshakeError.CertificateValidationFailed;
             };
             defer client_parsed.deinit(self.allocator);
-
-            // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
-            try cert_handlers.checkCrls(
-                self.allocator,
-                self.config.crls_der,
-                &client_parsed.leaf,
-                if (client_parsed.issuer) |*iss| iss else null,
-                now_unix,
-            );
 
             // Verify CertificateVerify signature with client context string
             const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
@@ -3760,6 +4002,15 @@ pub const Context = struct {
                 return err;
             };
 
+            // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
+            try cert_handlers.checkCrls(
+                self.allocator,
+                self.config.crls_der,
+                &client_parsed.leaf,
+                if (client_parsed.issuer) |*iss| iss else null,
+                now_unix,
+            );
+
             self.peer_authentication = .certificate;
             traceHandshake("Server: Client certificate validated and CertificateVerify verified\n", .{});
         } else {
@@ -3772,23 +4023,16 @@ pub const Context = struct {
     fn handleEncryptedExtensions(self: *Context, body: []const u8) !void {
         // Parse EncryptedExtensions message
         const parsed = try tls13_full.parseEncryptedExtensions(body);
+        try response_extensions.check(.encrypted_extensions, body[2..], .init(.{
+            .server_name = tls13_full.sniHostName(self.config.server_name) != null,
+            .supported_groups = true,
+            // Whether we sent these is checked below.
+            .alpn = true,
+            .early_data = true,
+            .quic_transport_parameters = true,
+        }));
 
-        // RFC 9001 §8.2: Extract quic_transport_parameters extension (mandatory for QUIC)
-        if (parsed.quic_transport_parameters) |tp| {
-            // Store peer transport parameters
-            const tp_copy = try self.allocator.dupe(u8, tp);
-            errdefer self.allocator.free(tp_copy);
-            if (self.peer_quic_transport_parameters) |old| {
-                self.allocator.free(old);
-            }
-            self.peer_quic_transport_parameters = tp_copy;
-        } else {
-            // RFC 8446 plain TLS: server EncryptedExtensions may omit transport
-            // parameters. (.quic mode requires them — RFC 9001 §8.2.)
-            if (self.config.transport_mode != .tls) {
-                return HandshakeError.MissingTransportParameters;
-            }
-        }
+        if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| try self.storePeerTransportParameters(tp);
 
         // RFC 7301: Store negotiated ALPN
         if (parsed.alpn) |alpn| {
@@ -3808,6 +4052,9 @@ pub const Context = struct {
             }
             self.negotiated_alpn = alpn_copy;
             self.negotiated_alpn_owned = true;
+        } else if (self.config.alpn_protocols) |offered| {
+            // RFC 9001 §8.1: no_application_protocol if none is negotiated.
+            if (self.config.transport_mode == .quic and offered.len != 0) return HandshakeError.AlpnNegotiationFailed;
         }
 
         // RFC 8446 §4.2: the server may only confirm early data we offered, and
@@ -3815,6 +4062,11 @@ pub const Context = struct {
         if (parsed.early_data) {
             if (self.early_data != .offered) return HandshakeError.UnsolicitedExtension;
             if (self.peer_authentication != .psk) return HandshakeError.ForbiddenExtension;
+            // It is encrypted for the ticket's suite: with another one the
+            // server had to refuse it.
+            if (self.config.resumption_cipher_suite) |suite| {
+                if (suite != self.negotiated_cipher_suite) return HandshakeError.ForbiddenExtension;
+            }
             self.early_data = .accepted;
         } else if (self.early_data == .offered) {
             self.early_data = .rejected;
@@ -3826,22 +4078,6 @@ pub const Context = struct {
         logger.debugPrint("handleEncryptedExtensions: Extracted {} bytes of transport params, ALPN={s}\n", .{ if (parsed.quic_transport_parameters) |tp| tp.len else 0, if (parsed.alpn) |alpn| alpn else "none" });
     }
 
-    /// Handle received KeyUpdate message (RFC 8446 §4.6.3).
-    ///
-    /// Updates the local receiving traffic secret and optionally sends a
-    /// KeyUpdate in response if the peer requested it.
-    ///
-    /// # Parameters
-    /// - request: The KeyUpdateRequest from peer (update_not_requested or update_requested)
-    ///
-    /// # Flow
-    /// 1. Update local receiving traffic secret
-    /// 2. Install new receiving secret via callback
-    /// 3. If peer requested update, send our own KeyUpdate
-    ///
-    /// # Notes
-    /// - Automatically called when KeyUpdate message is received
-    /// - Private method, not intended for direct use by application
     /// Handle an inbound NewSessionTicket (RFC 8446 §4.6.1).
     ///
     /// QUAL-074 history: this used to be a `debugPrint` swallow. The
@@ -3872,6 +4108,22 @@ pub const Context = struct {
         }
     }
 
+    /// Handle received KeyUpdate message (RFC 8446 §4.6.3).
+    ///
+    /// Updates the local receiving traffic secret and optionally sends a
+    /// KeyUpdate in response if the peer requested it.
+    ///
+    /// # Parameters
+    /// - request: The KeyUpdateRequest from peer (update_not_requested or update_requested)
+    ///
+    /// # Flow
+    /// 1. Update local receiving traffic secret
+    /// 2. Install new receiving secret via callback
+    /// 3. If peer requested update, send our own KeyUpdate
+    ///
+    /// # Notes
+    /// - Automatically called when KeyUpdate message is received
+    /// - Private method, not intended for direct use by application
     fn handleKeyUpdateMessage(self: *Context, request: KeyUpdateRequest) !void {
         // RFC 8446 §7.2: Update receiving traffic secret
         const recv_slot = self.secrets.slot(.Application, .recv);
@@ -3903,6 +4155,12 @@ pub const Context = struct {
         // RFC 8446 §4.6.3: If peer requested update, send our own KeyUpdate
         // Send with update_not_requested to avoid infinite ping-pong
         if (request == .update_requested) {
+            // From a callback that runs before our Finished is sent, which has
+            // to come first. One answer is enough for several requests.
+            if (!self.handshakeComplete()) {
+                self.key_update_owed = true;
+                return;
+            }
             try self.sendKeyUpdate(false); // Don't request peer to update again
         }
     }

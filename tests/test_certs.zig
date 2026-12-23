@@ -106,6 +106,11 @@ pub const client_chain_other_ca = @embedFile("test_certs/client_chain_other_ca.d
 pub const client_chain_leaf = @embedFile("test_certs/client_chain_leaf.der");
 pub const client_chain_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
 
+// Handshake credentials with a key no build can sign a handshake with
+// (gen_ml_dsa.sh).
+pub const ml_dsa_65 = @embedFile("test_certs/ml_dsa_65_cert.der");
+pub const ml_dsa_65_key = @embedFile("test_certs/ml_dsa_65_key.der");
+
 // CRLs and OCSP responses signed with RSA-PSS (gen_revocation_rsa_pss.py).
 pub const rvp_ca = @embedFile("test_certs/rvp_ca.der");
 pub const rvp_crl_inner_oid = @embedFile("test_certs/rvp_crl_inner_oid.der");
@@ -126,3 +131,11 @@ pub const rvp_ocsp_sha256_salt32 = @embedFile("test_certs/rvp_ocsp_sha256_salt32
 pub const rvp_ocsp_sha384_revoked = @embedFile("test_certs/rvp_ocsp_sha384_revoked.der");
 pub const rvp_ocsp_sha384_salt48 = @embedFile("test_certs/rvp_ocsp_sha384_salt48.der");
 pub const rvp_ocsp_sha512_salt64 = @embedFile("test_certs/rvp_ocsp_sha512_salt64.der");
+
+// Chains under RSA CAs of 3072 and 4096 bits (gen_rsa_issuers.sh).
+pub const rsa_issuer3072_ca = @embedFile("test_certs/rsa_issuer3072_ca.der");
+pub const rsa_issuer3072_pkcs1 = @embedFile("test_certs/rsa_issuer3072_pkcs1.der");
+pub const rsa_issuer3072_pss = @embedFile("test_certs/rsa_issuer3072_pss.der");
+pub const rsa_issuer4096_ca = @embedFile("test_certs/rsa_issuer4096_ca.der");
+pub const rsa_issuer4096_pkcs1 = @embedFile("test_certs/rsa_issuer4096_pkcs1.der");
+pub const rsa_issuer4096_pss = @embedFile("test_certs/rsa_issuer4096_pss.der");
