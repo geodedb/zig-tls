@@ -2365,9 +2365,10 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 ///
 /// **This function does NOT perform certificate revocation checking.**
 ///
-/// CRL checking per RFC 5280 §6.3 is NOT implemented. Specifically, this
-/// function does NOT:
-/// - Fetch or validate Certificate Revocation Lists (CRLs) per RFC 5280 §6.3
+/// Specifically, this function does NOT:
+/// - Check Certificate Revocation Lists (RFC 5280 §6.3). The TLS handshake
+///   does that separately, for the peer's leaf, when `Config.crls_der` is set.
+///   The library never fetches CRLs.
 /// - Perform Online Certificate Status Protocol (OCSP) queries per RFC 6960
 /// - Check OCSP stapled responses (that's done separately in TLS handshake processing)
 ///
@@ -2382,9 +2383,12 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// 1. Set `Config.require_ocsp = true` to require OCSP stapling (recommended).
 ///    This ensures the server provides a fresh OCSP response during the TLS
 ///    handshake, giving revocation coverage without client-side CRL fetches.
-/// 2. Implement external revocation checking in application layer
+/// 2. Set `Config.crls_der` to CRLs the application fetched. The handshake then
+///    fails unless a current CRL from the leaf's issuer clears the leaf.
+///    Intermediates are not checked.
 /// 3. Use short-lived certificates that expire before revocation would be needed
-/// 4. Combine with Certificate Transparency (SCT) checking for additional assurance
+/// 4. Certificate Transparency (`Config.trusted_ct_logs`) helps detect misissued
+///    certificates; it does not reveal revocation
 ///
 /// **When revocation checking matters:**
 /// - Long-lived certificates (validity > 30 days)

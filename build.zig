@@ -365,6 +365,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "quic_transport_params", .module = transport_params_mod },
             .{ .name = "ocsp", .module = ocsp_mod },
             .{ .name = "sct", .module = sct_mod },
+            .{ .name = "crl", .module = crl_mod },
             .{ .name = "entropy", .module = entropy_mod },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "crypto_backend", .module = crypto_backend_mod },
@@ -657,6 +658,31 @@ pub fn build(b: *std.Build) void {
             },
         },
         .{
+            // Config.crls_der: opt-in, fail-closed CRL checking (RFC 5280 §6.3).
+            .name = "crl_handshake",
+            .source = "tests/security/crl_handshake.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
+            // Config.trusted_ct_logs: SCT signatures checked (RFC 6962 §5.2).
+            .name = "sct_handshake",
+            .source = "tests/security/sct_handshake.zig",
+            .imports = &.{
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sct", .module = sct_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
             // Peer-chosen lengths near the limit of their wire type must not
             // overflow the arithmetic that checks or re-encodes them.
             .name = "wire_length_overflow",
@@ -884,6 +910,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic_transport_params", .module = transport_params_mod },
                 .{ .name = "ocsp", .module = ocsp_mod },
                 .{ .name = "sct", .module = sct_mod },
+                .{ .name = "crl", .module = crl_mod },
                 .{ .name = "entropy", .module = entropy_mod },
                 .{ .name = "build_options", .module = build_options_mod },
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },
@@ -1082,6 +1109,8 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "crl", .module = crl_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "x509", .module = x509_mod },
                 .{ .name = "asn1", .module = asn1_mod },
                 .{ .name = "sig", .module = sig_mod },

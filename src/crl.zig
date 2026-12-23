@@ -13,8 +13,15 @@
 //!   application / QUIC layer is responsible for discovering CRL Distribution
 //!   Points (RFC 5280 §4.2.1.13) and fetching the bytes over the wire. This
 //!   module only parses + verifies + checks the bytes it is handed.
-//! - **No delta CRLs, no indirect CRLs, no reason-code filtering.** Only the
-//!   base CRL revoked-serial set is consulted.
+//! - **No delta CRLs, no indirect or partitioned CRLs, no reason-code
+//!   filtering.** Those carry a critical extension that this module does not
+//!   process, and RFC 5280 §5.2 forbids deciding from such a CRL, so
+//!   `checkRevocation` returns `CrlUnsupported`. This includes every CRL with a
+//!   critical issuingDistributionPoint, which several public CAs publish.
+//!
+//! ## Use in a handshake
+//! `requireNotRevoked` takes the validated leaf, its issuer and the CRLs the
+//! application configured. It checks the leaf only, not the intermediates.
 //!
 //! ## Signature reuse (no duplication)
 //! A `CertificateList` shares the SAME outer DER shape as a `Certificate`:
@@ -84,6 +91,10 @@ pub const CertificateList = struct {
     sig_der: []const u8,
     /// The whole CRL DER (caller-owned; must outlive this struct).
     raw: []const u8,
+    /// The CRL or one of its entries has a critical extension, or one that
+    /// limits what the CRL covers, critical or not. This module processes none,
+    /// so it must not decide from this CRL (RFC 5280 §5.2, §5.3).
+    has_unhandled_critical_extension: bool = false,
 
     /// Parse a DER-encoded `CertificateList`.
     ///
@@ -149,29 +160,30 @@ pub const CertificateList = struct {
         };
 
         // Remaining optional fields: nextUpdate Time, revokedCertificates
-        // SEQUENCE, crlExtensions [0]. Branch on tag.
+        // SEQUENCE, crlExtensions [0].
         var next_update_unix: ?i64 = null;
         var revoked = std.ArrayList(RevokedCert).empty;
         errdefer revoked.deinit(alloc);
+        var unsupported = false;
 
-        while (t.off < t.buf.len) {
-            const save = t.off;
-            const tlv = try t.readTLV();
-            if (isTimeTag(tlv.tag)) {
-                // nextUpdate (only valid before revokedCertificates).
-                next_update_unix = x509.parseDerTime(tlv.val) catch return CrlError.Malformed;
-            } else if (asn1.tagClass(tlv.tag) == .universal and asn1.tagNumber(tlv.tag) == 16 and asn1.isConstructed(tlv.tag)) {
-                // revokedCertificates ::= SEQUENCE OF SEQUENCE { serial, date, ... }
-                try parseRevoked(alloc, tlv.val, &revoked);
-            } else if (asn1.tagClass(tlv.tag) == .context and asn1.tagNumber(tlv.tag) == 0) {
-                // crlExtensions [0] EXPLICIT — ignored (delta/indirect not handled).
-                break;
-            } else {
-                // Unknown field; restore offset and stop to be tolerant.
-                t.off = save;
-                break;
-            }
-        }
+        // Each at most once and in this order. Anything else is an error: a
+        // list that is skipped would make every certificate in it look good.
+        var next = try nextField(&t);
+        if (next) |tlv| if (isTimeTag(tlv.tag)) {
+            next_update_unix = x509.parseDerTime(tlv.val) catch return CrlError.Malformed;
+            next = try nextField(&t);
+        };
+        if (next) |tlv| if (tlv.tag == 0x30) {
+            // revokedCertificates ::= SEQUENCE OF SEQUENCE { serial, date, ... }
+            if (try parseRevoked(alloc, tlv.val, &revoked)) unsupported = true;
+            next = try nextField(&t);
+        };
+        if (next) |tlv| if (tlv.tag == 0xA0) {
+            var ext = asn1.Decoder.init(tlv.val); // crlExtensions [0] EXPLICIT
+            if (try hasUnsupportedExtension(try ext.readSequence())) unsupported = true;
+            next = try nextField(&t);
+        };
+        if (next != null) return CrlError.UnexpectedTag;
 
         const sig = try x509.parseCertSignature(der); // same outer shape as a cert
 
@@ -184,6 +196,7 @@ pub const CertificateList = struct {
             .algo_oid = sig.algo_oid,
             .sig_der = sig.sig_der,
             .raw = der,
+            .has_unhandled_critical_extension = unsupported,
         };
     }
 
@@ -206,10 +219,20 @@ pub const CertificateList = struct {
     }
 };
 
+const Field = struct { tag: u8, val: []const u8 };
+
+fn nextField(dec: *asn1.Decoder) !?Field {
+    if (dec.off >= dec.buf.len) return null;
+    const tlv = try dec.readTLV();
+    return .{ .tag = tlv.tag, .val = tlv.val };
+}
+
 /// Parse a `revokedCertificates` SEQUENCE OF content (`seq_content`) into
 /// `out`. Each entry is `SEQUENCE { userCertificate INTEGER, revocationDate
-/// Time, crlEntryExtensions OPTIONAL }`.
-fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.ArrayList(RevokedCert)) !void {
+/// Time, crlEntryExtensions OPTIONAL }`. Returns whether any entry has an
+/// unsupported extension.
+fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.ArrayList(RevokedCert)) !bool {
+    var unsupported = false;
     var dec = asn1.Decoder.init(seq_content);
     while (dec.off < dec.buf.len) {
         const entry_tlv = try dec.readTLV();
@@ -228,9 +251,35 @@ fn parseRevoked(alloc: std.mem.Allocator, seq_content: []const u8, out: *std.Arr
         if (!isTimeTag(date_tlv.tag)) return CrlError.UnexpectedTag;
         const rev_date = x509.parseDerTime(date_tlv.val) catch return CrlError.Malformed;
 
-        // crlEntryExtensions OPTIONAL — ignored.
+        // crlEntryExtensions OPTIONAL.
+        if (e.off < e.buf.len and try hasUnsupportedExtension(try e.readSequence())) unsupported = true;
         try out.append(alloc, .{ .serial = serial_tlv.val, .revocation_date_unix = rev_date });
     }
+    return unsupported;
+}
+
+/// Extensions that limit what a CRL or entry covers: deltaCRLIndicator,
+/// issuingDistributionPoint and certificateIssuer (RFC 5280 §5.2.4, §5.2.5,
+/// §5.3.3). They must be critical, but a CA may get that wrong.
+const limiting_extensions = [_][3]u8{ .{ 0x55, 0x1D, 27 }, .{ 0x55, 0x1D, 28 }, .{ 0x55, 0x1D, 29 } };
+
+/// True if the content of an `Extensions` SEQUENCE has an extension that is
+/// marked critical or is one of `limiting_extensions`:
+/// `SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, ... }`.
+fn hasUnsupportedExtension(exts: []const u8) !bool {
+    var dec = asn1.Decoder.init(exts);
+    while (dec.off < dec.buf.len) {
+        var ext = asn1.Decoder.init(try dec.readSequence());
+        const oid = try ext.readOID();
+        for (&limiting_extensions) |*limiting| {
+            if (asn1.oidEqual(oid, limiting)) return true;
+        }
+        const next = try ext.readTLV();
+        if (next.tag != 0x01) continue; // no BOOLEAN: not critical
+        if (next.val.len != 1) return CrlError.Malformed;
+        if (next.val[0] != 0) return true;
+    }
+    return false;
 }
 
 /// Strip ALL leading 0x00 DER sign/padding bytes from an INTEGER content slice
@@ -261,7 +310,19 @@ pub fn verifySignedBy(alloc: std.mem.Allocator, cl: *const CertificateList, issu
 pub const RevocationStatus = enum { good, revoked };
 
 /// Errors that block a revocation decision.
-pub const CheckError = error{ CrlBadSignature, CrlExpired, CrlIssuerMismatch, CrlStale };
+pub const CheckError = error{
+    CrlBadSignature,
+    CrlExpired,
+    CrlIssuerMismatch,
+    CrlStale,
+    /// The issuer's keyUsage does not include cRLSign.
+    CrlIssuerNotAuthorized,
+    /// The CRL has a critical extension that this module does not process.
+    CrlUnsupported,
+};
+
+/// keyUsage cRLSign (bit 6) in the encoding of `x509.KeyUsage.bits`.
+const key_usage_crl_sign: u16 = 0x0200;
 
 /// Maximum tolerated clock skew when judging a CRL's `thisUpdate` to be
 /// implausibly future-dated (RFC 5280 §5.1.2.4). 5 minutes.
@@ -271,11 +332,15 @@ const max_clock_skew_secs: i64 = 300;
 ///
 /// Decision order is strictly fail-closed:
 ///   1. Issuer-Name binding (RFC 5280 §6.3.3): the CRL's issuer `Name` MUST
-///      equal the certificate's issuer `Name`; otherwise `CrlIssuerMismatch`.
+///      match the certificate's issuer `Name` (`x509.namesMatch`); otherwise
+///      `CrlIssuerMismatch`.
 ///      This prevents a confused-deputy bypass where a validly-signed CRL from
 ///      one trusted CA is applied to a certificate issued by a different CA
 ///      (CWE-441 / CWE-863).
-///   2. Signature: the CRL MUST be signed by `issuer` (else `CrlBadSignature`).
+///   2. Signature: `issuer` MUST be allowed to sign CRLs (RFC 5280 §6.3.3(f),
+///      else `CrlIssuerNotAuthorized`) and MUST have signed this one (else
+///      `CrlBadSignature`). A critical extension, or a mark of a delta
+///      or partitioned CRL, makes it unusable (`CrlUnsupported`).
 ///   3. Freshness (RFC 5280 §5.1.2.4-5):
 ///        - reject a `thisUpdate` more than `max_clock_skew_secs` in the future
 ///          (`CrlStale`);
@@ -298,9 +363,13 @@ pub fn checkRevocation(
 ) CheckError!RevocationStatus {
     // RFC 5280 §6.3.3: the CRL applies only when its issuer Name matches the
     // certificate's issuer Name. Bind first, fail closed (CWE-441/CWE-863).
-    if (!std.mem.eql(u8, cl.issuer_der, cert.issuer_der)) return CheckError.CrlIssuerMismatch;
+    if (!x509.namesMatch(cl.issuer_der, cert.issuer_der)) return CheckError.CrlIssuerMismatch;
 
+    if (issuer.ku) |ku| {
+        if (ku.bits & key_usage_crl_sign == 0) return CheckError.CrlIssuerNotAuthorized;
+    }
     if (!verifySignedBy(alloc, cl, issuer)) return CheckError.CrlBadSignature;
+    if (cl.has_unhandled_critical_extension) return CheckError.CrlUnsupported;
 
     // Freshness. Reject implausibly future-dated CRLs (clock-skew tolerant).
     if (cl.this_update_unix > now_unix + max_clock_skew_secs) return CheckError.CrlStale;
@@ -314,6 +383,61 @@ pub fn checkRevocation(
     }
 
     return if (cl.isRevoked(cert.serial_number)) .revoked else .good;
+}
+
+/// Errors of `requireNotRevoked`. Every one means: do not trust the certificate.
+pub const RequireError = CheckError || error{
+    CertificateRevoked,
+    /// No CRL was given for the certificate's issuer.
+    NoApplicableCrl,
+    /// One of the given CRLs could not be parsed.
+    CrlMalformed,
+    /// The issuer certificate is not known, so no CRL can be verified.
+    MissingIssuer,
+    OutOfMemory,
+};
+
+/// Succeed only if a usable CRL shows that `leaf` is not revoked.
+///
+/// For the handshake, after chain validation: `leaf` and `issuer` are the
+/// validated certificates, `crls_der` the DER CRLs the application configured.
+/// Calling this means that a CRL is required, so an empty `crls_der` fails.
+///
+///   - A CRL from another issuer is skipped.
+///   - `CertificateRevoked` if any usable CRL lists the leaf.
+///   - An unusable CRL (expired, badly signed, unsupported) is tolerated only
+///     if another CRL shows the leaf to be good; otherwise its error is
+///     returned.
+///   - A CRL that does not parse always fails: its issuer is unknown, so it
+///     might have been the one that lists the leaf.
+///
+/// Every call parses the CRLs and verifies the signatures of those that apply.
+pub fn requireNotRevoked(
+    alloc: std.mem.Allocator,
+    leaf: *const x509.Certificate,
+    issuer: ?*const x509.Certificate,
+    crls_der: []const []const u8,
+    now_unix: i64,
+) RequireError!void {
+    const ca = issuer orelse return error.MissingIssuer;
+    var good = false;
+    var failure: RequireError = error.NoApplicableCrl;
+    for (crls_der) |der| {
+        var cl = CertificateList.parse(alloc, der) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CrlMalformed,
+        };
+        defer cl.deinit(alloc);
+        const status = checkRevocation(alloc, leaf, &cl, ca, now_unix) catch |err| {
+            if (err != error.CrlIssuerMismatch) failure = err;
+            continue;
+        };
+        switch (status) {
+            .revoked => return error.CertificateRevoked,
+            .good => good = true,
+        }
+    }
+    if (!good) return failure;
 }
 
 // ============================================================================
@@ -412,4 +536,120 @@ test "checkRevocation: future-dated thisUpdate beyond skew is rejected (CrlStale
     // now well before thisUpdate (more than 5 min skew) => implausibly future CRL.
     const now: i64 = cl.this_update_unix - 3600;
     try testing.expectError(CheckError.CrlStale, checkRevocation(a, &leaf, &cl, &ca, now));
+}
+
+// Fixtures crl_hs_*: tests/test_certs/gen_crl_handshake.sh.
+const hs_now: i64 = 1812585600; // 2027-06-10, inside every fixture's validity
+
+fn checkHs(crls: []const []const u8, now: i64) !void {
+    return checkHsWith(test_certs.crl_hs_leaf, test_certs.crl_hs_ca, crls, now);
+}
+
+fn checkHsWith(leaf_der: []const u8, ca_der: []const u8, crls: []const []const u8, now: i64) !void {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    return requireNotRevoked(a, &leaf, &ca, crls, now);
+}
+
+test "requireNotRevoked: a current CRL decides" {
+    try checkHs(&.{test_certs.crl_hs_good}, hs_now);
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{test_certs.crl_hs_revoked}, hs_now));
+}
+
+test "requireNotRevoked: another CA's CRL is skipped, not trusted" {
+    try testing.expectError(error.NoApplicableCrl, checkHs(&.{test_certs.crl_empty}, hs_now));
+    try checkHs(&.{ test_certs.crl_empty, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_empty, test_certs.crl_hs_revoked }, hs_now));
+}
+
+test "requireNotRevoked: revoked in any usable CRL wins, in either order" {
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_hs_good, test_certs.crl_hs_revoked }, hs_now));
+    try testing.expectError(error.CertificateRevoked, checkHs(&.{ test_certs.crl_hs_revoked, test_certs.crl_hs_good }, hs_now));
+}
+
+test "requireNotRevoked: fails closed without a usable CRL" {
+    const a = testing.allocator;
+    try testing.expectError(error.NoApplicableCrl, checkHs(&.{}, hs_now));
+    // Expired: nextUpdate is in 2126.
+    try testing.expectError(error.CrlExpired, checkHs(&.{test_certs.crl_hs_good}, 5_000_000_000));
+    // Not yet valid.
+    try testing.expectError(error.CrlStale, checkHs(&.{test_certs.crl_hs_good}, 1_700_000_000));
+    // A changed signature.
+    var forged = test_certs.crl_hs_good.*;
+    forged[forged.len - 1] ^= 1;
+    try testing.expectError(error.CrlBadSignature, checkHs(&.{&forged}, hs_now));
+    // Unreadable input is an error even next to a good CRL.
+    try testing.expectError(error.CrlMalformed, checkHs(&.{ test_certs.crl_hs_good, "junk" }, hs_now));
+    // No issuer, so nothing can verify the CRL.
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    try testing.expectError(error.MissingIssuer, requireNotRevoked(a, &leaf, null, &.{test_certs.crl_hs_good}, hs_now));
+}
+
+test "requireNotRevoked: an issuer without cRLSign cannot vouch (RFC 5280 §6.3.3(f))" {
+    try testing.expectError(
+        error.CrlIssuerNotAuthorized,
+        checkHsWith(test_certs.crl_hs_leaf, test_certs.crl_hs_ca_no_sign, &.{test_certs.crl_hs_good}, hs_now),
+    );
+}
+
+test "requireNotRevoked: a CRL with an unhandled critical extension decides nothing (RFC 5280 §5.2)" {
+    // Both are validly signed and list nothing: one is a delta, the other
+    // covers CA certificates only. Neither says that the leaf is good.
+    try testing.expectError(error.CrlUnsupported, checkHs(&.{test_certs.crl_hs_delta}, hs_now));
+    try testing.expectError(error.CrlUnsupported, checkHs(&.{test_certs.crl_hs_idp}, hs_now));
+    try checkHs(&.{ test_certs.crl_hs_delta, test_certs.crl_hs_good }, hs_now);
+}
+
+test "checkRevocation: a delta CRL is not reported as good" {
+    const a = testing.allocator;
+    var cl = try CertificateList.parse(a, test_certs.crl_hs_delta);
+    defer cl.deinit(a);
+    const ca = try x509.parseCert(a, test_certs.crl_hs_ca);
+    defer ca.deinit(a);
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    try testing.expectError(error.CrlUnsupported, checkRevocation(a, &leaf, &cl, &ca, hs_now));
+}
+
+test "crl parse: an unknown field is an error, not the end of the list" {
+    const a = testing.allocator;
+    // Retag revokedCertificates (SEQUENCE OF, holding serial 0x1000) as a SET.
+    var der = test_certs.crl_hs_revoked.*;
+    const serial = std.mem.indexOf(u8, &der, &.{ 0x02, 0x02, 0x10, 0x00 }).?;
+    try testing.expectEqual(@as(u8, 0x30), der[serial - 4]);
+    der[serial - 4] = 0x31;
+    try testing.expectError(error.UnexpectedTag, CertificateList.parse(a, &der));
+}
+
+fn checkCase(crl_der: []const u8) !void {
+    return checkHsWith(test_certs.rv_leaf, test_certs.rv_ca, &.{crl_der}, hs_now);
+}
+
+test "requireNotRevoked: a partial CRL that is not marked critical decides nothing (RFC 5280 §5.2.4, §5.2.5)" {
+    try testing.expectError(error.CrlUnsupported, checkCase(test_certs.rv_crl_delta));
+    try testing.expectError(error.CrlUnsupported, checkCase(test_certs.rv_crl_idp));
+}
+
+test "requireNotRevoked: fields out of order are an error (RFC 5280 §5.1)" {
+    // In both, the leaf is in a list that follows the last regular field.
+    try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_ext_first));
+    try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_two_lists));
+}
+
+test "requireNotRevoked: the issuer's name may be encoded differently (RFC 5280 §7.1)" {
+    try checkCase(test_certs.rv_crl_recoded_good);
+    try testing.expectError(error.CertificateRevoked, checkCase(test_certs.rv_crl_recoded_revoked));
+}
+
+test "requireNotRevoked: a revoking CRL is not skipped for its name encoding" {
+    try testing.expectError(error.CertificateRevoked, checkHsWith(
+        test_certs.rv_leaf,
+        test_certs.rv_ca,
+        &.{ test_certs.rv_crl_good, test_certs.rv_crl_recoded_revoked },
+        hs_now,
+    ));
 }

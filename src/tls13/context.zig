@@ -3559,13 +3559,35 @@ pub const Context = struct {
             if (chain_parsed.issuer) |*iss| iss else null,
         );
 
-        // QUAL-357 step 3: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
-        try cert_handlers.validateSctList(
+        // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
+        try cert_handlers.checkCrls(
             self.allocator,
-            self.peer_sct_list,
-            self.config.require_scts,
-            self.config.on_sct_list,
+            self.config.crls_der,
+            leaf_parsed,
+            if (chain_parsed.issuer) |*iss| iss else null,
+            now_unix,
         );
+
+        // QUAL-357 step 3: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
+        if (self.config.trusted_ct_logs) |trusted_logs| {
+            try cert_handlers.verifyScts(self.allocator, .{
+                .leaf = leaf_parsed,
+                .leaf_der = chain[0],
+                .tls_list = self.peer_sct_list,
+                .ocsp_response = self.peer_ocsp_response,
+                .trusted_logs = trusted_logs,
+                .require_scts = self.config.require_scts,
+                .on_sct_list = self.config.on_sct_list,
+                .now_unix = now_unix,
+            });
+        } else {
+            try cert_handlers.validateSctList(
+                self.allocator,
+                self.peer_sct_list,
+                self.config.require_scts,
+                self.config.on_sct_list,
+            );
+        }
         try self.ensureOpen();
 
         // QUAL-357 step 4: CertificateVerify signature (RFC 8446 §4.4.3).
@@ -3660,10 +3682,10 @@ pub const Context = struct {
             // them and complete a leaf-only client chain from them, as the
             // server-certificate path does.
             const client_anchors = self.config.trusted_ca_der orelse &.{};
-            var client_leaf = (if (client_anchors.len > 0)
-                cert_handlers.validateClientChainAndLeaf(self.allocator, chain, now_unix, client_anchors)
+            var client_parsed = (if (client_anchors.len > 0)
+                cert_handlers.validateClientChainLeafAndIssuer(self.allocator, chain, now_unix, client_anchors)
             else
-                x509.validateChainReturnParsed(
+                x509.validateChainReturnLeafAndIssuer(
                     self.allocator,
                     chain,
                     now_unix,
@@ -3675,7 +3697,16 @@ pub const Context = struct {
                 traceHandshake("Server: Client certificate chain validation failed: {}\n", .{err});
                 return HandshakeError.CertificateValidationFailed;
             };
-            defer client_leaf.deinit(self.allocator);
+            defer client_parsed.deinit(self.allocator);
+
+            // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
+            try cert_handlers.checkCrls(
+                self.allocator,
+                self.config.crls_der,
+                &client_parsed.leaf,
+                if (client_parsed.issuer) |*iss| iss else null,
+                now_unix,
+            );
 
             // Verify CertificateVerify signature with client context string
             const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
@@ -3688,7 +3719,7 @@ pub const Context = struct {
 
             cert_handlers.verifyCertVerifySignature(.{
                 .role = .client,
-                .leaf_spki = client_leaf.spki,
+                .leaf_spki = client_parsed.leaf.spki,
                 .signature = parsed.signature,
                 .signature_scheme = @intFromEnum(parsed.algorithm),
                 .transcript_hash = transcript_hash.slice(),

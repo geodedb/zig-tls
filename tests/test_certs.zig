@@ -33,11 +33,65 @@ pub const ocsp_response_revoked = @embedFile("test_certs/ocsp_response_revoked.d
 pub const ocsp_ca = @embedFile("test_certs/ocsp_ca.der");
 pub const ocsp_leaf = @embedFile("test_certs/ocsp_leaf.der");
 
+// OCSP issuer selection in a handshake (gen_ocsp_delegated.sh).
+pub const ocsp_dg_ca = @embedFile("test_certs/ocsp_dg_ca.der");
+pub const ocsp_dg_imposter_ca = @embedFile("test_certs/ocsp_dg_imposter_ca.der");
+pub const ocsp_dg_leaf = @embedFile("test_certs/ocsp_dg_leaf.der");
+pub const ocsp_dg_leaf_key = @embedFile("test_certs/ocsp_dg_leaf_key.der");
+pub const ocsp_dg_direct = @embedFile("test_certs/ocsp_dg_direct.der");
+pub const ocsp_dg_imposter = @embedFile("test_certs/ocsp_dg_imposter.der");
+
+// Unusual OCSP responses and CRLs (gen_revocation_cases.py).
+pub const rv_ca = @embedFile("test_certs/rv_ca.der");
+pub const rv_leaf = @embedFile("test_certs/rv_leaf.der");
+pub const rv_leaf_key = @embedFile("test_certs/rv_leaf_key.der");
+pub const rv_ms_leaf = @embedFile("test_certs/rv_ms_leaf.der");
+pub const rv_ms_leaf_key = @embedFile("test_certs/rv_ms_leaf_key.der");
+pub const rv_other_first = @embedFile("test_certs/rv_other_first.der");
+pub const rv_sha1 = @embedFile("test_certs/rv_sha1.der");
+pub const rv_sha1_revoked = @embedFile("test_certs/rv_sha1_revoked.der");
+pub const rv_sha1_serial = @embedFile("test_certs/rv_sha1_serial.der");
+pub const rv_sha1_forged = @embedFile("test_certs/rv_sha1_forged.der");
+pub const rv_ms_sha1 = @embedFile("test_certs/rv_ms_sha1.der");
+pub const rv_crl_good = @embedFile("test_certs/rv_crl_good.der");
+pub const rv_crl_recoded_good = @embedFile("test_certs/rv_crl_recoded_good.der");
+pub const rv_crl_recoded_revoked = @embedFile("test_certs/rv_crl_recoded_revoked.der");
+pub const rv_crl_delta = @embedFile("test_certs/rv_crl_delta.der");
+pub const rv_crl_idp = @embedFile("test_certs/rv_crl_idp.der");
+pub const rv_crl_ext_first = @embedFile("test_certs/rv_crl_ext_first.der");
+pub const rv_crl_two_lists = @embedFile("test_certs/rv_crl_two_lists.der");
+
+// SCT verification in a handshake (gen_sct_handshake.py).
+pub const sct_hs_ca = @embedFile("test_certs/sct_hs_ca.der");
+pub const sct_hs_leaf = @embedFile("test_certs/sct_hs_leaf.der");
+pub const sct_hs_leaf_key = @embedFile("test_certs/sct_hs_leaf_key.der");
+pub const sct_hs_log_spki = @embedFile("test_certs/sct_hs_log_spki.der");
+pub const sct_hs_good = @embedFile("test_certs/sct_hs_good.sct");
+pub const sct_hs_forged = @embedFile("test_certs/sct_hs_forged.sct");
+pub const sct_hs_unknown = @embedFile("test_certs/sct_hs_unknown.sct");
+pub const sct_hs_future = @embedFile("test_certs/sct_hs_future.sct");
+pub const sct_hs_other_cert = @embedFile("test_certs/sct_hs_other_cert.sct");
+pub const sct_hs_embedded = @embedFile("test_certs/sct_hs_embedded.sct");
+pub const sct_hs_mixed = @embedFile("test_certs/sct_hs_mixed.sct");
+pub const sct_hs_ocsp_none = @embedFile("test_certs/sct_hs_ocsp_none.der");
+pub const sct_hs_ocsp_good = @embedFile("test_certs/sct_hs_ocsp_good.der");
+pub const sct_hs_ocsp_forged = @embedFile("test_certs/sct_hs_ocsp_forged.der");
+
 // CRL fixtures (gen_crl.sh).
 pub const crl_empty = @embedFile("test_certs/crl_empty.der");
 pub const crl_with_revoked = @embedFile("test_certs/crl_with_revoked.der");
 pub const crl_ca = @embedFile("test_certs/crl_ca.der");
 pub const crl_leaf = @embedFile("test_certs/crl_leaf.der");
+
+// crl.requireNotRevoked fixtures (gen_crl_handshake.sh).
+pub const crl_hs_ca = @embedFile("test_certs/crl_hs_ca.der");
+pub const crl_hs_ca_no_sign = @embedFile("test_certs/crl_hs_ca_no_sign.der");
+pub const crl_hs_leaf = @embedFile("test_certs/crl_hs_leaf.der");
+pub const crl_hs_leaf_key = @embedFile("test_certs/crl_hs_leaf_key.der");
+pub const crl_hs_good = @embedFile("test_certs/crl_hs_good.der");
+pub const crl_hs_revoked = @embedFile("test_certs/crl_hs_revoked.der");
+pub const crl_hs_delta = @embedFile("test_certs/crl_hs_delta.der");
+pub const crl_hs_idp = @embedFile("test_certs/crl_hs_idp.der");
 
 // AIA + certificate-policy fixtures (gen_aia.sh / gen_policy.sh).
 pub const aia_leaf = @embedFile("test_certs/aia_leaf.der");

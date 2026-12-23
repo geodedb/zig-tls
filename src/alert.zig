@@ -208,7 +208,12 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.MissingSctList,
         error.EmptySctList,
         error.SctCallbackRejected,
+        error.SctVerificationFailed,
+        error.CrlValidationFailed,
         => .bad_certificate,
+
+        // certificate_revoked (44): listed in a configured CRL.
+        error.CertificateRevoked => .certificate_revoked,
 
         // unexpected_message (10): CertificateVerify arrived without a prior
         // Certificate (message-ordering violation).
@@ -349,6 +354,9 @@ test "fromHandshakeError - comprehensive mapping" {
     try std.testing.expectEqual(AlertDescription.decrypt_error, fromHandshakeError(error.InvalidSignature));
     try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.CertificateValidationFailed));
     try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.OcspValidationFailed));
+    try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.CrlValidationFailed));
+    try std.testing.expectEqual(AlertDescription.bad_certificate, fromHandshakeError(error.SctVerificationFailed));
+    try std.testing.expectEqual(AlertDescription.certificate_revoked, fromHandshakeError(error.CertificateRevoked));
     try std.testing.expectEqual(AlertDescription.unexpected_message, fromHandshakeError(error.MissingCertificate));
     try std.testing.expectEqual(AlertDescription.unexpected_message, fromHandshakeError(error.UnknownHandshakeType));
     try std.testing.expectEqual(AlertDescription.certificate_required, fromHandshakeError(error.ClientCertificateRequired));

@@ -218,7 +218,11 @@
 //! - Certificate chain validation (RFC 5280): Fully tested via x509_unit_tests.zig and conformance tests
 //! - KeyUsage extension parsing: Fixed and fully tested with OpenSSL conformance
 //! - OCSP stapling (RFC 6960): 28 unit tests + 13 OpenSSL conformance tests
-//! - SCT parsing (RFC 6962): 18 unit tests + 8 OpenSSL conformance tests
+//! - SCT parsing and signature verification (RFC 6962), x509_entry only: SCTs
+//!   embedded in a certificate are not supported. The handshake verifies SCTs
+//!   only when `Config.trusted_ct_logs` is set.
+//! - CRL checking (RFC 5280 §6.3) of the peer's leaf certificate, against the
+//!   CRLs in `Config.crls_der`
 //! - Advanced X.509 extensions (RFC 5280):
 //!   - Name Constraints (§4.2.1.10): Permitted/excluded DNS name subtrees
 //!   - Policy Mappings (§4.2.1.5): Cross-domain policy equivalence
@@ -230,13 +234,13 @@
 //!   limitation - lacks std.crypto.aead.aes_ccm. Would require custom implementation
 //!   from scratch with extensive cryptographic validation. AES-CCM is less common
 //!   in modern QUIC deployments (most use AES-GCM or ChaCha20-Poly1305).
-//! - **Certificate Revocation Lists (CRL)**: CRL distribution point fetching and
-//!   validation per RFC 5280 Section 6.3 is not implemented. The `validateChain`
-//!   function in `x509.zig` does not check CRL status, so revoked certificates
-//!   may be accepted. **Mitigation:** Enable `require_ocsp = true` in `Config`
-//!   to require OCSP stapling (RFC 6960), which provides equivalent revocation
-//!   coverage without client-side CRL fetches. See `x509.zig` for detailed
-//!   documentation of this limitation and recommended workarounds.
+//! - **Fetching CRLs**, delta and partitioned CRLs, and CRL checks of
+//!   intermediates. The application fetches CRLs and passes them in
+//!   `Config.crls_der`.
+//!
+//! **Revocation checking is off by default:** revoked certificates are accepted
+//! unless `Config.crls_der` or `Config.require_ocsp` is set. `validateChain` in
+//! `x509.zig` never checks revocation itself.
 //!
 //! **Intentionally not supported:**
 //! - Post-handshake authentication: Forbidden by RFC 9001 §4.4 for QUIC
@@ -313,13 +317,11 @@ pub const record = @import("record");
 /// Also includes:
 /// - Full certificate chain validation with path length constraints
 /// - OCSP stapling support (DER parsing, response verification)
-/// - SCT (Signed Certificate Timestamp) list parsing (RFC 6962)
 ///
-/// **Revocation Checking (SEC-007):** CRL distribution point fetching and
-/// validation per RFC 5280 Section 6.3 is NOT implemented. `validateChain`
-/// does not check CRL status; revoked certificates may be accepted. Use
-/// `require_ocsp = true` in Config for revocation coverage via OCSP stapling.
-/// See the detailed limitation documentation in `x509.zig`.
+/// **Revocation Checking (SEC-007):** `validateChain` does not check
+/// revocation, so it accepts revoked certificates. The handshake checks the
+/// peer's leaf when `Config.crls_der` (RFC 5280 §6.3) or `Config.require_ocsp`
+/// is set. CRLs are never fetched. See the limitations in `x509.zig`.
 ///
 /// Migration to `std.crypto.x509` planned when stdlib API stabilizes.
 pub const x509 = @import("x509");
@@ -352,6 +354,8 @@ pub const ocsp = @import("ocsp");
 /// Provides:
 /// - Parsing of the SignedCertificateTimestampList extension
 /// - Lightweight view structs for SCT entries
+/// - Signature verification against trusted logs (`sct.verify`), for SCTs from
+///   the TLS extension or an OCSP response. A parsed SCT is unverified.
 pub const sct = @import("sct");
 
 /// Minimal ASN.1 DER decoder for X.509 certificate parsing.
