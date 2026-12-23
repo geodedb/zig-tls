@@ -648,11 +648,21 @@ pub fn build(b: *std.Build) void {
             .name = "wire_length_overflow",
             .source = "tests/security/wire_length_overflow.zig",
             .imports = &.{
+                .{ .name = "record", .module = record_mod },
                 .{ .name = "tls13", .module = tls13_mod },
                 .{ .name = "tls13_full", .module = tls13_full_mod },
                 .{ .name = "sig", .module = sig_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
+            // An extension is matched by its complete identifier (RFC 5280 §4.2).
+            .name = "x509_extension_oid",
+            .source = "tests/security/x509_extension_oid.zig",
+            .imports = &.{
+                .{ .name = "x509", .module = x509_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
             },
         },
         .{
