@@ -299,8 +299,15 @@ pub const Config = struct {
     ///
     /// This implementation only validates OCSP responses stapled by the server.
     /// Active OCSP queries (client-side fetching) are not implemented.
-    /// For full revocation checking, consider implementing CRL checking or
-    /// an external OCSP client.
+    /// For CRL checking, see `crls_der`.
+    ///
+    /// A staple that is present is always checked, and the handshake aborts if
+    /// it is bad. One exception: many CAs still identify the certificate by a
+    /// SHA-1 hash of its issuer, which the library does not accept. If that is
+    /// all that is wrong with a staple, it counts as absent. The handshake then
+    /// aborts only with `require_ocsp`, or if the certificate demands a staple
+    /// (must-staple, RFC 7633). A must-staple certificate without any staple is
+    /// accepted unless `require_ocsp` is set.
     require_ocsp: bool = false,
 
     /// Check the peer's leaf certificate against these DER CRLs (RFC 5280 §6.3).
