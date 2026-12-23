@@ -108,7 +108,9 @@ pub const ConfigError = error{
     ClientCertificateNotRequested,
 
     /// Only one of `Config.client_cert_der` / `Config.client_key_der` is set.
-    /// Returned by `Context.startClientHandshake`.
+    /// Returned by `Context.startClientHandshake`. A server with a
+    /// `Config.server_cert_der` but no `Config.server_key_der` returns it from
+    /// `processCrypto` for the first client that does not resume with a PSK.
     MismatchedCertificateAndKey,
 };
 

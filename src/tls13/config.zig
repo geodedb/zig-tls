@@ -240,7 +240,8 @@ pub const Config = struct {
     /// **Role:** Server only.
     ///
     /// **Requires:** `server_key_der` must also be set (the private key that
-    /// corresponds to this certificate's public key).
+    /// corresponds to this certificate's public key). Without it the server can
+    /// only resume: a full handshake fails with `MismatchedCertificateAndKey`.
     ///
     /// Must be valid X.509v3 certificate with:
     /// - digitalSignature key usage

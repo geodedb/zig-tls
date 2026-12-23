@@ -2491,6 +2491,12 @@ pub const Context = struct {
                 logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): this build has no scheme that the client accepts for the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
             };
+            // Not in `init`: a server that only resumes needs no key, and a QUIC
+            // stack may drop a failed `init` without telling the client.
+            if (self.config.server_cert_der != null and self.config.server_key_der == null) {
+                logger.debug("[TLS] server_cert_der is set without server_key_der: only resumption works", .{});
+                return types.ConfigError.MismatchedCertificateAndKey;
+            }
         }
         const selected_psk_index: ?u16 = if (psk_selection) |sel| sel.selected_index else null;
 
@@ -2608,10 +2614,7 @@ pub const Context = struct {
 
         traceHandshake("Server: Signing CertificateVerify with scheme: {s}\n", .{@tagName(sig_scheme)});
 
-        const priv_key = self.config.server_key_der orelse {
-            traceHandshake("Server: ERROR - No private key configured!\n", .{});
-            return HandshakeError.UnexpectedMessage;
-        };
+        const priv_key = self.config.server_key_der orelse return types.ConfigError.MismatchedCertificateAndKey;
 
         return server_flight_builders.buildCertificateVerifyMsg(self.scratch_arena.allocator(), .{
             .signature_scheme = sig_scheme,

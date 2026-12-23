@@ -332,16 +332,18 @@ test "close F6a: a server flight that failed half-way is not sent" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var config = serverConfig();
-    config.server_key_der = null;
+    config.server_key_der = certs.ml_dsa_65_key; // another key type
     var server = try Context.init(overRecords(config), .{});
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
     client.quic_transport_parameters = null;
-    try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Initial, try client.clientHello(.{})));
+    if (server.processCrypto(.Initial, try client.clientHello(.{}))) |_| return error.TestUnexpectedResult else |_| {}
+    // It failed at the signature, after the ServerHello.
+    try testing.expect(server.negotiatedSignatureScheme() != null);
     // The client never sees the ServerHello, so it could not read an alert
     // protected with Handshake keys.
-    try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 10 });
+    try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 80 });
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Handshake));
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Application));
 }
