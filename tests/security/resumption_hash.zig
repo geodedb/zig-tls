@@ -141,3 +141,30 @@ test "resumption hash: the binder uses the hash of the ticket, not of the first 
     try testing.expect(client.handshakeComplete() and server.handshakeComplete());
     try testing.expect(client.peer_authentication == .psk and server.peer_authentication == .psk);
 }
+
+fn describeLongTicket(_: *Context, _: []const u8) ?tls13.TicketInfo {
+    return .{ .cipher_suite = .TLS_AES_256_GCM_SHA384, .age_add = 0, .age_ms = 0 };
+}
+
+test "resumption hash: a server passes over a ticket of the other hash" {
+    // Known from the binder of the client, or from what the server recorded.
+    const Case = struct { client: tls13.Config, server: tls13.Config, callbacks: tls13.Callbacks };
+    var sha256_only = resumingClient(&fixtures.psk);
+    sha256_only.supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256};
+    for ([_]Case{
+        .{ .client = resumingClient(&fixtures.psk), .server = sha384Server(), .callbacks = .{ .on_ticket_lookup = fixtures.lookupTicket } },
+        .{ .client = resumingClient(&fixtures.psk), .server = sha384Server(), .callbacks = fixtures.early_data_callbacks },
+        .{ .client = sha256_only, .server = fixtures.serverConfig(), .callbacks = .{ .on_ticket_lookup = fixtures.lookupTicket, .on_ticket_info = describeLongTicket } },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var server = try Context.init(case.server, case.callbacks);
+        defer server.deinit();
+        var client = try Context.init(case.client, .{});
+        defer client.deinit();
+        try fixtures.relay(arena_state.allocator(), &client, &server);
+        try testing.expect(client.handshakeComplete() and server.handshakeComplete());
+        try testing.expect(client.peer_authentication == .certificate);
+        try testing.expect(server.peer_authentication == .none);
+    }
+}
