@@ -3758,7 +3758,22 @@ pub const Context = struct {
             return;
         }
 
-        // QUAL-357 step 2: OCSP stapled-response validation (RFC 6960 +
+        // QUAL-357 step 2: CertificateVerify signature (RFC 8446 §4.4.3), before
+        // anything else the server sent or the caller configured is checked: that
+        // work is only for a peer that has the certificate's key.
+        // RFC 8446 §4.2.3: signature-algorithm policy check first.
+        // PERF-037: leaf_parsed reused instead of re-parsing chain[0].
+        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
+        try cert_handlers.validateSignatureAlgorithm(parsed.algorithm, self.config.supported_signature_schemes);
+        try cert_handlers.verifyCertVerifySignature(.{
+            .role = .server,
+            .leaf_spki = leaf_parsed.spki,
+            .signature = parsed.signature,
+            .signature_scheme = @intFromEnum(parsed.algorithm),
+            .transcript_hash = transcript_hash.slice(),
+        }, self.allocator);
+
+        // QUAL-357 step 3: OCSP stapled-response validation (RFC 6960 +
         // RFC 8446 §4.4.2.1). PERF-037: reuses leaf_parsed from step 1.
         // PERF-262: reuses the issuer parsed in step 1.
         try cert_handlers.validateOcspStaple(
@@ -3785,7 +3800,7 @@ pub const Context = struct {
             now_unix,
         );
 
-        // QUAL-357 step 3: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
+        // QUAL-357 step 4: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
         if (self.config.trusted_ct_logs) |trusted_logs| {
             try cert_handlers.verifyScts(self.allocator, .{
                 .leaf = leaf_parsed,
@@ -3807,21 +3822,8 @@ pub const Context = struct {
         }
         try self.ensureOpen();
 
-        // QUAL-357 step 4: CertificateVerify signature (RFC 8446 §4.4.3).
-        // RFC 8446 §4.2.3: signature-algorithm policy check first.
-        // PERF-037: leaf_parsed reused instead of re-parsing chain[0].
-        const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
-        try cert_handlers.validateSignatureAlgorithm(parsed.algorithm, self.config.supported_signature_schemes);
-        try cert_handlers.verifyCertVerifySignature(.{
-            .role = .server,
-            .leaf_spki = leaf_parsed.spki,
-            .signature = parsed.signature,
-            .signature_scheme = @intFromEnum(parsed.algorithm),
-            .transcript_hash = transcript_hash.slice(),
-        }, self.allocator);
-
         self.peer_authentication = .certificate;
-        traceHandshake("Client: Certificate chain + OCSP + SCT validated; CertificateVerify signature verified\\n", .{});
+        traceHandshake("Client: Certificate chain, CertificateVerify, OCSP and SCT checks passed\\n", .{});
     }
 
     /// RFC 8446 §4.4.2: Parse and store client Certificate message (server-side mTLS).
@@ -3915,15 +3917,6 @@ pub const Context = struct {
             };
             defer client_parsed.deinit(self.allocator);
 
-            // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
-            try cert_handlers.checkCrls(
-                self.allocator,
-                self.config.crls_der,
-                &client_parsed.leaf,
-                if (client_parsed.issuer) |*iss| iss else null,
-                now_unix,
-            );
-
             // Verify CertificateVerify signature with client context string
             const transcript_hash = self.transcripts.handshake.finalize(self.hash_kind);
 
@@ -3945,6 +3938,15 @@ pub const Context = struct {
                 }
                 return err;
             };
+
+            // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
+            try cert_handlers.checkCrls(
+                self.allocator,
+                self.config.crls_der,
+                &client_parsed.leaf,
+                if (client_parsed.issuer) |*iss| iss else null,
+                now_unix,
+            );
 
             self.peer_authentication = .certificate;
             traceHandshake("Server: Client certificate validated and CertificateVerify verified\n", .{});
