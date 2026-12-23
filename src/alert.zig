@@ -168,6 +168,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.InvalidKeyUpdateLength, // NEWGAP-15 / RFC 8446 §4.6.3
         error.InvalidKeyUpdateRequest, // NEWGAP-15 / RFC 8446 §4.6.3
         error.InvalidTicketLength,
+        error.TrailingBytes,
         error.EmptyCertificateChain,
         error.EmptyCookie,
         error.CookieTooLarge,

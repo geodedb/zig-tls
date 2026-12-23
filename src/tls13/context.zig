@@ -4085,7 +4085,7 @@ pub const Context = struct {
     /// `inboundNewSessionTicket`, so the body's job is the parse + the
     /// optional `on_session_ticket` callback (GAP-0132).
     ///
-    /// Parse errors propagate as `HandshakeError`; a missing callback is
+    /// The parser's errors propagate; a missing callback is
     /// not an error — the parsed ticket is simply discarded with a
     /// debug-level log, matching the prior accept-and-log behaviour.
     fn handleNewSessionTicket(self: *Context, body: []const u8) !void {
@@ -4094,7 +4094,7 @@ pub const Context = struct {
                 "[TLS] NewSessionTicket parse failed: {s} (body_len={d})",
                 .{ @errorName(err), body.len },
             );
-            return HandshakeError.UnexpectedMessage;
+            return err;
         };
 
         logger.debugPrint(
