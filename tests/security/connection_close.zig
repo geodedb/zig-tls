@@ -20,6 +20,7 @@ test {
     _ = @import("client_hello_lists.zig");
     _ = @import("signature_choice.zig");
     _ = @import("callback_lifetimes.zig");
+    _ = @import("resumption_hash.zig");
 }
 
 const Context = tls13.Context;
