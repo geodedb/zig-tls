@@ -3,12 +3,14 @@
 //!
 //! A check such as `2 + len <= data.len` overflows when `len` is still a u16
 //! or u8: a panic with runtime safety, an out-of-bounds slice without it.
-//! ClientHello and HelloRetryRequest arrive before any authentication.
+//! ClientHello and HelloRetryRequest arrive before any authentication. The
+//! same holds for the timestamp in a retry cookie, which the client returns.
 
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
 const full = @import("tls13_full");
+const record = @import("record");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
 
@@ -164,5 +166,30 @@ test "buildClientHello: a PSK identity too large for its list is refused" {
 test "cookie: a length near 2^16 is rejected" {
     for ([_]u8{ 0xfd, 0xfe, 0xff }) |low| {
         try testing.expectError(error.Truncated, tls13.cookie_mod.parseCookie(&.{ 0xff, low }));
+    }
+}
+
+test "retry cookie: an extreme timestamp is an invalid cookie" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -1, 0, std.math.maxInt(i64) }) |timestamp| {
+        var server = try tls13.Context.init(fixtures.serverConfig(), .{});
+        defer server.deinit();
+        var peer = try hostile.Client.init(arena);
+        defer peer.deinit();
+        try server.processCrypto(.Initial, try peer.clientHello(.{ .wrong_group = true }));
+        _ = try peer.absorbRetry(try fixtures.poll(arena, &server, .Initial));
+        var cookie = [_]u8{0} ** 40;
+        std.mem.writeInt(i64, cookie[32..40], timestamp, .big);
+        const second = try peer.clientHello(.{ .cookie = &cookie });
+        try testing.expectError(error.InvalidCookie, server.processCrypto(.Initial, second));
+        try testing.expectEqual(tls13.HandshakePhase.terminated, server.phase);
+    }
+}
+
+test "record: a fragment length near 2^16 is rejected" {
+    for ([_]u8{ 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff }) |low| {
+        try testing.expectError(error.LengthMismatch, record.decodePlaintext(&.{ 0x16, 3, 3, 0xff, low }));
     }
 }
