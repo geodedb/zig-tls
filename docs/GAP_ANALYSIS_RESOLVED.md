@@ -5,6 +5,41 @@
 
 ---
 
+## Handshake protocol fixes (2026-12-22)
+
+SEC-050, SEC-054 and SEC-055 were checked again and are still fixed; their
+entries are under "Phase 10 Closures".
+
+### GAP-0140: HandshakePhase.post_handshake declared and read but never assigned [CLOSED]
+
+- **Issue:** [#304](https://gitlab.com/devnw/zig/tls/-/work_items/304)
+- **Category:** Bug
+- **Resolution:** The phase is entered when the peer sends a NewSessionTicket or KeyUpdate
+  after the handshake.
+- **Evidence:** `src/tls13/context.zig`; tests in `tests/security/protocol_rules.zig`
+- **Resolved date:** 2026-12-22
+
+### SEC-100: Unbounded number of PSK identities [CLOSED]
+
+- **Issue:** [#345](https://gitlab.com/devnw/zig/tls/-/issues/345)
+- **Category:** Security / Resource Exhaustion
+- **Resolution:** A server looks up at most 16 identities and treats later ones as unknown.
+  The parsed list has no count limit. One extension holds at most about 9,400 entries.
+- **Evidence:** `src/tls13/context/psk_selection.zig` (`max_considered_identities`); tests in
+  `tests/security/protocol_rules.zig`
+- **Resolved date:** 2026-12-22
+
+### SEC-102: MAX_COOKIE_SIZE of 65535 [WON'T DO]
+
+- **Issue:** [#349](https://gitlab.com/devnw/zig/tls/-/issues/349)
+- **Category:** Security / Input Validation
+- **Resolution:** Won't Do. RFC 8446 §4.2.2 allows cookies up to 2^16-1 bytes, so a client must
+  not refuse a long one. A server accepts only its own 40-byte cookie. The real defect, a cookie
+  too long to echo, is an error since 0.1.32.
+- **Resolved date:** 2026-12-22
+
+---
+
 ## Conformance-suite reality pass (2026-06-10)
 
 A quality audit found that the `tests/conformance/openssl|boringssl/*.zig` X.509 /

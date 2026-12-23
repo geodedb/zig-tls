@@ -445,7 +445,8 @@ a ClientHello or ServerHello was among them. After completion it drops nothing,
 because the peer needs our Finished and any KeyUpdate to read the alert.
 
 After any alert send, `exportSecret`, `exportKeyingMaterial` and `sendKeyUpdate`
-fail with `HandshakeError.UnexpectedMessage`.
+fail with `HandshakeError.UnexpectedMessage`. In `.quic` mode `sendKeyUpdate`
+always does, because QUIC has its own key update (RFC 9001 §6).
 
 After any alert send, the Context is `.terminated`; the caller MUST drain
 outbound bytes and emit them on the QUIC CRYPTO stream, then close the
