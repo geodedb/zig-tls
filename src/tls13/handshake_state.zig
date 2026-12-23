@@ -305,7 +305,16 @@ pub const ClientHelloInfo = struct {
         // supported. The previous over-eager `key_share.group != .x25519`
         // gate made the HRR path unreachable for quic-go / mvfst clients
         // (see docs/QUIC_INTEROP_HRR_ISSUE.md).
-        const key_share = parsed.key_share orelse return HandshakeError.MissingKeyShare;
+        const key_share = parsed.key_share orelse blk: {
+            if (!parsed.key_share_empty) return HandshakeError.MissingKeyShare;
+            // RFC 8446 §4.2.8: an empty list asks for a HelloRetryRequest. That
+            // needs a group both sides support.
+            const groups = parsed.supported_groups orelse return error.UnsupportedKeyShareGroup;
+            if (std.mem.indexOfScalar(tls13_full.NamedGroup, groups, preferred_group) == null)
+                return error.UnsupportedKeyShareGroup;
+            // Like a share of a group the server does not use.
+            break :blk tls13_full.KeyShareEntry{ .group = .secp256r1, .key_exchange = body[0..0], .raw_group_code = 0 };
+        };
         // A FIPS server may select or request the hybrid only when the peer
         // advertised it. Never invent support from a key_share alone.
         if (preferred_group == .x25519_mlkem768) {
