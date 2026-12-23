@@ -1,6 +1,6 @@
 # Quality Gap Analysis
 
-> **Last updated:** 2026-12-22 (code check at c4ccc20, see below). Previously: 2026-04-27 (Cycle 8 / Phase 22 quality-issue-tracker — flipped QUAL-358 (#272) to `status::resolved` with verified-2026-04-27 closure note (commit a757e58); refreshed QUAL-351 (#245) evidence to **5 sites** (absorbing former QUAL-NEW-A + QUAL-NEW-E); re-elevated QUAL-315 (#170) Deferred → P1 with ADR-001 gating artifact (subsumes QUAL-NEW-J); filed QUAL-375..QUAL-380 (6 new issues — `dispatchHandshake` god-method, `negotiateCipherAndKeys` 198-LOC, `parseExtensionsBlock` depth-6, `parseExtNameConstraints` depth-6, `quic_transport_params.decode` 131-LOC, fnstats AST linter); added QUAL-354 (#250) precursor checklist for `addTestStep` build.zig helper; recorded QUAL-NEW-D as `resolution::metric-error` (matches QUAL-365/366/367 precedent). Earlier in Phase 22 (2026-04-27): filed QUAL-369 (#cycle8 raw_group_code preserve, Closed) + QUAL-374 (#cycle8 disabled-test cleanup, Closed; subsumes QUAL-364 #282 and SEC-084 #301). Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — closed QUAL-104, 346, 348, 349, 352, 353, 356 (7 items); QUAL-347 confirmed Won't-Do with rationale (`computeExpectedBinder`/`computeBinderTranscriptHash` are live PSK binder validators, not dead code). Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion (4ae8ac7) + QUAL-317 decomposition (0841721); QUAL-104 reopened then closed this phase; QUAL-116 filed as GitLab [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open with kcov recommendation.)
+> **Last updated:** 2026-12-23 (open rows checked at d00361b, see below). Previously: 2026-04-27 (Cycle 8 / Phase 22 quality-issue-tracker — flipped QUAL-358 (#272) to `status::resolved` with verified-2026-04-27 closure note (commit a757e58); refreshed QUAL-351 (#245) evidence to **5 sites** (absorbing former QUAL-NEW-A + QUAL-NEW-E); re-elevated QUAL-315 (#170) Deferred → P1 with ADR-001 gating artifact (subsumes QUAL-NEW-J); filed QUAL-375..QUAL-380 (6 new issues — `dispatchHandshake` god-method, `negotiateCipherAndKeys` 198-LOC, `parseExtensionsBlock` depth-6, `parseExtNameConstraints` depth-6, `quic_transport_params.decode` 131-LOC, fnstats AST linter); added QUAL-354 (#250) precursor checklist for `addTestStep` build.zig helper; recorded QUAL-NEW-D as `resolution::metric-error` (matches QUAL-365/366/367 precedent). Earlier in Phase 22 (2026-04-27): filed QUAL-369 (#cycle8 raw_group_code preserve, Closed) + QUAL-374 (#cycle8 disabled-test cleanup, Closed; subsumes QUAL-364 #282 and SEC-084 #301). Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — closed QUAL-104, 346, 348, 349, 352, 353, 356 (7 items); QUAL-347 confirmed Won't-Do with rationale (`computeExpectedBinder`/`computeBinderTranscriptHash` are live PSK binder validators, not dead code). Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion (4ae8ac7) + QUAL-317 decomposition (0841721); QUAL-104 reopened then closed this phase; QUAL-116 filed as GitLab [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open with kcov recommendation.)
 > **Scope:** TLS 1.3/QUIC Implementation in Zig
 > **Review phase:** Phase 4 `/codepros:audit` quality-issue-tracker filed **QUAL-344..QUAL-356 (13 new issues)** from Phase 3 quality-reviewer confirmed findings -- remaining client-handler decomposition, errdefer gaps, X25519-only correctness, doc/ADR debt. Cycle 5 / Phase 17 Closed QUAL-317 (`src/tls13/context.zig` decomposed into 8 pure-function sibling modules under `src/tls13/context/`; ~80 new unit tests; oracle byte-identical across all 12 landing commits; bonus CWE-226 fix added 4 `secureZero` calls on OLD app-traffic secrets before KeyUpdate rotation; CI regression gate added). Cycle 4 / Phase 16 closed QUAL-339. Cycle 3 / Phase 15 closed QUAL-338, QUAL-340, QUAL-341, QUAL-342. Cycle 2 / Phase 14 previously closed QUAL-107, QUAL-205, QUAL-208, QUAL-209, QUAL-321, QUAL-337 + QUAL-343 Won't-Do. Phase 13 closed 21 items. Phase 12 filed QUAL-334..343; Phase 11 added QUAL-301..333.
 
@@ -13,9 +13,9 @@
 | Critical | 0    | 0       | 2      | 0         | 0        | 0        | 2     |
 | High     | 0    | 0       | 24     | 0         | 0        | 0        | 24    |
 | Medium   | 10   | 1       | 46     | 1         | 0        | 1        | 59    |
-| Low      | 9    | 0       | 43     | 2         | 0        | 3        | 57    |
+| Low      | 7    | 0       | 45     | 2         | 0        | 3        | 57    |
 | Info     | 1    | 0       | 0      | 0         | 0        | 0        | 1     |
-| **Total**| **20** | **1** | **115** | **3**  | **0**    | **4**    | **143**|
+| **Total**| **18** | **1** | **117** | **3**  | **0**    | **4**    | **143**|
 
 *Counts reflect Cycle 7 / Phase 20 quality-issue-tracker sync (2026-04-21):* +2 High Open (QUAL-357, QUAL-358); QUAL-345 Medium Open → Closed (superseded by QUAL-357, net Medium Open +2 from QUAL-359/QUAL-360 - 1 from QUAL-345 supersede = +1 net, total +2 after other refresh); +4 Low Open (QUAL-361..364); QUAL-365/366/367 refuted at scoring time → recorded as `resolution::metric-error` / `resolution::false-positive`, not counted as Open; QUAL-368 Info-only, not counted.
 *Counts reflect Cycle 7 / Phase 21 audit-closure Stage 9 (2026-04-21):* -1 High Open (+1 Closed: QUAL-357 `handleCertificateVerify` split into 3 new per-concern validators + existing `verifyCertVerifySignature` in `src/tls13/context/cert_handlers.zig`; orchestrator body reduced from 163 LOC to ~78 LOC; oracle byte-identical).
@@ -23,7 +23,7 @@
 *Counts reflect Cycle 8 / Phase 22 quality-issue-tracker (2026-04-27, second pass):* +3 Medium Open (QUAL-375 PS=60, QUAL-376 PS=48, QUAL-377 PS=48), +2 Low Open (QUAL-378 PS=16, QUAL-379 PS=24), +1 Info Open (QUAL-380 PS=16). QUAL-358 (#272) flipped to `status::resolved` (already Closed on tracker — net neutral on Open). QUAL-315 (#170) re-elevated Deferred → P1 (counted Medium Open both before and after). QUAL-NEW-D not filed (refuted as `resolution::metric-error`). QUAL-NEW-J subsumed under QUAL-315 re-elevation. QUAL-NEW-A and QUAL-NEW-E absorbed into QUAL-351 evidence. Net total: +6 Open (+3 Medium, +2 Low, +1 Info) and +6 Total.
 *Counts reflect Cycle 6 / Phase 19 gap-close (2026-04-20):* -1 High Open (+1 Closed: QUAL-346), -1 Medium Open (+1 Closed: QUAL-356), -5 Low Open (+5 Closed: QUAL-104, 348, 349, 352, 353). QUAL-347 remained Won't-Do; counts unchanged on that axis.
 
-### Code check at c4ccc20 (2026-12-22)
+### Code check at c4ccc20 (2026-12-22), open rows again at d00361b (2026-12-23)
 
 This covers every row that was still marked open. Open and Partial were
 recounted; Closed is what remains of each row's total. Older sections below keep
@@ -33,27 +33,27 @@ their original numbers.
 QUAL-323, QUAL-324, QUAL-329, QUAL-355, QUAL-375. QUAL-106 and QUAL-119 were
 already closed but still marked open in some tables. The evidence is in each row.
 
+**Fixed since, moved to `docs/GAP_ANALYSIS_RESOLVED.md`:** QUAL-333, QUAL-378.
+
 **Still open:**
 
 | ID | Current evidence |
 |----|------------------|
-| QUAL-116, QUAL-360 | 10 files over 800 lines: `src/tls13/context.zig` 4072, `src/x509.zig` 3102, `build.zig` 2128, `src/record/aead.zig` 1377, `src/sig.zig` 1370, `src/quic_transport_params.zig` 1329, `src/key_schedule.zig` 1121, `src/tls13/messages/server_hello.zig` 1106, `src/asn1.zig` 1056, `src/tls13/transcript.zig` 881 |
-| QUAL-117 | 15 functions over 100 lines, the longest `negotiateCipherAndKeys` (181), `handleServerHello` (174), `parseExtensionsBlock` (163) and `parseClientHelloForGroup` (161). `parseCert` (`src/x509.zig:1568`) is now about 70 lines, not 396 |
-| QUAL-312, QUAL-379 | `src/quic_transport_params.zig:572-713`, 142 lines |
-| QUAL-313, QUAL-331, QUAL-363 | About 45 `unreachable` sites without a nearby comment, by a text search. Of the three QUAL-363 sites only `src/tls13/context.zig:1818` is left |
-| QUAL-315 (partial) | `zig build coverage` exists (`build.zig:783-817`); no CI job, no threshold |
-| QUAL-316 | Trace flags in 6 modules: `context.zig`, `sig.zig`, `ocsp.zig`, `messages.zig`, `key_derivation.zig`, `transcript.zig` |
-| QUAL-318 | `src/sct.zig:31`, `src/tls13/messages/helpers.zig:40`, `:62`, `:81`, `src/byteorder.zig:43` |
-| QUAL-328 | About 143 `QUAL-` references in `src/`, 84 of them in `context.zig` |
-| QUAL-333 | `CHANGELOG.md` covers the parallel and anti-replay changes, but not the removal of `Engine` |
-| QUAL-351 | Default build: X25519 only. Gate `src/tls13/context.zig:736-739`; fixed 32-byte keys at `:2252-2255`, `:2641-2644` and `src/tls13/messages.zig:266`. `-Dfips=true` accepts X25519MLKEM768 |
-| QUAL-354 | `build.zig` 2128 lines, 59 `addTest` calls, no shared helper |
-| QUAL-359 | State types still in `src/tls13/context.zig:390-560`; similar types in `src/tls13/handshake_state.zig:73-200` |
-| QUAL-361 | `build.zig:200` still names the module `quic_tls`. Consumers import it by that name, so a rename is breaking |
-| QUAL-376 | `src/tls13/context.zig:2096-2276`, 181 lines |
-| QUAL-377 | `src/x509.zig:1404-1566`, 163 lines |
-| QUAL-378 | `src/x509.zig:893-951` |
-| QUAL-380 | No `tools/` directory |
+| QUAL-116, QUAL-360 | 12 files over 800 lines: `src/tls13/context.zig` 4435, `src/x509.zig` 3435, `build.zig` 2305, `src/sig.zig` 1598, `src/record/aead.zig` 1469, `src/quic_transport_params.zig` 1329, `src/key_schedule.zig` 1188, `src/tls13/messages/server_hello.zig` 1112, `src/asn1.zig` 1063, `src/tls13/transcript.zig` 881, `src/tls13/context/cert_handlers.zig` 868, `src/zero_rtt.zig` 853 |
+| QUAL-117 | 13 functions over 100 lines in `src/`, the longest `negotiateCipherAndKeys` (190), `handleServerHello` (180), `parseClientHelloForGroup` (161) and `selectPsk` (158) |
+| QUAL-312, QUAL-379 | `TransportParameters.decode` in `src/quic_transport_params.zig`, 130 lines |
+| QUAL-313, QUAL-331, QUAL-363 | 24 `unreachable` in `src/`, 16 of them without a comment on the line or the four above, by a text search: 10 in `src/varint.zig`, 2 each in `src/sig.zig` and `src/tls13/key_derivation.zig`, 1 each in `src/x509.zig` and `src/tls13/context.zig`. The last one is what is left of QUAL-363 |
+| QUAL-315 (partial) | `zig build coverage` exists (`build.zig`); no CI job, no threshold |
+| QUAL-316 | 8 trace flags in 6 modules: `context.zig`, `sig.zig`, `ocsp.zig`, `messages.zig`, `key_derivation.zig`, `transcript.zig` |
+| QUAL-318 | `readU16` in both `src/sct.zig` and `src/tls13/messages/helpers.zig`; more readers there and in `src/byteorder.zig` |
+| QUAL-328 | 136 `QUAL-` references in `src/`, 77 of them in `context.zig` |
+| QUAL-351 | Default build: X25519 only. Gate in `Context.init`; `x25519KeypairAndShared` in `src/tls13/messages.zig`. `-Dfips=true` uses X25519MLKEM768 |
+| QUAL-354 | `build.zig` 2305 lines in one function, 60 `addTest` calls |
+| QUAL-359 | `TranscriptSet`, `HandshakeFlags`, `CryptoBuffer` and `CryptoStreams` still in `src/tls13/context.zig`; the last three exist again in `src/tls13/handshake_state.zig` |
+| QUAL-361 | `build.zig` still names the module `quic_tls`. Consumers import it by that name, so a rename is breaking |
+| QUAL-376 | `negotiateCipherAndKeys` in `src/tls13/context.zig`, 190 lines |
+| QUAL-377 | `parseExtensionsBlock` in `src/x509.zig` is down to 85 lines and hands each extension to `parseKnownExtension`. It still nests four deep; the finding asks for three |
+| QUAL-380 | No function-length check; `tests/tools/` has only `check_test_reachability.zig` |
 
 ### Top 5 Risks (post Phase 22 quality-issue-tracker / Cycle 8)
 
@@ -378,7 +378,7 @@ The remaining **Open** leader post-Phase-17 is QUAL-315 (coverage instrumentatio
 | 94 | QUAL-326 | Medium | 24 | api-contract | Error-path stderr noise — library should not write stderr uncontrolled | `src/parallel.zig:78`, `src/sig.zig:564-602` | [#197](https://gitlab.com/devnw/zig/tls/-/work_items/197) | Closed (2026-04-19, e9e8165) |
 | 95 | QUAL-329 | Low | 24 | docs | ENGINE_TO_CONTEXT_MIGRATION.md drift — engine still 2236 LOC | `docs/ENGINE_TO_CONTEXT_MIGRATION.md:4` | [#200](https://gitlab.com/devnw/zig/tls/-/work_items/200) | Closed (verified 2026-12-22: the document says the migration is complete) |
 | 96 | QUAL-331 | Low | 24 | docs | key_schedule.zig + varint.zig — 39 unreachable sites without invariant comments | `src/key_schedule.zig:164-248`, `src/varint.zig` | [#202](https://gitlab.com/devnw/zig/tls/-/work_items/202) | Open |
-| 97 | QUAL-333 | Low | 24 | docs | CHANGELOG.md sparse — missing Engine→Context, parallel, zero_rtt | `CHANGELOG.md` | [#204](https://gitlab.com/devnw/zig/tls/-/work_items/204) | Open |
+| 97 | QUAL-333 | Low | 24 | docs | CHANGELOG.md sparse — missing Engine→Context, parallel, zero_rtt | `CHANGELOG.md` | [#204](https://gitlab.com/devnw/zig/tls/-/work_items/204) | Closed 2026-12-23 |
 | 98 | QUAL-302 | Low | 16 | cleanup | parseMinimalHelloPub byte-identical duplicate | `src/tls13/engine.zig:1951`, `src/tls13/messages.zig:288` | [#178](https://gitlab.com/devnw/zig/tls/-/work_items/178) | Closed (2026-04-19, 4ae8ac7) |
 | 99 | QUAL-309 | Low | 16 | ci-cd | pre-commit zig-fmt hook misses tests/ | `.pre-commit-config.yaml:100-107` | [#187](https://gitlab.com/devnw/zig/tls/-/work_items/187) | Closed (2026-04-19, 9a8c76d) |
 | 100 | QUAL-314 | Low | 16 | api-contract | parallel.getPool() @panic on thread-pool init — no serial fallback | `src/parallel.zig:78` | [#191](https://gitlab.com/devnw/zig/tls/-/work_items/191) | Closed (2026-04-19, 4ae8ac7) |
@@ -3519,7 +3519,7 @@ Six new actionable items filed from the Phase 3 quality-reviewer pass, plus one 
 | QUAL-375 | [#335](https://gitlab.com/devnw/zig/tls/-/work_items/335) | Medium | 60 | L | maintainability / refactor | `dispatchHandshake` god-method — 222 LOC (lines 1155-1376), depth-6, single switch with `.client_hello` arm running ~280 LOC inline. Mirrors the QUAL-317 client-handler decomposition pattern that closed 12 commits ago. Extract to `src/tls13/context/handshake_dispatch.zig` + per-message handler files. Cross-ref **QUAL-344, QUAL-350** — proposed refactor closes all three. | `src/tls13/context.zig:1155-1376` | Closed (verified 2026-12-22: flat switch, `src/tls13/context.zig:1402-1414`) |
 | QUAL-376 | [#337](https://gitlab.com/devnw/zig/tls/-/work_items/337) | Medium | 48 | M | maintainability / refactor | `negotiateCipherAndKeys` 198-LOC fn (lines 1831-2028) conflates HRR cookie verify, key-share validation, AEAD/transcript setup, and server ECDHE. Split into `selectCipherSuite`, `validateKeyShare`, `performEcdhe` (per-group; closes QUAL-351), `installHandshakeSecrets`. Cross-ref **QUAL-344, QUAL-350, QUAL-375** — bundle in Wave-4 split. | `src/tls13/context.zig:1831-2028` | Open (Wave-4 split) |
 | QUAL-377 | [#341](https://gitlab.com/devnw/zig/tls/-/work_items/341) | Medium | 48 | M | readability / refactor | `parseExtensionsBlock` depth-6 nest — 107 LOC (1090-1196) with 3 chained `errdefer` blocks then while/while/if/else if ladder. Per-extension dispatch table flattens to depth ≤3. Cross-ref **SEC-079** — bundle the readability fix with the security fix that lives in the same fn. | `src/x509.zig:1090-1196` | Open |
-| QUAL-378 | [#344](https://gitlab.com/devnw/zig/tls/-/work_items/344) | Low | 16 | S | readability / refactor | `parseExtNameConstraints` depth-6 — 59 LOC (753-811). Extract guard clauses; bundle with QUAL-377 under a single x509 readability MR. | `src/x509.zig:753-811` | Open |
+| QUAL-378 | [#344](https://gitlab.com/devnw/zig/tls/-/work_items/344) | Low | 16 | S | readability / refactor | `parseExtNameConstraints` depth-6 — 59 LOC (753-811). Extract guard clauses; bundle with QUAL-377 under a single x509 readability MR. | `src/x509.zig:753-811` | Closed 2026-12-23 |
 | QUAL-379 | [#346](https://gitlab.com/devnw/zig/tls/-/work_items/346) | Low | 24 | M | readability / refactor | `quic_transport_params.decode` 131-LOC fn (559-689). Note: a second 48-LOC `decode` exists at line 284-331 (`PreferredAddress.decode`) — naming-clarity nit. Per-parameter dispatch table. | `src/quic_transport_params.zig:559-689` (+ 284-331) | Open |
 | QUAL-380 | [#348](https://gitlab.com/devnw/zig/tls/-/work_items/348) | Info | 16 | S | tooling / ci-cd | Function-length / brace-aware AST linter missing. This audit's regex scanner produced 3 false positives (`checkEkuPurpose` claimed 219 LOC, ground-truth 6; similar issues with `getTrustStore` and `verifySignatureWithSpki`). A small `tools/fnstats.zig` walking `std.zig.Ast` would prevent this class of report errors. Ship `tools/fnstats.zig` + CI check for >800 LOC/file or >100 LOC/fn. | `tools/fnstats.zig` (new) + CI gate | Open |
 
