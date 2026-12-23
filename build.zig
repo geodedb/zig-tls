@@ -2125,4 +2125,65 @@ pub fn build(b: *std.Build) void {
     }
     const run_observability_enabled_tests = b.addRunArtifact(observability_enabled_tests);
     test_step.dependOn(&run_observability_enabled_tests.step);
+
+    // ========================================================================
+    // Test reachability
+    // ========================================================================
+    //
+    // Must stay last: it reads the finished graph, so a test target added
+    // above is covered without being listed here.
+    const reachability_step = b.step("check-test-reachability", "Fail if a test block is in no test binary");
+    const reachability = b.addExecutable(.{
+        .name = "check_test_reachability",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tools/check_test_reachability.zig"),
+            .target = b.graph.host,
+            // Scans every test binary; a Debug build takes minutes.
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run_reachability = b.addRunArtifact(reachability);
+    run_reachability.setCwd(b.path("."));
+    // The source tree is walked at run time and is not a declared input.
+    run_reachability.has_side_effects = true;
+
+    const default_tests = collectTestCompiles(b, test_step);
+    for (default_tests) |compile| {
+        run_reachability.addArg("--binary");
+        run_reachability.addArg(rootSourcePath(compile));
+        run_reachability.addArtifactArg(compile);
+    }
+    for (collectTestCompiles(b, conformance_step)) |compile| {
+        if (std.mem.indexOfScalar(*std.Build.Step.Compile, default_tests, compile) != null) continue;
+        run_reachability.addArgs(&.{ "--root", rootSourcePath(compile) });
+    }
+    reachability_step.dependOn(&run_reachability.step);
+    test_step.dependOn(reachability_step);
+}
+
+/// Every test binary that `step` runs, directly or through another step.
+fn collectTestCompiles(b: *std.Build, step: *std.Build.Step) []const *std.Build.Step.Compile {
+    var compiles: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    var seen: std.AutoArrayHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    seen.put(b.allocator, step, {}) catch @panic("OOM");
+    var next: usize = 0;
+    while (next < seen.count()) : (next += 1) {
+        const current = seen.keys()[next];
+        if (current.cast(std.Build.Step.Run)) |run| {
+            if (run.producer) |compile| {
+                if (compile.kind == .@"test") compiles.append(b.allocator, compile) catch @panic("OOM");
+            }
+        }
+        for (current.dependencies.items) |dependency| {
+            seen.put(b.allocator, dependency, {}) catch @panic("OOM");
+        }
+    }
+    return compiles.items;
+}
+
+fn rootSourcePath(compile: *std.Build.Step.Compile) []const u8 {
+    return switch (compile.root_module.root_source_file.?) {
+        .src_path => |source| source.sub_path,
+        else => @panic("a test binary must have a root file in this source tree"),
+    };
 }
