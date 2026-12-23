@@ -2760,6 +2760,30 @@ fn validateSignatureChain(
     }
 }
 
+/// Certificate policy checks for a library that does not compute the valid
+/// policy tree of RFC 5280 §6.1.
+///
+/// The tree decides only whether a path is valid once an explicit policy is
+/// required. Callers cannot require one, so only requireExplicitPolicy can, and
+/// a path that contains it is refused, even if its skip count would make it
+/// start too late to matter. Without it, certificatePolicies,
+/// inhibitPolicyMapping and inhibitAnyPolicy cannot change the result and are
+/// accepted even when critical; policyMappings must only not name anyPolicy.
+fn validatePolicies(certs: []const Certificate) !void {
+    const any_policy = [_]u8{ 0x55, 0x1D, 0x20, 0x00 }; // 2.5.29.32.0
+    for (certs) |*cert| {
+        if (cert.policy_constraints) |pc| {
+            if (pc.require_explicit_policy != null) return error.ExplicitPolicyUnsupported;
+        }
+        const pm = cert.policy_mappings orelse continue;
+        for (pm.mappings) |m| {
+            if (asn1.oidEqual(m.issuer_policy, &any_policy) or asn1.oidEqual(m.subject_policy, &any_policy)) {
+                return error.InvalidPolicyMapping;
+            }
+        }
+    }
+}
+
 fn runChainChecks(
     alloc: std.mem.Allocator,
     certs: []Certificate,
@@ -2783,6 +2807,7 @@ fn runChainChecks(
     try validateEku(certs, server_name, eku_purpose);
     try validateBasicConstraintsAndKu(certs, now_unix, is_single_self_signed);
     try validateNameConstraints(certs, is_single_self_signed);
+    try validatePolicies(certs);
     try validateSignatureChain(alloc, certs, trust_store_override);
 }
 
