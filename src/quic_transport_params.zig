@@ -370,6 +370,7 @@ pub const PreferredAddress = struct {
 /// - `max_udp_payload_size` ≥ 1200
 /// - `ack_delay_exponent` ≤ 20
 /// - `max_ack_delay` < 16384
+/// - `initial_max_streams_bidi` and `initial_max_streams_uni` ≤ 2^60
 /// - `active_connection_id_limit` ≥ 2
 /// - `stateless_reset_token` must be exactly 16 bytes if present
 ///
@@ -380,6 +381,10 @@ pub const PreferredAddress = struct {
 /// - `preferred_address`
 /// - `retry_source_connection_id`
 pub const TransportParameters = struct {
+    /// More streams could not be numbered in a variable-length integer (RFC
+    /// 9000 §4.6).
+    const max_streams: u64 = 1 << 60;
+
     // RFC 9000 §18.2: Connection flow control and timeout parameters
     max_idle_timeout: ?u64 = null,
     max_udp_payload_size: ?u64 = null,
@@ -491,9 +496,11 @@ pub const TransportParameters = struct {
             try Writer.writeVarintParam(&list, allocator, @intFromEnum(ParameterId.initial_max_stream_data_uni), v);
         }
         if (self.initial_max_streams_bidi) |v| {
+            if (v > max_streams) return error.InvalidParameter;
             try Writer.writeVarintParam(&list, allocator, @intFromEnum(ParameterId.initial_max_streams_bidi), v);
         }
         if (self.initial_max_streams_uni) |v| {
+            if (v > max_streams) return error.InvalidParameter;
             try Writer.writeVarintParam(&list, allocator, @intFromEnum(ParameterId.initial_max_streams_uni), v);
         }
 
@@ -642,10 +649,14 @@ pub const TransportParameters = struct {
                 },
                 .initial_max_streams_bidi => {
                     const v = try decodeInteger(value);
+                    // RFC 9000 §18.2, §4.6: MUST be ≤ 2^60
+                    if (v > max_streams) return error.InvalidParameter;
                     params.initial_max_streams_bidi = v;
                 },
                 .initial_max_streams_uni => {
                     const v = try decodeInteger(value);
+                    // RFC 9000 §18.2, §4.6: MUST be ≤ 2^60
+                    if (v > max_streams) return error.InvalidParameter;
                     params.initial_max_streams_uni = v;
                 },
                 .ack_delay_exponent => {
