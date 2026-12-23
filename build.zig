@@ -1847,6 +1847,13 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "sig", .module = sig_mod },
+                    // For parser_replay.zig (SEC-083).
+                    .{ .name = "tls13", .module = tls13_mod },
+                    .{ .name = "tls13_full", .module = tls13_full_mod },
+                    .{ .name = "x509", .module = x509_mod },
+                    .{ .name = "ocsp", .module = ocsp_mod },
+                    .{ .name = "sct", .module = sct_mod },
+                    .{ .name = "test_certs", .module = test_certs_mod },
                 },
             }),
         });
