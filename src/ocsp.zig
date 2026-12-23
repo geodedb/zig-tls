@@ -520,7 +520,8 @@ fn parseSingleResponseTimes(
 }
 
 /// RFC 6960 §4.2.2.2: a delegated responder's certificate must be current,
-/// carry id-kp-OCSPSigning, and be signed by the issuer itself.
+/// carry id-kp-OCSPSigning, and be issued by the leaf's issuer itself: under
+/// its name and with its key.
 fn checkDelegatedResponder(
     allocator: std.mem.Allocator,
     responder: *const x509.Certificate,
@@ -531,6 +532,9 @@ fn checkDelegatedResponder(
     x509.checkValidity(now_unix, responder) catch return OcspError.ResponderCertInvalid;
     const eku = responder.eku orelse return OcspError.ResponderMissingEku;
     if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
+    // A CA key may be in use under several names; the certificate must be
+    // from this one.
+    if (!std.mem.eql(u8, responder.issuer_der, issuer.cert.subject_der)) return OcspError.ResponderSignatureInvalid;
     if (!x509.verifyCertificateSignedBy(responder, responder_der, issuer.cert, allocator)) return OcspError.ResponderSignatureInvalid;
 }
 
