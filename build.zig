@@ -1059,6 +1059,8 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "crl", .module = crl_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "x509", .module = x509_mod },
                 .{ .name = "asn1", .module = asn1_mod },
                 .{ .name = "sig", .module = sig_mod },
