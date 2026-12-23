@@ -352,3 +352,27 @@ test "key change (control): messages may arrive one byte at a time" {
     try testing.expect(client.handshakeComplete());
     try testing.expect(server.handshakeComplete());
 }
+
+// ---------------------------------------------------------------------------
+// Phase after the handshake (GAP-0140)
+// ---------------------------------------------------------------------------
+
+test "phase: a message received after the handshake moves it to post_handshake" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try runClient(arena, &client, .complete);
+    try testing.expectEqual(tls13.HandshakePhase.application_ready, client.phase);
+    const ticket = [_]u8{ 4, 0, 0, 14, 0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 0x55, 0, 0 };
+    try client.processCrypto(.Application, ticket[0..10]);
+    try testing.expectEqual(tls13.HandshakePhase.application_ready, client.phase);
+    try client.processCrypto(.Application, ticket[10..]);
+    try testing.expectEqual(tls13.HandshakePhase.post_handshake, client.phase);
+    // Still an ordinary open connection.
+    try testing.expect(client.handshakeComplete());
+    try client.processCrypto(.Application, &ticket);
+    try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Application, &.{ 20, 0, 0, 0 }));
+    try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Application));
+}
