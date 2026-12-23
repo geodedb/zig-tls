@@ -21,6 +21,7 @@ const testing = std.testing;
 const x509 = @import("x509");
 const tls13 = @import("tls13");
 const tls13_full = @import("tls13_full");
+const builder = @import("rfc5280/chain_builder.zig");
 
 const server_cert = @embedFile("test_certs/ed25519_cert.der");
 const server_key = @embedFile("test_certs/ed25519_key.der");
@@ -137,4 +138,31 @@ test "server chain: several configured anchors still verify a self-signed server
     if (comptime tls13.fips_enabled) return error.SkipZigTest;
     try testing.expect(try handshake(testing.allocator, .{ .mtls = false, .client_server_anchors = &.{ other_ca, server_cert } }));
     try testing.expect(!try handshake(testing.allocator, .{ .mtls = false, .client_server_anchors = &.{other_ca} }));
+}
+
+/// Anchors with the subject name of `client_ca`, as left by a CA renewal.
+fn expectAnyOrder(wrong: []const u8) !void {
+    try testing.expect(try handshake(testing.allocator, .{ .server_client_anchors = &.{ client_ca, wrong } }));
+    try testing.expect(try handshake(testing.allocator, .{ .server_client_anchors = &.{ wrong, client_ca } }));
+    try testing.expect(!try handshake(testing.allocator, .{ .server_client_anchors = &.{wrong} }));
+}
+
+test "client chain: anchors with the same name and another key" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ca = try x509.parseCert(a, client_ca);
+    try expectAnyOrder(try builder.cert(a, .{ .subject = ca.subject_der, .issuer = ca.subject_der, .key = 7, .signer = 7, .ca = true }));
+}
+
+test "client chain: anchors with the same name and key, one expired or cross-signed" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ca = try x509.parseCert(a, client_ca);
+    try expectAnyOrder(try builder.cert(a, .{ .subject = ca.subject_der, .issuer = ca.subject_der, .key = 7, .signer = 7, .ca = true, .spki = ca.spki, .not_after = "210101000000Z" }));
+    // Issued by a CA that is not configured, so its path cannot be completed.
+    try expectAnyOrder(try builder.cert(a, .{ .subject = ca.subject_der, .issuer = try builder.cn(a, "Older CA"), .key = 7, .signer = 8, .ca = true, .spki = ca.spki }));
 }
