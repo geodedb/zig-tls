@@ -665,6 +665,10 @@ pub const Certificate = struct {
     /// RFC 5280 §4.2.1.14 - inhibitAnyPolicy ::= SkipCerts (INTEGER)
     inhibit_any_policy: ?u32 = null,
 
+    /// Whether the certificate has the TLS feature extension (RFC 7633), which
+    /// `ocsp.mustStaple` reports. Its contents are not read.
+    tls_feature: bool = false,
+
     /// Validity period start (Unix timestamp seconds since 1970-01-01T00:00:00Z).
     /// RFC 5280 §4.1.2.5 - notBefore field
     not_before_unix: i64,
@@ -1412,6 +1416,7 @@ const ParsedExtensions = struct {
     crl_distribution_points: ?CrlDistributionPoints,
     authority_info_access: ?AuthorityInfoAccess,
     inhibit_any_policy: ?u32,
+    tls_feature: bool,
 };
 
 /// Parse the optional Extensions block ([3] EXPLICIT SEQUENCE OF Extension)
@@ -1448,6 +1453,7 @@ fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExte
         .crl_distribution_points = null,
         .authority_info_access = null,
         .inhibit_any_policy = null,
+        .tls_feature = false,
     };
 
     // The dup-detection gate guarantees these slots are written at most
@@ -1553,6 +1559,13 @@ fn parseKnownExtension(alloc: std.mem.Allocator, out: *ParsedExtensions, oid: []
         out.authority_info_access = try parseExtAuthorityInfoAccess(alloc, value);
         return true;
     }
+    // id-pe-tlsfeature (1.3.6.1.5.5.7.1.24). Only its presence is recorded, so it
+    // does not count as processed and a critical one is refused.
+    const oid_tls_feature = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
+    if (asn1.oidEqual(oid, &oid_tls_feature)) {
+        out.tls_feature = true;
+        return false;
+    }
     // id-ce: 2.5.29.x
     if (oid.len != 3 or oid[0] != 0x55 or oid[1] != 0x1d) return false;
     switch (oid[2]) {
@@ -1649,6 +1662,7 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
         .crl_distribution_points = ext.crl_distribution_points,
         .authority_info_access = ext.authority_info_access,
         .inhibit_any_policy = ext.inhibit_any_policy,
+        .tls_feature = ext.tls_feature,
         .not_before_unix = iv_info.not_before_unix,
         .not_after_unix = iv_info.not_after_unix,
         .spki = spki_bytes,
