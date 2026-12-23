@@ -371,13 +371,18 @@ var cipher = try ztls.record.AeadCipher.init(
 );
 defer cipher.wipe();
 
-// Seal (encrypt + authenticate)
-const ciphertext = try cipher.seal(allocator, seq_num, aad, plaintext);
+// Seal (encrypt + authenticate). The cipher does not count: never use a
+// sequence number twice with the same key.
+var send_seq: u64 = 0;
+const ciphertext = try cipher.seal(allocator, send_seq, aad, message);
 defer allocator.free(ciphertext);
+send_seq += 1;
 
-// Open (decrypt + verify)
-const plaintext = try cipher.open(allocator, seq_num, aad, ciphertext);
+// Open (decrypt + verify), here with a cipher for the peer's key and with the
+// number of records received so far.
+const plaintext = try peer_cipher.open(allocator, receive_seq, aad, received);
 defer allocator.free(plaintext);
+receive_seq += 1;
 ```
 
 `init` returns the cipher by value, so copies of the key can stay on the stack.
@@ -388,6 +393,10 @@ var cipher: ztls.record.AeadCipher = undefined;
 try cipher.initInPlace(.TLS_AES_128_GCM_SHA256, &key, &iv, null);
 defer cipher.wipe();
 ```
+
+After `wipe()`, and once the authentication failures exceed the integrity limit,
+seal and open fail with `error.AeadLimitExceeded`. `initInPlace` installs a new
+key.
 
 ### Nonce Derivation
 
@@ -400,11 +409,16 @@ try ztls.record.xorNonce(&nonce, &base_iv, sequence_number);
 
 RFC 8446 Section 5.5 limits to prevent key exhaustion. With `null`, `init`
 allows 2^24 encryptions for AES-GCM and 2^32 for ChaCha20-Poly1305, and 2^36
-authentication failures for both. To set your own:
+authentication failures for both.
+
+QUIC allows less: 2^23 packets with one AES-GCM key (RFC 9001 Section 6.6). A
+QUIC endpoint must therefore set its own limits. That section also limits the
+authentication failures of a connection across all its keys, to 2^52 for AES-GCM
+and 2^36 for ChaCha20-Poly1305; a cipher only knows its own.
 
 ```zig
 const limits = ztls.record.AeadUsageLimits{
-    .confidentiality = 1 << 23, // Max encryptions
+    .confidentiality = 1 << 23, // Max encryptions (QUIC with AES-GCM)
     .integrity = 1 << 36,       // Max auth failures
 };
 ```
@@ -722,8 +736,15 @@ pub const initial_salt_v2: [20]u8 = .{
 
 ```zig
 pub const max_plaintext_fragment = 16384;  // RFC 8446 Section 5.1
+pub const max_ciphertext_fragment = 16640; // RFC 8446 Section 5.2 (2^14 + 256)
 pub const max_inner_padding = 16384;       // RFC 8446 Section 5.4
 ```
+
+`encodePlaintext` and `decodePlaintext` apply the first limit, or the second to
+records of type `application_data`, which are always protected. Content, type
+byte and padding of `packInnerPlaintext` and `unpackInnerPlaintext` take at most
+2^14 + 1 bytes, and the type must be `alert`, `handshake` or `application_data`.
+`decodePlaintext` accepts any legacy version.
 
 ## Error Types
 

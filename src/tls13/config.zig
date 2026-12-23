@@ -464,7 +464,8 @@ pub const Config = struct {
     /// (verifying a client certificate when `request_client_cert` is set;
     /// SONNY-6457): the anchors that issued the presented chain are appended
     /// by subject/issuer match, so several unrelated anchors may be listed.
-    /// **Default:** null (fall back to the global trust store / self-signed path).
+    /// **Default:** null (fall back to the global trust store). An empty list
+    /// trusts nothing: every peer certificate is refused.
     trusted_ca_der: ?[]const []const u8 = null,
 
     /// SEC-077: Certificate-validation mode. Defaults to full validation.

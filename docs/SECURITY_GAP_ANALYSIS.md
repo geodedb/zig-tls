@@ -63,6 +63,10 @@ SEC-093/094/095/096/097 → **SEC-098/099/100/101/102**. The cross-ref rows use
 | SEC-107 | Low | `src/x509.zig` | An IPv4-mapped IPv6 address escaped IPv4 name constraints. CWE-295. | **Closed** 2026-12-23 |
 | SEC-108 | Low | `src/asn1.zig` | Unused bits of a BIT STRING counted as granted key usages. X.690 §11.2.1. CWE-1286. | **Closed** 2026-12-23 |
 | SEC-109 | Low | `src/x509.zig` (`setTrustStore`) | The trust store callback sees only a key, so SEC-105 applies if it trusts the key of a constrained root or a sub-CA. | **Acceptable Risk** 2026-12-23 — the callback is for keys of unconstrained roots, which have no limits to escape; `Config.trusted_ca_der` covers everything else. Documented at `setTrustStore`. |
+| SEC-110 | Medium | `src/sig.zig`, `src/x509_pss.zig` | The standard build verified signatures by 1024-bit RSA keys on certificates, CRLs, OCSP responses and SCTs, and in CertificateVerify. NIST SP 800-131A. CWE-326. | **Closed** 2026-12-23 — 2048 to 4096 bits on every RSA path in both builds. |
+| SEC-111 | Low | `src/tls13/context.zig`, `src/tls13/context/cert_handlers.zig` | An empty `Config.trusted_ca_der` meant the process-wide trust store, for servers and mTLS clients. CWE-636. | **Closed** 2026-12-23 — it trusts nothing. |
+| SEC-112 | Low | `src/record/aead.zig` | A wiped `AeadCipher` sealed and opened with an all-zero key, and one past its integrity limit went on working. The documentation said that `seal()` counts sequence numbers. RFC 8446 §5.5, RFC 9001 §6.6. CWE-324. | **Closed** 2026-12-23 — both fail with `AeadLimitExceeded`. |
+| SEC-113 | Low | `src/record/plaintext.zig` | The record helpers accepted oversized records and protected `change_cipher_spec` and heartbeat records, and refused 2^14 bytes of content and unknown legacy versions. The library does not use them itself. RFC 8446 §5. CWE-20. | **Closed** 2026-12-23 |
 
 ### SEC-079 / SEC-080 bundled rollups
 
@@ -289,10 +293,10 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 |-----------|------|--------|----------|-----------------|-------|
 | Critical  | 0    | 0      | 0        | 0               | 0     |
 | High      | 0    | 13     | 0        | 0               | 13    |
-| Medium    | 0    | 27     | 0        | 0               | 27    |
-| Low       | 1    | 34     | 4        | 1               | 40    |
+| Medium    | 0    | 28     | 0        | 0               | 28    |
+| Low       | 1    | 37     | 4        | 1               | 43    |
 | Info      | 0    | 5      | 2        | 3               | 10    |
-| **Total** | **1** | **79** | **6**   | **4**           | **90** |
+| **Total** | **1** | **83** | **6**   | **4**           | **94** |
 
 *Counts reflect Cycle 8 / Phase 22 follow-up sweep (2026-04-27):* **+5 SEC issues filed** (SEC-098 Medium, SEC-099 Medium [confidential, PoC-confirmed], SEC-100 Low, SEC-101 Low, SEC-102 Info → GitLab #334, #340, #345, #347, #349); **+2 cross-ref pointer rows** (SEC-103 → GAP-0143 Low, SEC-104 → GAP-0144 Medium; canonical = GAP-* per SEC-082/GAP-0135 precedent — counted as Open but no separate GitLab issue). Phase 22 prior: +2 Closed in same cycle (SEC-088, SEC-092). Cycle 7 / Phase 20 prior: +1 Closed (SEC-065 / SEC-085 — Config.persistent_anti_replay_store wired into 0-RTT accept path with fail-closed semantics). Cycle 6 / Phase 19 prior: +8 Closed (SEC-066, SEC-067, SEC-068, SEC-069, SEC-070, SEC-071, SEC-072, SEC-073).
 
