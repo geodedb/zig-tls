@@ -97,6 +97,8 @@ the exact conditions.
 | ECDSA P-384 | no | yes |
 | RSA-PSS | no | yes |
 
+ECDSA keys may be PKCS#8 or SEC1 (ECPrivateKey, RFC 5915), as DER.
+
 The certificate decides. With one whose key the build cannot sign with (another
 key type, such as ML-DSA, or P-384 and RSA in the default build), a client sends an
 empty `Certificate`, and a server fails with `HandshakeError.NoSignatureScheme`

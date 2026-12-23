@@ -752,9 +752,16 @@ pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []co
                 break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ed25519, &seed);
             },
             // ECDSA/RSA private keys are the DER PKCS#8 blob; ML-DSA is the
-            // FIPS provider raw private-key encoding.
-            .ecdsa_secp256r1_sha256 => try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p256, privkey_der),
-            .ecdsa_secp384r1_sha384 => try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p384, privkey_der),
+            // FIPS provider raw private-key encoding. The provider is less
+            // strict about ECDSA keys than the default build.
+            .ecdsa_secp256r1_sha256 => blk: {
+                _ = try ecPrivateScalar(curve_p256, privkey_der);
+                break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p256, privkey_der);
+            },
+            .ecdsa_secp384r1_sha384 => blk: {
+                _ = try ecPrivateScalar(curve_p384, privkey_der);
+                break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p384, privkey_der);
+            },
             .rsa_pss_sha256 => try cb.Sig.KeyPair.fromPrivateBytes(.rsa_pss, privkey_der),
             .ml_dsa_44 => try cb.Sig.KeyPair.fromPrivateBytes(.ml_dsa_44, privkey_der),
             .ml_dsa_65 => try cb.Sig.KeyPair.fromPrivateBytes(.ml_dsa_65, privkey_der),
@@ -933,29 +940,9 @@ fn signEcdsaP256Sha256(
     transcript_hash: []const u8,
     alloc: std.mem.Allocator,
 ) anyerror![]u8 {
-    // Preferred: parse PKCS#8 -> ECPrivateKey -> scalar. Fallback to legacy pattern scan.
     var sk: [32]u8 = undefined;
     defer secureZero(u8, &sk);
-    traceSig("[SIG] Starting ECDSA P-256 signature, privkey_der len={d}\n", .{privkey_der.len});
-    if (parsePkcs8EcdsaP256PrivateKey(privkey_der, &sk)) |ok| {
-        _ = ok; // already written into sk
-        traceSigBytes("[SIG] Successfully parsed PKCS#8, scalar: ", &sk);
-    } else |err| switch (err) {
-        error.BadKey, error.Unsupported, error.Parse => {
-            // Legacy heuristic fallback (scan for 0x04 0x20 <32-bytes>) used by early tests.
-            if (privkey_der.len < 34) return error.BadKey;
-            var idx: ?usize = null;
-            var i: usize = 0;
-            while (i + 34 <= privkey_der.len) : (i += 1) {
-                if (privkey_der[i] == 0x04 and privkey_der[i + 1] == 0x20) {
-                    idx = i + 2;
-                    break;
-                }
-            }
-            const off = idx orelse return error.BadKey;
-            @memcpy(sk[0..], privkey_der[off .. off + 32]);
-        },
-    }
+    @memcpy(&sk, try ecPrivateScalar(curve_p256, privkey_der));
     const Ecdsa = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, Sha256); // fips-exempt: consumer-owned escape hatch — non-fips ECDSA P-256 (fips path uses cb.Sig)
     // Build signing context content
     var ts_buf: [512]u8 = undefined;
@@ -1205,109 +1192,47 @@ fn parsePkcs8Ed25519PrivateKey(der: []const u8) ![32]u8 {
     return result;
 }
 
-fn parsePkcs8EcdsaP256PrivateKey(der: []const u8, out: *[32]u8) !void {
-    if (der.len < 16) return error.Parse;
-    var i: usize = 0;
-    const T = struct {
-        fn need(n: usize, total: usize) !void {
-            if (n > total) return error.Parse;
-        }
-        fn readLen(data: []const u8, idx: *usize) !usize {
-            var pos = idx.*;
-            if (pos >= data.len) return error.Parse;
-            const b = data[pos];
-            pos += 1;
-            if ((b & 0x80) == 0) {
-                idx.* = pos;
-                return b;
-            } // short form
-            const nbytes = b & 0x7f;
-            if (nbytes == 0 or nbytes > 2) return error.Parse; // limit length size
-            if (pos + nbytes > data.len) return error.Parse;
-            var l: usize = 0;
-            var j: usize = 0;
-            while (j < nbytes) : (j += 1) {
-                l = (l << 8) | data[pos + j];
-            }
-            pos += nbytes;
-            idx.* = pos;
-            return l;
-        }
-    };
+const EcCurve = struct { oid: []const u8, scalar_len: usize };
+const curve_p256 = EcCurve{ .oid = "\x2a\x86\x48\xce\x3d\x03\x01\x07", .scalar_len = 32 };
+const curve_p384 = EcCurve{ .oid = "\x2b\x81\x04\x00\x22", .scalar_len = 48 };
 
-    // PrivateKeyInfo ::= SEQUENCE
-    if (der[i] != 0x30) return error.Parse;
-    i += 1;
-    const seq_len = try T.readLen(der, &i);
-    if (i + seq_len != der.len) return error.Parse;
+/// The private scalar of an ECDSA key on `curve`, a slice of `der`. Accepts a
+/// PrivateKeyInfo (PKCS#8, RFC 5208 and RFC 5958) and a bare ECPrivateKey (SEC1,
+/// RFC 5915), as `openssl ecparam -genkey` writes it. Anything else is an error:
+/// bytes that only look like a key must not sign.
+fn ecPrivateScalar(curve: EcCurve, der: []const u8) ![]const u8 {
+    var info = try onlySequence(der);
+    const version = try info.readInteger();
+    const second = try info.readTLV();
+    if (second.tag == 0x04) return ecPrivateKeyScalar(curve, der);
+    if (second.tag != 0x30 or version > 1) return error.BadKey;
+    var algorithm = asn1.Decoder.init(second.val);
+    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2a\x86\x48\xce\x3d\x02\x01")) return error.UnexpectedAlgorithm; // id-ecPublicKey
+    if (!std.mem.eql(u8, try algorithm.readOID(), curve.oid)) return error.UnexpectedAlgorithm;
+    if (algorithm.off != algorithm.buf.len) return error.BadKey;
+    return ecPrivateKeyScalar(curve, try info.readOctetString());
+}
 
-    // version INTEGER (expect 0)
-    if (der[i] != 0x02) return error.Parse;
-    i += 1;
-    const ver_len = try T.readLen(der, &i);
-    if (ver_len != 1 or i + ver_len > der.len) return error.Parse;
-    if (der[i] != 0x00) return error.BadKey; // version must be 0
-    i += ver_len;
+/// `ecPrivateScalar` of an ECPrivateKey. The curve in it is optional.
+fn ecPrivateKeyScalar(curve: EcCurve, der: []const u8) ![]const u8 {
+    var key = try onlySequence(der);
+    if (try key.readInteger() != 1) return error.BadKey;
+    const scalar = try key.readOctetString();
+    if (scalar.len != curve.scalar_len) return error.BadKey;
+    if (key.off < key.buf.len and key.buf[key.off] == 0xa0) { // [0] parameters
+        const parameters = try key.readTLV();
+        var named_curve = asn1.Decoder.init(parameters.val);
+        if (!std.mem.eql(u8, try named_curve.readOID(), curve.oid)) return error.UnexpectedAlgorithm;
+    }
+    return scalar;
+}
 
-    // algorithm AlgorithmIdentifier = SEQUENCE
-    if (der[i] != 0x30) return error.Parse;
-    i += 1;
-    const alg_len = try T.readLen(der, &i);
-    if (i + alg_len > der.len) return error.Parse;
-    const alg_end = i + alg_len;
-    // OID ecPublicKey
-    if (i >= alg_end or der[i] != 0x06) return error.Parse;
-    i += 1;
-    const oid1_len = try T.readLen(der, &i);
-    if (i + oid1_len > alg_end) return error.Parse;
-    const oid_ec = der[i .. i + oid1_len];
-    i += oid1_len;
-    // parameters OID namedCurve
-    if (i >= alg_end or der[i] != 0x06) return error.Parse;
-    i += 1;
-    const oid2_len = try T.readLen(der, &i);
-    if (i + oid2_len > alg_end) return error.Parse;
-    const oid_curve = der[i .. i + oid2_len];
-    i += oid2_len;
-    if (i != alg_end) return error.Parse;
-    // id-ecPublicKey 1.2.840.10045.2.1  -> DER: 06 07 2A 86 48 CE 3D 02 01
-    const ec_pub_const = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
-    if (!asn1.oidEqual(oid_ec, &ec_pub_const)) return error.BadKey;
-    // prime256v1 / secp256r1 1.2.840.10045.3.1.7 -> 06 08 2A 86 48 CE 3D 03 01 07
-    const p256_const = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
-    if (!asn1.oidEqual(oid_curve, &p256_const)) return error.Unsupported; // not P-256
-
-    // privateKey OCTET STRING containing ECPrivateKey structure
-    if (der[i] != 0x04) return error.Parse;
-    i += 1;
-    const pk_oct_len = try T.readLen(der, &i);
-    if (i + pk_oct_len > der.len) return error.Parse;
-    const pk_oct = der[i .. i + pk_oct_len];
-    i += pk_oct_len;
-    // ignore optional attributes / publicKey
-
-    // Parse ECPrivateKey inside pk_oct
-    var j: usize = 0;
-    if (pk_oct.len < 4) return error.Parse;
-    if (pk_oct[j] != 0x30) return error.Parse;
-    j += 1;
-    const ec_seq_len = try T.readLen(pk_oct, &j);
-    if (j + ec_seq_len != pk_oct.len) return error.Parse;
-    // version INTEGER (expect 1)
-    if (pk_oct[j] != 0x02) return error.Parse;
-    j += 1;
-    const ec_ver_len = try T.readLen(pk_oct, &j);
-    if (ec_ver_len != 1 or j + ec_ver_len > pk_oct.len) return error.Parse;
-    if (pk_oct[j] != 0x01) return error.BadKey; // expect 1
-    j += ec_ver_len;
-    // privateKey OCTET STRING (expect 32 bytes)
-    if (pk_oct[j] != 0x04) return error.Parse;
-    j += 1;
-    const sk_len = try T.readLen(pk_oct, &j);
-    if (sk_len != 32 or j + sk_len > pk_oct.len) return error.BadKey;
-    @memcpy(out[0..], pk_oct[j .. j + sk_len]);
-    // success
-    return;
+/// The content of the SEQUENCE that `der` consists of.
+fn onlySequence(der: []const u8) !asn1.Decoder {
+    var d = asn1.Decoder.init(der);
+    const content = try d.readSequence();
+    if (d.off != der.len) return error.BadKey;
+    return asn1.Decoder.init(content);
 }
 
 // ---- FIPS dual-mode CertificateVerify tests (Task 4) -------------------------
@@ -1684,4 +1609,22 @@ test "ECDSA P-256: a private key cut short is refused" {
     for ([_][]const u8{ P256Fixture.pkcs8_curve, P256Fixture.sec1_curve }) |der| {
         for (0..der.len) |len| try expectNoP256Key(der[0..len]);
     }
+}
+
+test "ECDSA P-384: a P-384 private key signs, a P-256 key does not" {
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+    const scalar = [_]u8{0x11} ** 47 ++ [_]u8{0x22};
+    const algorithm = "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01" ++ P256Fixture.p384_oid;
+    const der = "\x30\x4e\x02\x01\x00" ++ algorithm ++ "\x04\x37\x30\x35\x02\x01\x01\x04\x30" ++ scalar;
+    const pair = try Ecdsa.KeyPair.fromSecretKey(try Ecdsa.SecretKey.fromBytes(scalar));
+    const spki = ("\x30\x76" ++ algorithm ++ "\x03\x62\x00").* ++ pair.public_key.toUncompressedSec1();
+
+    try std.testing.expectEqualSlices(u8, &scalar, try ecPrivateScalar(curve_p384, der));
+    try std.testing.expectError(error.UnexpectedAlgorithm, ecPrivateScalar(curve_p384, P256Fixture.pkcs8));
+    if (!cb.fips_enabled) return; // no P-384 signer
+    const context = "TLS 1.3, client CertificateVerify";
+    const signature = try signCertificateVerify(.ecdsa_secp384r1_sha384, der, context, &([_]u8{0xab} ** 32), std.testing.allocator);
+    defer std.testing.allocator.free(signature);
+    try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp384r1_sha384, &spki, signature, context, &([_]u8{0xab} ** 32), std.testing.allocator));
+    try std.testing.expectError(error.UnexpectedAlgorithm, signCertificateVerify(.ecdsa_secp384r1_sha384, P256Fixture.pkcs8, context, &([_]u8{0xab} ** 32), std.testing.allocator));
 }
