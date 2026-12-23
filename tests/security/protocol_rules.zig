@@ -173,3 +173,47 @@ test "alert (control): with Handshake keys the alert goes out at Handshake" {
     try testing.expectError(error.UnexpectedMessage, runClient(arena, &client, .no_encrypted_extensions));
     try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Handshake));
 }
+
+// ---------------------------------------------------------------------------
+// KeyUpdate (RFC 8446 §4.6.3; RFC 9001 §6)
+// ---------------------------------------------------------------------------
+
+/// Updates our keys again from the callback that announces an update.
+const NestedUpdate = struct {
+    var armed = false;
+    var announced: [2]tls13.Secret = undefined;
+    var count: usize = 0;
+    var queued_at_first: usize = 0;
+
+    fn onSecret(ctx: *Context, level: Level, secret: []const u8) anyerror!void {
+        if (!armed or level != .Application) return;
+        announced[count] = tls13.Secret.fromSlice(.sha256, secret);
+        count += 1;
+        if (count != 1) return;
+        queued_at_first = ctx.streams.buffers[@intFromEnum(Level.Application)].outbound.items.len;
+        try ctx.sendKeyUpdate(false);
+    }
+};
+
+test "key update: updating again from on_secret_available sends both messages in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = clientConfig();
+    config.transport_mode = .tls;
+    NestedUpdate.armed = false;
+    NestedUpdate.count = 0;
+    var client = try Context.init(config, .{ .on_secret_available = NestedUpdate.onSecret });
+    defer client.deinit();
+    try runClient(arena, &client, .complete);
+    NestedUpdate.armed = true;
+    try client.sendKeyUpdate(true);
+    // The outer message asked for an update and was sent first.
+    try testing.expectEqualSlices(u8, &.{ 24, 0, 0, 1, 1, 24, 0, 0, 1, 0 }, try poll(arena, &client, .Application));
+    // A KeyUpdate is protected with the key it retires, so it must be there to
+    // send before the new key is announced.
+    try testing.expectEqual(@as(usize, 5), NestedUpdate.queued_at_first);
+    const slot = client.secrets.slot(.Application, .send);
+    try testing.expectEqualSlices(u8, NestedUpdate.announced[1].slice(), slot.value.slice());
+    try testing.expect(!std.mem.eql(u8, NestedUpdate.announced[0].slice(), slot.value.slice()));
+}
