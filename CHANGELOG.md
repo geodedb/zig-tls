@@ -153,6 +153,10 @@ Each of these can refuse a peer that was accepted before:
   signed with the 32 bytes after the first `04 20` it found when it could not
   parse a P-256 key, for example with the seed of an Ed25519 key. The peer
   refused that signature.
+- Ed25519 private keys may be PKCS#8 version 1, which also carries the public
+  key (RFC 5958). Bytes after the key are refused.
+- An OCSP response with a truncated `nextUpdate`, `certs` or hash algorithm is
+  refused as `MalformedResponse`. The field was taken for a missing one.
 - `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
