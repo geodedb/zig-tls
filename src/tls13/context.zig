@@ -1581,7 +1581,9 @@ pub const Context = struct {
     }
 
     /// Returns the scheme this endpoint signs its CertificateVerify with, once
-    /// selected. Null without a certificate of its own.
+    /// selected. Null if it signs nothing: a server that resumes with a PSK, and
+    /// a client that was not asked for a certificate or has none the server
+    /// accepts.
     pub fn negotiatedSignatureScheme(self: *const Context) ?tls13_full.SignatureScheme {
         return self.negotiated_signature;
     }
@@ -2379,46 +2381,10 @@ pub const Context = struct {
         // PERF-004: Lock transcript to the negotiated hash for the server path.
         self.transcripts.handshake.lockHash(self.hash_kind);
 
-        // QUAL-317: signature-scheme selection is now a pure helper. The
-        // shell (Context) owns the mutation of `self.negotiated_signature`.
-        // Preserve original semantics exactly: reset to null on entry,
-        // require a non-empty server list and a non-null peer list, then
-        // assign on successful overlap.
-        //
-        // QUIC-INTEROP-HRR (2026-04-27): tag each NoSignatureScheme
-        // sub-path so interop logs name the actual cause.
-        if (self.config.supported_signature_schemes.len == 0) {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
-                    "Config.supported_signature_schemes is empty (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        }
-        const peer_sig_schemes = ch_view.signature_algorithms orelse {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (peer_list_missing): " ++
-                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        // Refuse a client we could not sign for before answering it, unless a PSK
+        // may make a signature unnecessary.
         self.negotiated_signature = null;
-        self.negotiated_signature = cipher_negotiation.chooseSignatureScheme(
-            peer_sig_schemes,
-            self.config.supported_signature_schemes,
-        ) orelse {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
-                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
-                .{
-                    peer_sig_schemes.len,
-                    self.config.supported_signature_schemes.len,
-                    self.hrr_sent,
-                },
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        if (ch_view.pre_shared_key == null) _ = try self.sharedSchemes(ch_view);
 
         if (ch_view.key_share.group != active_group) {
             if (self.hrr_sent) return HandshakeError.UnsupportedKeyShareGroup;
@@ -2510,6 +2476,7 @@ pub const Context = struct {
         const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         // Only a server that authenticates with its certificate has to sign.
         if (psk_selection == null) {
+            const peer_sig_schemes = try self.sharedSchemes(ch_view);
             self.negotiated_signature = try self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
                 logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): this build has no scheme that the client accepts for the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
@@ -2528,6 +2495,40 @@ pub const Context = struct {
             .ch_view = ch_view,
             .session_id_opt = session_id_opt,
         };
+    }
+
+    /// The client's signature_algorithms, for a server that has to sign: an
+    /// error if the client sent none (RFC 8446 §4.2.3, §9.2) or none of ours.
+    ///
+    /// QUIC-INTEROP-HRR (2026-04-27): each path is tagged so interop logs name
+    /// the actual cause.
+    fn sharedSchemes(self: *const Context, ch_view: ClientHelloView) HandshakeError![]const tls13_full.SignatureScheme {
+        const ours = self.config.supported_signature_schemes;
+        if (ours.len == 0) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
+                    "Config.supported_signature_schemes is empty (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        const theirs = ch_view.signature_algorithms orelse {
+            logger.debug(
+                "[TLS-HRR] negotiate MissingSignatureAlgorithms (peer_list_missing): " ++
+                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.MissingSignatureAlgorithms;
+        };
+        if (cipher_negotiation.chooseSignatureScheme(theirs, ours) == null) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
+                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
+                .{ theirs.len, ours.len, self.hrr_sent },
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        return theirs;
     }
 
     /// QUAL-095 step 2 / QUAL-317: thin adapter around
