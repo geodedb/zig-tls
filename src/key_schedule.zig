@@ -57,7 +57,7 @@ pub const H = struct {
     pub fn hash(data: []const u8, out: []u8, options: anytype) void {
         _ = options;
         var digest: [SHA256_DIGEST_LEN]u8 = undefined;
-        _ = cb.Hash.digest(.sha256, data, &digest) catch unreachable;
+        _ = cb.Hash.digest(.sha256, data, &digest) catch backendPanic("hash");
         std.debug.assert(out.len >= digest.len);
         @memcpy(out[0..digest.len], &digest);
     }
@@ -122,6 +122,14 @@ pub fn digestLength(hash: Hash) usize {
 
 const cb = @import("crypto_backend");
 
+/// Stop the process when a derivation fails in a function whose signature
+/// cannot carry an error (changing it would break the public API). The backend
+/// can fail at run time (allocation, provider state), and `unreachable` would
+/// then continue with undefined keys in ReleaseFast.
+fn backendPanic(comptime operation: []const u8) noreturn {
+    @panic("TLS key schedule: " ++ operation ++ " failed");
+}
+
 /// Map the key-schedule's two-variant Hash to the seam's policy.Hash.
 fn policyHash(hash: Hash) cb.policy.Hash {
     return switch (hash) {
@@ -182,7 +190,7 @@ pub fn extractHash(hash: Hash, salt: ?[]const u8, ikm: []const u8) Secret {
     out.len = @intCast(digestLength(hash));
     const zeros = [_]u8{0} ** max_digest_length;
     const eff_salt = if (actual_salt.len == 0) zeros[0..digestLength(hash)] else actual_salt;
-    _ = cb.Mac.hmac(policyHash(hash), eff_salt, ikm, out.sliceMut()) catch unreachable;
+    _ = cb.Mac.hmac(policyHash(hash), eff_salt, ikm, out.sliceMut()) catch backendPanic("HMAC");
     return out;
 }
 
@@ -206,6 +214,8 @@ pub fn extractHash(hash: Hash, salt: ?[]const u8, ikm: []const u8) Secret {
 /// ## Errors
 /// `error.LabelTooLong` / `error.ContextTooLong` past those limits (never
 /// truncated). Not reachable for any in-tree caller with a fixed label.
+/// `error.OpensslFailure` when the backend fails or `out` exceeds the HKDF
+/// limit; `out` must not be used then.
 ///
 /// ## RFC Reference
 /// - RFC 8446 §7.1 - HKDF-Expand-Label definition
@@ -226,7 +236,7 @@ pub fn expandLabelHash(hash: Hash, prk: *const Secret, label: []const u8, contex
     // expand-only Kdf.hkdfExpand in BOTH modes. Under -Dfips=false the std_shim
     // performs the identical HKDF-Expand (HkdfShaXXX.expand) over the same PRK
     // and `info`, so the derived bytes are byte-for-byte unchanged.
-    cb.Kdf.hkdfExpand(policyHash(hash), prk_slice, info, out) catch unreachable;
+    try cb.Kdf.hkdfExpand(policyHash(hash), prk_slice, info, out);
 }
 
 /// Run TLS 1.3 Derive-Secret over a base secret and return a new `Secret`.
@@ -255,10 +265,9 @@ pub fn expandLabelHash(hash: Hash, prk: *const Secret, label: []const u8, contex
 pub fn deriveSecretHash(hash: Hash, secret: *const Secret, label: []const u8, context: []const u8) Secret {
     var derived = Secret.empty();
     derived.len = @intCast(digestLength(hash));
-    // SAFETY: callers pass a label of at most 249 bytes and a context of at
-    // most 255 (RFC 8446 §7.1); expandLabelHash's buffer holds any such
-    // HkdfLabel, so it cannot fail.
-    expandLabelHash(hash, secret, label, context, derived.sliceMut()) catch unreachable;
+    // Fails only if the backend does, or for a label over 249 or a context
+    // over 255 bytes (RFC 8446 §7.1), which callers must not pass.
+    expandLabelHash(hash, secret, label, context, derived.sliceMut()) catch backendPanic("HKDF-Expand-Label");
     return derived;
 }
 
@@ -283,7 +292,7 @@ pub fn hmacHash(hash: Hash, key: []const u8, data: []const u8) Secret {
     // behavior-preserving under -Dfips=false.
     var out = Secret.empty();
     out.len = @intCast(digestLength(hash));
-    _ = cb.Mac.hmac(policyHash(hash), key, data, out.sliceMut()) catch unreachable;
+    _ = cb.Mac.hmac(policyHash(hash), key, data, out.sliceMut()) catch backendPanic("HMAC");
     return out;
 }
 
@@ -312,9 +321,8 @@ pub fn hmacHash(hash: Hash, key: []const u8, data: []const u8) Secret {
 pub fn updateTrafficSecretHash(hash: Hash, current_secret: *const Secret) Secret {
     var next = Secret.empty();
     next.len = @intCast(digestLength(hash));
-    // SAFETY: label "traffic upd" (17 bytes with "tls13 " prefix) and empty context fit within
-    // the 256-byte fixed buffer; output size matches digest length. Allocation cannot fail.
-    expandLabelHash(hash, current_secret, "traffic upd", &[_]u8{}, next.sliceMut()) catch unreachable;
+    // The label, context and output length are always valid; only the backend can fail.
+    expandLabelHash(hash, current_secret, "traffic upd", &[_]u8{}, next.sliceMut()) catch backendPanic("HKDF-Expand-Label");
     return next;
 }
 
@@ -347,18 +355,15 @@ pub fn deriveKeyIvHpHash(hash: Hash, secret: *const Secret, v2: bool) KeyMateria
     var iv: [12]u8 = undefined;
     var hp: [16]u8 = undefined;
 
-    // SAFETY: all QUIC labels ("quic key", "quic iv", "quic hp" and their v2 variants) are
-    // short strings (max 16 bytes with "tls13 " prefix) with empty context. The HkdfLabel
-    // encoding fits well within the 256-byte fixed buffer. Output sizes (16, 12, 16) are
-    // within HKDF-Expand limits. Allocation cannot fail.
+    // The labels, context and output lengths are always valid; only the backend can fail.
     if (v2) {
-        expandLabelHash(hash, secret, "quicv2 key", &[_]u8{}, key[0..]) catch unreachable;
-        expandLabelHash(hash, secret, "quicv2 iv", &[_]u8{}, iv[0..]) catch unreachable;
-        expandLabelHash(hash, secret, "quicv2 hp", &[_]u8{}, hp[0..]) catch unreachable;
+        expandLabelHash(hash, secret, "quicv2 key", &[_]u8{}, key[0..]) catch backendPanic("HKDF-Expand-Label");
+        expandLabelHash(hash, secret, "quicv2 iv", &[_]u8{}, iv[0..]) catch backendPanic("HKDF-Expand-Label");
+        expandLabelHash(hash, secret, "quicv2 hp", &[_]u8{}, hp[0..]) catch backendPanic("HKDF-Expand-Label");
     } else {
-        expandLabelHash(hash, secret, "quic key", &[_]u8{}, key[0..]) catch unreachable;
-        expandLabelHash(hash, secret, "quic iv", &[_]u8{}, iv[0..]) catch unreachable;
-        expandLabelHash(hash, secret, "quic hp", &[_]u8{}, hp[0..]) catch unreachable;
+        expandLabelHash(hash, secret, "quic key", &[_]u8{}, key[0..]) catch backendPanic("HKDF-Expand-Label");
+        expandLabelHash(hash, secret, "quic iv", &[_]u8{}, iv[0..]) catch backendPanic("HKDF-Expand-Label");
+        expandLabelHash(hash, secret, "quic hp", &[_]u8{}, hp[0..]) catch backendPanic("HKDF-Expand-Label");
     }
 
     return .{ .key = key, .iv = iv, .hp = hp };
@@ -382,12 +387,12 @@ pub fn hashBytes(hash: Hash, data: []const u8) Secret {
     return switch (hash) {
         .sha256 => blk: {
             var out: [SHA256_DIGEST_LEN]u8 = undefined;
-            _ = cb.Hash.digest(.sha256, data, &out) catch unreachable;
+            _ = cb.Hash.digest(.sha256, data, &out) catch backendPanic("hash");
             break :blk secretFromSlice(hash, &out);
         },
         .sha384 => blk: {
             var out: [SHA384_DIGEST_LEN]u8 = undefined;
-            _ = cb.Hash.digest(.sha384, data, &out) catch unreachable;
+            _ = cb.Hash.digest(.sha384, data, &out) catch backendPanic("hash");
             break :blk secretFromSlice(hash, &out);
         },
     };
@@ -419,9 +424,8 @@ pub fn hashBytes(hash: Hash, data: []const u8) Secret {
 pub fn deriveFinishedVerifyDataHash(hash: Hash, traffic_secret: *const Secret, transcript_hash: *const Secret) Secret {
     var finished_key = Secret.empty();
     finished_key.len = @intCast(digestLength(hash));
-    // SAFETY: label "finished" (14 bytes with "tls13 " prefix) and empty context fit within
-    // the 256-byte fixed buffer; output size matches digest length. Allocation cannot fail.
-    expandLabelHash(hash, traffic_secret, "finished", &[_]u8{}, finished_key.sliceMut()) catch unreachable;
+    // The label, context and output length are always valid; only the backend can fail.
+    expandLabelHash(hash, traffic_secret, "finished", &[_]u8{}, finished_key.sliceMut()) catch backendPanic("HKDF-Expand-Label");
     return hmacHash(hash, finished_key.slice(), transcript_hash.slice());
 }
 
@@ -706,13 +710,11 @@ pub fn deriveInitialSecret(version_v2: bool, dcid: []const u8) [SHA256_DIGEST_LE
 pub fn deriveClientServerInitial(initial_secret: [SHA256_DIGEST_LEN]u8) struct { client: [SHA256_DIGEST_LEN]u8, server: [SHA256_DIGEST_LEN]u8 } {
     var client: [SHA256_DIGEST_LEN]u8 = undefined;
     var server: [SHA256_DIGEST_LEN]u8 = undefined;
-    // SAFETY: initial_secret is [SHA256_DIGEST_LEN]u8 (32 bytes), so expandLabel will match
-    // sha256 and not return InvalidSecretLength. Labels "client in" and "server in" (15 bytes
-    // with "tls13 " prefix) with empty context fit within the 256-byte fixed buffer.
+    // The secret length, labels and output lengths are always valid; only the backend can fail.
     // RFC 9001 §5.2 - Derive client initial secret with "client in" label
-    expandLabel(initial_secret[0..], "client in", &[_]u8{}, &client) catch unreachable;
+    expandLabel(initial_secret[0..], "client in", &[_]u8{}, &client) catch backendPanic("HKDF-Expand-Label");
     // RFC 9001 §5.2 - Derive server initial secret with "server in" label
-    expandLabel(initial_secret[0..], "server in", &[_]u8{}, &server) catch unreachable;
+    expandLabel(initial_secret[0..], "server in", &[_]u8{}, &server) catch backendPanic("HKDF-Expand-Label");
     return .{ .client = client, .server = server };
 }
 

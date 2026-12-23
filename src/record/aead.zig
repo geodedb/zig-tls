@@ -57,7 +57,10 @@ const Aes128Gcm = crypto.aead.aes_gcm.Aes128Gcm;
 const Aes256Gcm = crypto.aead.aes_gcm.Aes256Gcm;
 const ChaCha20Poly1305 = crypto.aead.chacha_poly.ChaCha20Poly1305;
 
-pub const RecordError = plaintext_mod.RecordError;
+/// Record errors plus a failure of the crypto backend itself. Only the FIPS
+/// backend can report `CryptoBackendFailure`. It says nothing about the peer's
+/// data, so treat it as an internal error and close the connection.
+pub const RecordError = plaintext_mod.RecordError || error{CryptoBackendFailure};
 
 /// TLS 1.3 AEAD cipher suites supported by this implementation.
 ///
@@ -259,6 +262,7 @@ pub const AeadCipher = struct {
     /// ## Errors
     /// - `AeadLimitExceeded`: Confidentiality limit reached, key update required
     /// - `BufferTooSmall`: Output buffer is smaller than plaintext.len + tag_len
+    /// - `CryptoBackendFailure`: The FIPS provider failed; `out` must not be sent
     ///
     /// ## RFC References
     /// - RFC 8446 §5.2 - AEAD-Encrypt(write_key, nonce, additional_data, plaintext)
@@ -303,7 +307,7 @@ pub const AeadCipher = struct {
             .aes128 => |key| {
                 if (comptime cb.fips_enabled) {
                     var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
-                    cb.Aead.seal(.aes_128_gcm, &key, nonce_full[0..Aes128Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch unreachable;
+                    cb.Aead.seal(.aes_128_gcm, &key, nonce_full[0..Aes128Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch return RecordError.CryptoBackendFailure;
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 } else {
                     var nonce_arr: [Aes128Gcm.nonce_length]u8 = undefined;
@@ -316,7 +320,7 @@ pub const AeadCipher = struct {
             .aes256 => |key| {
                 if (comptime cb.fips_enabled) {
                     var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
-                    cb.Aead.seal(.aes_256_gcm, &key, nonce_full[0..Aes256Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch unreachable;
+                    cb.Aead.seal(.aes_256_gcm, &key, nonce_full[0..Aes256Gcm.nonce_length], aad, plaintext, ct, &tag_arr) catch return RecordError.CryptoBackendFailure;
                     @memcpy(tag_slice, tag_arr[0..tag_len]);
                 } else {
                     var nonce_arr: [Aes256Gcm.nonce_length]u8 = undefined;
@@ -410,6 +414,7 @@ pub const AeadCipher = struct {
     /// - `BufferTooSmall`: Output buffer is smaller than ciphertext.len - tag_len
     /// - `AuthenticationFailed`: Tag verification failed (tampering or wrong key/nonce/AAD)
     /// - `AeadLimitExceeded`: Integrity limit reached after too many auth failures
+    /// - `CryptoBackendFailure`: The FIPS provider failed; `out` is wiped
     ///
     /// ## RFC References
     /// - RFC 8446 §5.2 - AEAD-Decrypt(write_key, nonce, additional_data, ciphertext)
@@ -455,7 +460,11 @@ pub const AeadCipher = struct {
                 if (comptime cb.fips_enabled) {
                     cb.Aead.open(.aes_128_gcm, &key, nonce_full[0..Aes128Gcm.nonce_length], aad, ct, tag_buf[0..Aes128Gcm.tag_length], pt_out) catch |err| switch (err) {
                         error.AuthFailed => return self.onAuthFailure(),
-                        else => unreachable,
+                        else => {
+                            // The backend may have written unverified plaintext.
+                            crypto.secureZero(u8, pt_out);
+                            return RecordError.CryptoBackendFailure;
+                        },
                     };
                 } else {
                     var nonce_arr: [Aes128Gcm.nonce_length]u8 = undefined;
@@ -474,7 +483,11 @@ pub const AeadCipher = struct {
                 if (comptime cb.fips_enabled) {
                     cb.Aead.open(.aes_256_gcm, &key, nonce_full[0..Aes256Gcm.nonce_length], aad, ct, tag_buf[0..Aes256Gcm.tag_length], pt_out) catch |err| switch (err) {
                         error.AuthFailed => return self.onAuthFailure(),
-                        else => unreachable,
+                        else => {
+                            // The backend may have written unverified plaintext.
+                            crypto.secureZero(u8, pt_out);
+                            return RecordError.CryptoBackendFailure;
+                        },
                     };
                 } else {
                     var nonce_arr: [Aes256Gcm.nonce_length]u8 = undefined;
