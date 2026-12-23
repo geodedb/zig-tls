@@ -176,26 +176,32 @@ test "AES-128-GCM decryption matches OpenSSL" {
     try testing.expectEqualSlices(u8, plaintext, decrypted);
 }
 
-test "AES-256-GCM round-trip matches OpenSSL" {
-    // Test AES-256-GCM cipher suite
-
+test "AES-256-GCM matches OpenSSL" {
     const key: [32]u8 = [_]u8{0x77} ** 32;
     const iv: [12]u8 = [_]u8{0x88} ** 12;
     const plaintext = "AES-256-GCM test data for conformance";
 
-    // Our implementation - encrypt
     var our_cipher = try record.AeadCipher.init(.TLS_AES_256_GCM_SHA384, &key, &iv, null);
     defer our_cipher.wipe();
+    const ours = try our_cipher.seal(testing.allocator, 0, "", plaintext);
+    defer testing.allocator.free(ours);
 
-    const our_ciphertext = try our_cipher.seal(testing.allocator, 0, "", plaintext);
-    defer testing.allocator.free(our_ciphertext);
+    // OpenSSL: the ciphertext, then the tag.
+    const ctx = EVP_CIPHER_CTX_new() orelse return error.OpenSSLError;
+    defer EVP_CIPHER_CTX_free(ctx);
+    var theirs: [plaintext.len + 16]u8 = undefined;
+    const tag = theirs[plaintext.len..];
+    var len: c_int = 0;
+    try testing.expectEqual(1, EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), null, &key, &iv));
+    try testing.expectEqual(1, EVP_EncryptUpdate(ctx, &theirs, &len, plaintext, plaintext.len));
+    try testing.expectEqual(@as(c_int, plaintext.len), len);
+    try testing.expectEqual(1, EVP_EncryptFinal_ex(ctx, tag, &len));
+    try testing.expectEqual(1, EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, tag.len, tag));
 
-    // Our implementation - decrypt
-    const our_decrypted = try our_cipher.open(testing.allocator, 0, "", our_ciphertext);
-    defer testing.allocator.free(our_decrypted);
-
-    // Verify round-trip
-    try testing.expectEqualSlices(u8, plaintext, our_decrypted);
+    try testing.expectEqualSlices(u8, &theirs, ours);
+    const opened = try our_cipher.open(testing.allocator, 0, "", &theirs);
+    defer testing.allocator.free(opened);
+    try testing.expectEqualSlices(u8, plaintext, opened);
 }
 
 // ============================================================================

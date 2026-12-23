@@ -264,7 +264,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `type::feature`, `priority::low`, `status::wishlist`, `component::record`
 - **Created:** 2026-04-21
-- **Resolution:** §5.5 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.8 (cited here as §5.5) is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ### GAP-0142: RFC 9001 §5.4 Header Protection — formal scope decision missing [RESOLVED]
@@ -286,7 +286,7 @@ recorded there.
 - **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark §5.4 out-of-scope with rationale. Either closes this issue.
 - **Labels:** `gap`, `rfc::9001`, `severity::low`, `priority::low`, `type::docs`, `status::wishlist`
 - **Created:** 2026-04-27
-- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.8") and `docs/ARCHITECTURE.md` ("Scope").
 - **Resolved:** 2026-12-22
 
 ## Conformance-suite reality pass (2026-06-10)

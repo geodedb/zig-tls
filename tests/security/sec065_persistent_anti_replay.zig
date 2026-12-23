@@ -71,11 +71,9 @@ test "SEC-065: backend unavailable returns error" {
 }
 
 test "SEC-065/085: cross-context replay behavior via shared store" {
-    // This test exercises the store API (not full handshake drive yet).
-    // A full integration test requires driving two Context instances
-    // through 0-RTT accept with a shared MockStore; deferred until the
-    // existing 0-RTT test harness in tests/rfc8446/section_8_zero_rtt.zig
-    // is generalized.
+    // Only the store's interface. Two server Contexts that share a store:
+    // "early data: a replayed ClientHello is refused on another connection" in
+    // early_data_rules.zig.
     const alloc = std.testing.allocator;
     var store = MockStore.init(alloc);
     defer store.deinit();
