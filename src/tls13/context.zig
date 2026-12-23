@@ -1278,8 +1278,8 @@ pub const Context = struct {
     ///   - Server: `send = server_hs`, `recv = client_hs`
     ///   - Client: `send = client_hs`, `recv = server_hs`
     fn installHandshakeTrafficPair(self: *Context, send_secret: Secret, recv_secret: Secret) !void {
-        try self.installTrafficSecret(.Handshake, .send, send_secret);
         errdefer self.secrets.slot(.Handshake, .send).clear();
+        try self.installTrafficSecret(.Handshake, .send, send_secret);
         try self.installTrafficSecret(.Handshake, .recv, recv_secret);
     }
 
@@ -2561,9 +2561,9 @@ pub const Context = struct {
     }
 
     /// GAP-0134: Send a fatal alert per RFC 8446 §6. The alert is queued on
-    /// the highest currently-installed encryption level (Initial pre-
-    /// handshake; Handshake during negotiation; Application once keys are
-    /// up). Wipes all secrets (§6.2) and transitions the Context to
+    /// the highest currently-installed encryption level (Initial until there
+    /// is a Handshake send key; then Handshake; Application once the handshake
+    /// is complete). Wipes all secrets (§6.2) and transitions the Context to
     /// `.terminated`.
     ///
     /// Before the handshake is complete, our own handshake bytes that were not
@@ -2580,7 +2580,8 @@ pub const Context = struct {
         const payload = a.encode();
         const level: EncryptionLevel = switch (self.phase) {
             .initial => .Initial,
-            .negotiating, .keys_installed => if (self.streams.buffer(.Initial).outbound.items.len != 0) .Initial else .Handshake,
+            .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
+                self.streams.buffer(.Initial).outbound.items.len == 0) .Handshake else .Initial,
             .application_ready, .post_handshake, .terminated => .Application,
         };
         if (level != .Application) {
