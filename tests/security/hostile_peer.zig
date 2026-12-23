@@ -31,7 +31,7 @@ const shared_len = if (tls13.fips_enabled) 64 else 32;
 
 const PrivateKey = if (tls13.fips_enabled) cb.Kem.KeyPair else [32]u8;
 
-const suite: tls13_full.CipherSuite = .TLS_AES_128_GCM_SHA256;
+pub const suite: tls13_full.CipherSuite = .TLS_AES_128_GCM_SHA256;
 
 pub const Error = error{ TestMissingKeyShare, TestMissingCookie };
 
@@ -210,6 +210,8 @@ pub const Client = struct {
     pub const HelloOptions = struct {
         /// Offer only a secp256r1 share, which makes the server send an HRR.
         wrong_group: bool = false,
+        /// The key_exchange of that share.
+        wrong_share: []const u8 = &([_]u8{0x04} ++ [_]u8{0xbb} ** 64),
         cookie: ?[]const u8 = null,
         early_data: bool = false,
         identities: []const Identity = &.{},
@@ -242,10 +244,9 @@ pub const Client = struct {
 
     pub fn clientHello(self: *Client, options: HelloOptions) ![]const u8 {
         const arena = self.flight.arena;
-        const p256_share = [_]u8{0x04} ++ [_]u8{0xbb} ** 64;
         const built = try tls13_full.buildClientHello(arena, .{
             .random = [_]u8{0xa5} ** 32,
-            .key_share_bytes = if (options.wrong_group) &p256_share else &self.public_key,
+            .key_share_bytes = if (options.wrong_group) options.wrong_share else &self.public_key,
             .key_share_group = if (options.wrong_group) .secp256r1 else group,
             .cipher_suites = &.{suite},
             .supported_groups = &.{ .secp256r1, group },

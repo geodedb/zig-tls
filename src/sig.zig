@@ -293,6 +293,12 @@ pub const RsaSpki = struct {
 };
 
 /// Parse a DER-encoded SubjectPublicKeyInfo into ECDSA components.
+///
+/// Accepts only uncompressed points; a compressed one (allowed in certificates
+/// by RFC 5480 §2.2) is `error.InvalidEcPoint`. Both builds verify certificate
+/// signatures through this function. With `-Dfips=true`,
+/// `verifyCertificateVerify` hands the leaf key to the provider instead, which
+/// also decodes compressed points.
 pub fn parseEcdsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !EcdsaSpki {
     var d = asn1.Decoder.init(spki_der);
     const seq = try d.readSequence();
@@ -1476,6 +1482,18 @@ test "CertificateVerify accepts a key that matches the scheme" {
     const p384 = try EcFixture(std.crypto.ecc.P384, Sha384, &p384_spki_prefix).init();
     try std.testing.expect(try verifyBinding(.ecdsa_secp384r1_sha384, &p384.spki, p384.sig()));
     try std.testing.expect(try verifyBinding(.rsa_pss_sha256, &rsa_binding_spki, &rsa_binding_pss_sha256));
+}
+
+test "CertificateVerify accepts a compressed EC key only in FIPS mode" {
+    // Known difference, see parseEcdsaSpki and docs/FIPS.md section 3.
+    const p256 = try EcFixture(std.crypto.ecc.P256, Sha256, &p256_spki_prefix).init();
+    const point = p256.spki[p256_spki_prefix.len..];
+    const prefix = hexFixture("3039301306072a8648ce3d020106082a8648ce3d030107032200");
+    const spki = prefix ++ [_]u8{2 + (point[64] & 1)} ++ point[1..33].*;
+    const ok = verifyBinding(.ecdsa_secp256r1_sha256, &spki, p256.sig()) catch false;
+    try std.testing.expectEqual(cb.fips_enabled, ok);
+    // Issuer keys in a chain go through parseEcdsaSpki in both builds.
+    try std.testing.expectError(error.InvalidEcPoint, parseEcdsaSpki(&spki, std.testing.allocator));
 }
 
 test "CertificateVerify rejects an RSA key under an ECDSA scheme" {

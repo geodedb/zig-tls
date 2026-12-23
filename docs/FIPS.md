@@ -76,6 +76,7 @@ plus a tag) is the git+https lazy dep documented inline in `build.zig.zon`:
 | CSPRNG (`entropy.fillRandom`) | platform `randomSecure` | SP 800-90A DRBG via `Csprng.bytes` (fail-closed) |
 | CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`; **ML-DSA** handshake sigs available |
 | X.509 cert-CHAIN sigs (`verifyCertSig`) | std.crypto (Ed25519/ECDSA/RSA-PKCS#1/RSA-PSS) | classical cert-chain verification routed through the FIPS provider for the canonical (curve/hash) pairings (see §8); residual off-diagonal combos stay on std.crypto with `// fips-exempt` annotations; **ML-DSA** cert-chain verification via `fromPublicBytes` |
+| Compressed EC points | refused everywhere | the leaf key that verifies CertificateVerify may be compressed, because the provider decodes the whole SPKI. Issuer keys may not, as in the default build. RFC 5480 §2.2 allows both forms in certificates. Key shares are not affected: neither build negotiates a NIST curve |
 | Startup self-test | n/a | `Context.init` calls `cb.assertActive()` → the OpenSSL FIPS provider module self-test (KATs); hard-fails (panic) if the provider is absent or not self-tested (spec §3.1) |
 
 All swaps are covered by dual-mode tests (both `-Dfips=false` and
