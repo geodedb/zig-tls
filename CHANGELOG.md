@@ -154,16 +154,19 @@ Each of these can refuse a peer that was accepted before:
   parse a P-256 key, for example with the seed of an Ed25519 key. The peer
   refused that signature. After the key only what the format allows may follow:
   curve and public key in SEC1; attributes and, in version 1, a public key in
-  PKCS#8. Keys that GnuTLS wrote with a zero byte before the private value now
-  work in the default build too.
+  PKCS#8. The FIPS build no longer depends on which of these OpenSSL accepts, and
+  does not compare that public key with the private one. Keys that GnuTLS wrote
+  with a zero byte before the private value now work in the default build too.
 - An endpoint whose own private key is malformed, or of another type or curve
   than its certificate, fails with `BadKey` and the alert `internal_error` in
   every build. The error was often one of the DER decoder, and the alert
-  `decode_error` blamed the peer.
+  `decode_error` blamed the peer. `sig.signCertificateVerify` returns the same
+  error to a direct caller.
 - A CertificateVerify whose scheme does not fit the certificate's key fails with
   `InvalidSignature` (alert `decrypt_error`) in the standard build too. It was
   `UnexpectedAlgorithm`, `UnsupportedCurve` or `InvalidEcPoint` with
-  `internal_error`.
+  `internal_error`. `sig.verifyCertificateVerify` returns `false` for such a key
+  to a direct caller, not an error.
 - A malformed NewSessionTicket fails with the parser's error, such as
   `TrailingBytes`, and the alert `decode_error`. It was `UnexpectedMessage`.
 - Ed25519 private keys may be PKCS#8 version 1, which also carries the public

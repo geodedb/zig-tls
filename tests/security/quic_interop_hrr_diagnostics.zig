@@ -827,3 +827,18 @@ test "[TLS] an accepted ClientHello and refused 0-RTT are not logged above debug
         try testing.expectEqual(@as(usize, 0), captured_loud);
     }
 }
+
+fn refuseMetadata(_: *tls13.Context, _: tls13.HandshakeMetadata) anyerror!void {
+    return error.RefusedByApplication;
+}
+
+test "[TLS] an error of on_handshake_metadata is logged, at debug level" {
+    defer endCapture();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var client = try hostile.Client.init(arena_state.allocator());
+    defer client.deinit();
+    try answer(fixtures.serverConfig(), .{ .on_handshake_metadata = refuseMetadata }, try client.clientHello(.{}));
+    try testing.expect(captureContains("RefusedByApplication"));
+    try testing.expectEqual(@as(usize, 0), captured_loud);
+}

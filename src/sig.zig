@@ -749,9 +749,10 @@ pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []co
     return signer(privkey_der, context, transcript_hash, alloc);
 }
 
-/// Our private key for the FIPS provider. It takes ECDSA and RSA keys as DER,
-/// ML-DSA keys in its own raw encoding. It is less strict about ECDSA keys than
-/// `ecPrivateScalar`, so that has to accept them first.
+/// Our private key for the FIPS provider. It takes RSA keys as DER and ML-DSA
+/// keys in its own raw encoding. Of an ECDSA key it gets only the scalar: which
+/// DER encodings OpenSSL accepts depends on its version, and its decoder leaves
+/// copies of the key in freed memory.
 fn providerKeyPair(alg: SigAlg, privkey_der: []const u8) error{BadKey}!cb.Sig.KeyPair {
     const policy_alg = policySigAlg(alg);
     switch (alg) {
@@ -760,8 +761,11 @@ fn providerKeyPair(alg: SigAlg, privkey_der: []const u8) error{BadKey}!cb.Sig.Ke
             defer secureZero(u8, &seed);
             return cb.Sig.KeyPair.fromPrivateBytes(policy_alg, &seed) catch error.BadKey;
         },
-        .ecdsa_secp256r1_sha256 => _ = try ecPrivateScalar(curve_p256, privkey_der),
-        .ecdsa_secp384r1_sha384 => _ = try ecPrivateScalar(curve_p384, privkey_der),
+        .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => {
+            const curve = if (alg == .ecdsa_secp256r1_sha256) curve_p256 else curve_p384;
+            const scalar = try ecPrivateScalar(curve, privkey_der);
+            return cb.Sig.KeyPair.fromEcPrivateScalar(policy_alg, scalar) catch error.BadKey;
+        },
         .rsa_pss_sha256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => {},
     }
     return cb.Sig.KeyPair.fromPrivateBytes(policy_alg, privkey_der) catch error.BadKey;
