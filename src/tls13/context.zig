@@ -3584,6 +3584,11 @@ pub const Context = struct {
             if (chain_parsed.issuer) |*iss| iss else null,
         );
 
+        // Must-staple (RFC 7633) binds a server only if we asked for a staple.
+        if (self.requestsOcsp() and self.peer_ocsp_response == null and ocsp.mustStaple(leaf_parsed)) {
+            return HandshakeError.MissingOcspResponse;
+        }
+
         // CRL check, when Config.crls_der is set (RFC 5280 §6.3).
         try cert_handlers.checkCrls(
             self.allocator,
