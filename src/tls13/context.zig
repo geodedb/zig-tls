@@ -1581,9 +1581,14 @@ pub const Context = struct {
         traceHandshake("Client: Received CertificateRequest from server\n", .{});
     }
 
-    /// KeyUpdate handler. RFC 8446 §4.6.3 — only at Application level.
+    /// KeyUpdate handler. RFC 8446 §4.6.3 — only at Application level, and
+    /// only over TLS records.
     fn inboundKeyUpdate(self: *Context, level: EncryptionLevel, parsed: HandshakeMessage) !void {
         if (level != .Application) return HandshakeError.UnexpectedMessage;
+        // RFC 9001 §6: QUIC has its own key update. Endpoints MUST treat the
+        // receipt of a TLS KeyUpdate message as a connection error of type
+        // 0x010a, which is unexpected_message.
+        if (self.config.transport_mode == .quic) return HandshakeError.UnexpectedMessage;
         const request = try parseKeyUpdate(parsed.body);
         return self.handleKeyUpdateMessage(request);
     }
