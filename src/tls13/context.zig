@@ -109,7 +109,6 @@ const cookie_mod = @import("messages/extensions/cookie.zig");
 const cipher_negotiation = @import("context/cipher_negotiation.zig");
 // QUAL-317: pure server-side ALPN selection helper.
 const alpn_selection = @import("context/alpn_selection.zig");
-// QUAL-317: pure ServerHello byte parsers (supported_versions, pre_shared_key).
 // QUAL-317: pure PSK selection + binder transcript hashing (state-slice module).
 const psk_selection_mod = @import("context/psk_selection.zig");
 // QUAL-317: certificate chain parsing + CertificateVerify signature helpers.
@@ -3483,11 +3482,10 @@ pub const Context = struct {
         if (self.flags.metadata_notified) return;
         if (self.callbacks.on_handshake_metadata) |cb| {
             // QUAL-110: an error of this callback does not end the handshake, unlike
-            // one of on_sct_list. It only informs. Without a log sink
-            // (quic_logger.setTestSink) nobody learns of the error, so a callback
-            // that wants to refuse the connection has to close it.
+            // one of on_sct_list. It only informs. The error goes to the log, so
+            // a callback that wants to refuse the connection has to close it.
             cb(self, self.metadataView()) catch |err| {
-                logger.debugPrint("[TLS] on_handshake_metadata callback error: {}\n", .{err});
+                logger.debug("[TLS] on_handshake_metadata callback error: {}", .{err});
             };
             try self.ensureOpen();
         }
