@@ -2117,6 +2117,7 @@ fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
     const rsa_pkcs1_digest: ?fips_cb.policy.Hash =
         if (oidIsRsaPkcs1Sha256(algo_oid)) .sha256 else if (oidIsRsaPkcs1Sha384(algo_oid)) .sha384 else if (oidIsRsaPkcs1Sha512(algo_oid)) .sha512 else null;
     if (rsa_pkcs1_digest) |digest| {
+        if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
         var kp = fips_cb.Sig.KeyPair.fromRsaSpki(issuer_spki_der) catch return false;
         defer kp.deinit();
         fips_cb.Sig.verifyRsa(.pkcs1, digest, &kp, tbs, sig_der) catch return false;
@@ -2257,6 +2258,7 @@ fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8
         };
         // Sig.verifyRsa takes no salt length.
         if (params.salt_len != params.digest.len()) return false;
+        if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
         var kp = fips_cb.Sig.KeyPair.fromRsaSpki(issuer_spki_der) catch return false;
         defer kp.deinit();
         fips_cb.Sig.verifyRsa(.pss, digest, &kp, signed, signature) catch return false;
