@@ -9,8 +9,8 @@
 //! - §5: Packet Protection (AEAD, header protection)
 //! - §5.1: Packet Protection Keys (initial secrets, handshake keys, application keys)
 //! - §5.2: Initial Secrets (special handling for Initial packets)
-//! - §5.3: AEAD Usage (limits, key updates)
 //! - §5.4: Header Protection
+//! - §6: Key Update
 //! - §8: QUIC-Specific Adjustments to TLS
 //! - §8.2: QUIC Transport Parameters Extension
 //! - Appendix A: Sample Packet Protection

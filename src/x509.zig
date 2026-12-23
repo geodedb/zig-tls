@@ -2421,9 +2421,9 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// The chain_der array MUST be ordered from leaf to root:
 /// - chain_der[0]: Leaf (end-entity) certificate
 /// - chain_der[1..N-1]: Intermediate CA certificates (optional, may be empty)
-/// - chain_der[N-1]: Trust anchor, normally the self-signed root. The trust store
-///   decides about the key of this certificate, so a chain without its root fails
-///   unless the store trusts the key of the last intermediate
+/// - chain_der[N-1]: Trust anchor, the self-signed root. The trust store
+///   decides about the key of this certificate, and the certificate must verify
+///   with that key. A chain without its root fails, whatever the store trusts
 ///
 /// ## Trust Anchor Handling
 /// If a trust store is configured via setTrustStore(), the root certificate's
