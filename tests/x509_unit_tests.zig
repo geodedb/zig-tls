@@ -1098,3 +1098,44 @@ test "RSA-PSS certificate: issuer key with an 8k+1 bit modulus is rejected" {
     signature[255] = 2;
     try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, &signature, alloc));
 }
+
+// RFC 4055 §3.1: hash, MGF1 hash and salt length come from the
+// RSASSA-PSS-params. Fixtures: tests/test_certs/gen_rsa_pss_params.sh.
+fn selfSigned(der: []const u8, outer: []const u8) !bool {
+    const alloc = std.testing.allocator;
+    const cert = try x509.parseCert(alloc, der);
+    defer cert.deinit(alloc);
+    return x509.verifyCertificateSignedBy(&cert, outer, &cert, alloc);
+}
+
+test "RSA-PSS certificate: every supported digest and salt length verifies" {
+    const fixtures = [_][]const u8{
+        @embedFile("test_certs/rsa_pss_cert.der"), // SHA-256, 32
+        @embedFile("test_certs/rsa_pss_sha256_salt0.der"),
+        @embedFile("test_certs/rsa_pss_sha256_salt20.der"), // saltLength omitted
+        @embedFile("test_certs/rsa_pss_sha384_salt48.der"),
+        @embedFile("test_certs/rsa_pss_sha512_salt64.der"),
+    };
+    for (fixtures) |der| try std.testing.expect(try selfSigned(der, der));
+}
+
+test "RSA-PSS certificate: a salt longer than the digest is refused" {
+    const der = @embedFile("test_certs/rsa_pss_sha256_salt222.der");
+    try std.testing.expect(!try selfSigned(der, der));
+}
+
+test "RSA-PSS certificate: parameters that do not describe the signature are refused" {
+    const der = @embedFile("test_certs/rsa_pss_cert.der");
+    // The outer parameters end in: MGF1 hash OID, NULL, [2] INTEGER 32.
+    const salt = std.mem.lastIndexOf(u8, der, "\xA2\x03\x02\x01\x20").? + 4;
+    const changes = [_]struct { at: usize, to: u8 }{
+        .{ .at = salt, .to = 31 },
+        .{ .at = salt, .to = 33 },
+        .{ .at = salt - 7, .to = 2 }, // MGF1 with SHA-384
+    };
+    for (changes) |change| {
+        var bad: [der.len]u8 = der.*;
+        bad[change.at] = change.to;
+        try std.testing.expect(!try selfSigned(der, &bad));
+    }
+}

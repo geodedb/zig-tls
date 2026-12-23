@@ -706,6 +706,17 @@ test "SONNY-7881: an anchor's name with another key is not the anchor" {
     );
 }
 
+// RFC 5280 §7.1: the anchor's name matches although the CA encoded it as
+// PrintableString there and as UTF8String in what it issued. Fixtures:
+// tests/test_certs/gen_renamed_anchor.sh.
+test "an anchor whose name has another string type completes the path" {
+    try cross.check(&.{@embedFile("renamed_leaf.der")}, &.{@embedFile("renamed_anchor.der")});
+}
+
+test "an anchor whose name has another string type ends the path" {
+    try cross.check(&.{ @embedFile("renamed_leaf.der"), @embedFile("renamed_cross.der") }, &.{@embedFile("renamed_anchor.der")});
+}
+
 test "NEWGAP-10: certificateRequestContextLen reads the §4.4.2 length prefix" {
     // Empty context (server-auth Certificate).
     try testing.expectEqual(@as(usize, 0), try certificateRequestContextLen(&[_]u8{ 0x00, 0x00, 0x00, 0x00 }));
