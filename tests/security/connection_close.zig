@@ -25,6 +25,7 @@ test {
     _ = @import("early_data_suite.zig");
     _ = @import("ticket_psk.zig");
     _ = @import("negotiation_rules.zig");
+    _ = @import("extension_rules.zig");
 }
 
 const Context = tls13.Context;
@@ -133,8 +134,17 @@ fn expectClosedByCallback(arena: std.mem.Allocator, ctx: *Context, result: anyer
     try expectWiped(ctx);
     try expectSecretsRefused(ctx);
     try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Application, &new_session_ticket));
-    // The orderly close_notify is still there to send, and no fatal alert.
-    try fixtures.expectAlert(arena, ctx, .Application, close_notify);
+    // The orderly close_notify is still there to send, at a level the peer has
+    // keys for, and no fatal alert.
+    const client = ctx.config.role == .Client;
+    const level: Level = switch (Closer.close_at) {
+        .ticket_lookup => .Initial,
+        .handshake_secret, .metadata, .sct_list => .Handshake,
+        // Until its Finished is sent, a client still sends with Handshake keys.
+        .application_secret, .peer_finished => if (client) .Handshake else .Application,
+        .complete, .session_ticket => .Application,
+    };
+    try fixtures.expectAlert(arena, ctx, level, close_notify);
 }
 
 test "close F1a: a client callback that closes ends the handshake there" {
@@ -171,6 +181,23 @@ test "close F1b: a server callback that closes ends the handshake there" {
     };
 }
 
+test "close: a server that fails after the client's Finished sends its alert at Application" {
+    const Refuse = struct {
+        fn onPeerFinished(_: *Context) anyerror!void {
+            return error.NotToday;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server = try Context.init(overRecords(serverConfig()), .{ .on_peer_finished = Refuse.onPeerFinished });
+    defer server.deinit();
+    var client = try Context.init(overRecords(clientConfig()), .{});
+    defer client.deinit();
+    try testing.expectError(error.NotToday, relay(arena, &client, &server));
+    try fixtures.expectAlert(arena, &server, .Application, .{ 2, 80 });
+}
+
 test "close F1c: closing at the first of several offered tickets looks up no other" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -179,6 +206,7 @@ test "close F1c: closing at the first of several offered tickets looks up no oth
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
+    client.quic_transport_parameters = null;
     const hello = try client.clientHello(.{ .identities = &.{
         .{ .name = "nobody-issued-this", .key = &fixtures.psk },
         .{ .name = fixtures.ticket, .key = &fixtures.psk },
@@ -304,15 +332,18 @@ test "close F6a: a server flight that failed half-way is not sent" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var config = serverConfig();
-    config.server_key_der = null;
+    config.server_key_der = certs.ml_dsa_65_key; // another key type
     var server = try Context.init(overRecords(config), .{});
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
-    try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Initial, try client.clientHello(.{})));
+    client.quic_transport_parameters = null;
+    if (server.processCrypto(.Initial, try client.clientHello(.{}))) |_| return error.TestUnexpectedResult else |_| {}
+    // It failed at the signature, after the ServerHello.
+    try testing.expect(server.negotiatedSignatureScheme() != null);
     // The client never sees the ServerHello, so it could not read an alert
     // protected with Handshake keys.
-    try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 10 });
+    try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 80 });
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Handshake));
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Application));
 }

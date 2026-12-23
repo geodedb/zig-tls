@@ -306,6 +306,7 @@ test "early data: the server confirms it in EncryptedExtensions" {
         defer server.deinit();
         var client = try hostile.Client.init(arena);
         defer client.deinit();
+        if (mode == .tls) client.quic_transport_parameters = null;
         try server.processCrypto(.Initial, try client.clientHello(early_hello));
         try testing.expect(server.secrets.slot(.Initial, .recv).valid);
         try testing.expect(try hostile.offersEarlyData(try poll(arena, &server, .Handshake)));
@@ -376,6 +377,7 @@ const Accepted = struct {
         errdefer self.server.deinit();
         self.client = try hostile.Client.init(arena);
         errdefer self.client.deinit();
+        self.client.quic_transport_parameters = null;
         self.client.psk = &fixtures.psk;
         try self.server.processCrypto(.Initial, try self.client.clientHello(early_hello));
         try self.client.absorbServerFlight(try poll(arena, &self.server, .Initial), try poll(arena, &self.server, .Handshake));

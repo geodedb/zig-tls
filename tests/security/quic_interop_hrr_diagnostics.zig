@@ -98,7 +98,7 @@ const BuildOpts = struct {
     /// Cipher suites list. Empty list drives `NoCipherSuite`.
     cipher_suites: []const u16 = &[_]u16{0x1301}, // TLS_AES_128_GCM_SHA256
     /// signature_algorithms entries. Empty list omits the extension and
-    /// drives the orchestrator's `NoSignatureScheme` peer-list-missing
+    /// drives the orchestrator's `MissingSignatureAlgorithms` peer-list-missing
     /// path.
     sig_algs: []const u16 = &[_]u16{0x0807}, // ed25519
     /// Optional cookie ext echo (for CH2 simulation).
@@ -422,8 +422,8 @@ test "[TLS-HRR] negotiate NoSignatureScheme (server-config-empty) surfaces diagn
     try testing.expect(captureContains("server_config_empty"));
 }
 
-test "[TLS-HRR] negotiate NoSignatureScheme (peer-list-missing) surfaces diagnostic" {
-    // The orchestrator's second NoSignatureScheme path: client did not
+test "[TLS-HRR] negotiate MissingSignatureAlgorithms (peer-list-missing) surfaces diagnostic" {
+    // RFC 8446 §9.2, missing_extension: the client did not
     // include a signature_algorithms extension at all. Most TLS 1.3
     // stacks send it, but synthetic CHs may omit it.
     beginCapture();
@@ -443,17 +443,17 @@ test "[TLS-HRR] negotiate NoSignatureScheme (peer-list-missing) surfaces diagnos
     defer testing.allocator.free(ch1);
 
     try testing.expectError(
-        tls13.HandshakeError.NoSignatureScheme,
+        tls13.HandshakeError.MissingSignatureAlgorithms,
         server_ctx.processCrypto(.Initial, ch1),
     );
 
     try testing.expect(captureContains("[TLS-HRR] negotiate"));
-    try testing.expect(captureContains("NoSignatureScheme"));
+    try testing.expect(captureContains("MissingSignatureAlgorithms"));
     try testing.expect(captureContains("peer_list_missing"));
 }
 
 test "[TLS-HRR] negotiate NoSignatureScheme (no-overlap) surfaces diagnostic" {
-    // The orchestrator's third NoSignatureScheme path: client offered a
+    // The orchestrator's second NoSignatureScheme path: client offered a
     // signature_algorithms list, server has a list, but they do not
     // overlap (e.g. client wants RSA-PSS, server only has Ed25519).
     beginCapture();
@@ -771,7 +771,7 @@ test "[TLS-HRR] no ClientHello is logged above debug level" {
         .{ .opts = .{ .group_code = null, .key_bytes = &.{} }, .err = error.MissingKeyShare },
         .{ .opts = .{ .group_code = active_code, .key_bytes = good_key[1..] }, .err = error.UnsupportedKeyShareGroup },
         .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .cipher_suites = &.{0x1302} }, .err = error.NoCipherSuite },
-        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{} }, .err = error.NoSignatureScheme },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{} }, .err = error.MissingSignatureAlgorithms },
         .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{0x0804} }, .err = error.NoSignatureScheme },
         .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key }, .config = no_schemes, .err = error.NoSignatureScheme },
     }) |case| {
