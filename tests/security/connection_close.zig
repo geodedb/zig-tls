@@ -15,6 +15,7 @@ const fixtures = @import("auth_fixtures.zig");
 // build.zig lists test roots one by one; this file is one, these are not.
 test {
     _ = @import("protocol_rules.zig");
+    _ = @import("early_data_rules.zig");
 }
 
 const Context = tls13.Context;

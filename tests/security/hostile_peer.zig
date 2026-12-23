@@ -364,6 +364,18 @@ fn withoutExtension(arena: Allocator, body: []const u8, kind: u16) ![]u8 {
     return out;
 }
 
+/// Whether the EncryptedExtensions that starts `flight` confirms early data.
+pub fn offersEarlyData(flight: []const u8) !bool {
+    const msg = (try tls13.parseHandshakeOne(flight)).?;
+    std.debug.assert(msg.typ == .encrypted_extensions);
+    var pos: usize = 2;
+    while (pos + 4 <= msg.body.len) {
+        if (std.mem.readInt(u16, msg.body[pos..][0..2], .big) == 0x2a) return true;
+        pos += 4 + @as(usize, std.mem.readInt(u16, msg.body[pos + 2 ..][0..2], .big));
+    }
+    return false;
+}
+
 /// Handshake message types in `bytes`, in order.
 pub fn messageTypes(arena: Allocator, bytes: []const u8) ![]const tls13.HsType {
     var types: std.ArrayList(tls13.HsType) = .empty;
