@@ -290,10 +290,10 @@ test "[TLS-HRR] a well-formed ClientHello is not logged as an error" {
     defer endCapture();
     var server_ctx = try makeServerCtx();
     defer server_ctx.deinit();
-    const key = [_]u8{0x09} ++ [_]u8{0} ** 31;
-    const ch1 = try buildFramedClientHello(testing.allocator, .{ .group_code = 0x001d, .key_bytes = &key });
+    // Of a group the server does not use: answered with a HelloRetryRequest.
+    const key = [_]u8{0x04} ++ [_]u8{0xbb} ** 64;
+    const ch1 = try buildFramedClientHello(testing.allocator, .{ .group_code = 0x0017, .key_bytes = &key });
     defer testing.allocator.free(ch1);
-    if (active_group != .x25519) return error.SkipZigTest;
     try server_ctx.processCrypto(.Initial, ch1);
     try testing.expect(captureContains("[TLS-HRR] ClientHello#1 parsed"));
     try testing.expectEqual(@as(usize, 0), captured_errors);

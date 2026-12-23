@@ -549,7 +549,9 @@ pub const TransportParameters = struct {
     ///
     /// Parses the variable-length encoded parameter list and validates:
     /// - Parameter IDs are properly encoded
-    /// - Parameter lengths match available data
+    /// - Parameter lengths match available data, and an integer fills its value
+    /// - No known parameter appears twice (RFC 9000 §7.4). Repeated unknown
+    ///   parameters are ignored like single ones.
     /// - Required parameters are present (initial_source_connection_id)
     /// - Values satisfy RFC 9000 §18.2 constraints
     /// - Server-only parameters are not sent by client (if role known)
@@ -565,6 +567,9 @@ pub const TransportParameters = struct {
     /// - `Truncated`: Incomplete data
     /// - `InvalidParameter`: Parameter value violates constraints
     ///
+    /// A QUIC endpoint closes the connection with TRANSPORT_PARAMETER_ERROR
+    /// (0x08) for any of these (RFC 9000 §7.4).
+    ///
     /// ## RFC References
     /// - RFC 9000 §18: Transport parameter encoding
     /// - RFC 9000 §18.2: Parameter constraints
@@ -572,6 +577,8 @@ pub const TransportParameters = struct {
     pub fn decode(data: []const u8, allocator: std.mem.Allocator) !TransportParameters {
         var params = TransportParameters{};
         errdefer params.deinit(allocator);
+        // The known parameters are 0x00 to 0x10.
+        var seen = std.StaticBitSet(@intFromEnum(ParameterId.retry_source_connection_id) + 1).initEmpty();
         var offset: usize = 0;
 
         // RFC 9000 §18: Parse sequence of (ID, Length, Value) tuples
@@ -598,53 +605,57 @@ pub const TransportParameters = struct {
             const value = data[offset .. offset + len];
             offset += len;
 
+            // RFC 9000 §7.4: a parameter must not appear more than once. A second
+            // connection ID would also leak the first one's allocation.
+            if (id < seen.capacity()) {
+                if (seen.isSet(@intCast(id))) return error.InvalidParameter;
+                seen.set(@intCast(id));
+            }
+
             // RFC 9000 §18.2: Parse parameter based on ID
             switch (@as(ParameterId, @enumFromInt(id))) {
                 .max_idle_timeout => {
-                    const v_result = try varint.decode(value);
-                    params.max_idle_timeout = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.max_idle_timeout = v;
                 },
                 .max_udp_payload_size => {
-                    const v_result = try varint.decode(value);
-                    const v = v_result.value;
+                    const v = try decodeInteger(value);
                     // RFC 9000 §18.2: MUST be ≥ 1200
                     if (v < 1200) return error.InvalidParameter;
                     params.max_udp_payload_size = v;
                 },
                 .initial_max_data => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_data = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_data = v;
                 },
                 .initial_max_stream_data_bidi_local => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_stream_data_bidi_local = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_stream_data_bidi_local = v;
                 },
                 .initial_max_stream_data_bidi_remote => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_stream_data_bidi_remote = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_stream_data_bidi_remote = v;
                 },
                 .initial_max_stream_data_uni => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_stream_data_uni = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_stream_data_uni = v;
                 },
                 .initial_max_streams_bidi => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_streams_bidi = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_streams_bidi = v;
                 },
                 .initial_max_streams_uni => {
-                    const v_result = try varint.decode(value);
-                    params.initial_max_streams_uni = v_result.value;
+                    const v = try decodeInteger(value);
+                    params.initial_max_streams_uni = v;
                 },
                 .ack_delay_exponent => {
-                    const v_result = try varint.decode(value);
-                    const v = v_result.value;
+                    const v = try decodeInteger(value);
                     // RFC 9000 §18.2: MUST be ≤ 20
                     if (v > 20) return error.InvalidParameter;
                     params.ack_delay_exponent = v;
                 },
                 .max_ack_delay => {
-                    const v_result = try varint.decode(value);
-                    const v = v_result.value;
+                    const v = try decodeInteger(value);
                     // RFC 9000 §18.2: MUST be < 2^14
                     if (v >= 16384) return error.InvalidParameter;
                     params.max_ack_delay = v;
@@ -655,37 +666,25 @@ pub const TransportParameters = struct {
                     params.disable_active_migration = true;
                 },
                 .active_connection_id_limit => {
-                    const v_result = try varint.decode(value);
-                    const v = v_result.value;
+                    const v = try decodeInteger(value);
                     // RFC 9000 §18.2: MUST be ≥ 2
                     if (v < 2) return error.InvalidParameter;
                     params.active_connection_id_limit = v;
                 },
                 .initial_source_connection_id => {
-                    // SEC-068: Reject duplicate connection-ID parameters.
-                    // Without this guard, a second copy would overwrite the
-                    // first allocation's pointer and leak it.
-                    if (params.initial_source_connection_id != null) return error.InvalidParameter;
                     // RFC 9000 §18.2: Variable-length connection ID
                     const cid = try allocator.dupe(u8, value);
                     params.initial_source_connection_id = cid;
                 },
                 .original_destination_connection_id => {
-                    if (params.original_destination_connection_id != null) return error.InvalidParameter;
                     const cid = try allocator.dupe(u8, value);
                     params.original_destination_connection_id = cid;
                 },
                 .retry_source_connection_id => {
-                    if (params.retry_source_connection_id != null) return error.InvalidParameter;
                     const cid = try allocator.dupe(u8, value);
                     params.retry_source_connection_id = cid;
                 },
                 .stateless_reset_token => {
-                    // SEC-080 / SEC-NEW-B: A second `stateless_reset_token`
-                    // would silently overwrite the first 16-byte buffer.
-                    // RFC 9000 §18 forbids any transport parameter from
-                    // appearing more than once.
-                    if (params.stateless_reset_token != null) return error.InvalidParameter;
                     // RFC 9000 §18.2: Must be exactly 16 bytes
                     if (value.len != 16) return error.InvalidParameter;
                     var token: [16]u8 = undefined;
@@ -693,12 +692,6 @@ pub const TransportParameters = struct {
                     params.stateless_reset_token = token;
                 },
                 .preferred_address => {
-                    // SEC-080 / SEC-NEW-B: reject duplicate
-                    // `preferred_address`. A second decode would not only
-                    // strand the first allocation's `connection_id` slice
-                    // (CWE-401 leak) but also let an off-path peer
-                    // displace the legitimate preferred-address vector.
-                    if (params.preferred_address != null) return error.InvalidParameter;
                     const addr = try PreferredAddress.decode(value, allocator);
                     params.preferred_address = addr;
                 },
@@ -710,6 +703,13 @@ pub const TransportParameters = struct {
         }
 
         return params;
+    }
+
+    /// An integer parameter: one varint that fills the value (RFC 9000 §18).
+    fn decodeInteger(value: []const u8) !u64 {
+        const result = try varint.decode(value);
+        if (result.n != value.len) return error.InvalidParameter;
+        return result.value;
     }
 
     /// GAP-0081: Validate that transport parameters do not contain server-only
