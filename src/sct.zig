@@ -5,8 +5,9 @@
 //!
 //! `parseList` parses the SCT list of the signed_certificate_timestamp TLS
 //! extension. A parsed SCT is UNVERIFIED: anyone can make one up. It proves
-//! nothing until `verify` succeeds for it. The handshake only parses the list;
-//! it never calls `verify`, so `require_scts` checks presence, not validity.
+//! nothing until `verify` succeeds for it. The handshake calls `verify` only
+//! when `Config.trusted_ct_logs` is set; otherwise `require_scts` checks
+//! presence, not validity.
 //!
 //! `verify` supports x509_entry, the entry type of SCTs delivered in the TLS
 //! extension or in an OCSP response (RFC 6962 §3.3). It does not support

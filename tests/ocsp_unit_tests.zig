@@ -536,3 +536,42 @@ test "extractCertFromSequence - returns the complete certificate, header include
     const second = [_]u8{ 0x30, 0x00 };
     try testing.expectEqualSlices(u8, &cert, (try ocsp.extractCertFromSequence(&(cert ++ second))).?);
 }
+
+// ============================================================================
+// SCT lists in OCSP responses (RFC 6962 §3.3)
+// ============================================================================
+
+test "findSctList - the list in singleExtensions, without its length field" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/sct_hs_leaf.der"));
+    defer leaf.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    const found = try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_good.der"), &leaf, now);
+    try testing.expectEqualSlices(u8, @embedFile("test_certs/sct_hs_good.sct"), found.?);
+    try testing.expectEqual(null, try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_none.der"), &leaf, now));
+
+    // The response is about another certificate.
+    const other = try x509.parseCert(a, @embedFile("test_certs/sct_hs_ca.der"));
+    defer other.deinit(a);
+    try testing.expectEqual(null, try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_good.der"), &other, now));
+}
+
+test "findSctList - corrupt responses give an error or a list, never a crash" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/sct_hs_leaf.der"));
+    defer leaf.deinit(a);
+    const good = @embedFile("test_certs/sct_hs_ocsp_good.der");
+    const now: i64 = 1812585600;
+    for (0..good.len) |i| {
+        for ([_]u8{ 0x01, 0x80, 0xff }) |mask| {
+            var bad = good.*;
+            bad[i] ^= mask;
+            _ = ocsp.findSctList(&bad, &leaf, now) catch continue;
+        }
+    }
+    // The list's own length field must match its content.
+    const list = @embedFile("test_certs/sct_hs_good.sct");
+    var short = good.*;
+    short[std.mem.indexOf(u8, &short, list).? - 1] -= 1;
+    try testing.expectError(error.MalformedResponse, ocsp.findSctList(&short, &leaf, now));
+}
