@@ -8,7 +8,7 @@
 //! that the endpoint enforces the message order, not merely that a MAC was
 //! wrong.
 //!
-//! SHA-256 suites only. Key exchange uses the build's active group: X25519, or
+//! The client uses SHA-256 suites only, the server any. Key exchange uses the build's active group: X25519, or
 //! the X25519MLKEM768 hybrid under -Dfips=true. All allocations come from the caller's
 //! arena.
 
@@ -19,7 +19,7 @@ const sig = @import("sig");
 const cb = @import("crypto_backend");
 
 const Allocator = std.mem.Allocator;
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const sha2 = std.crypto.hash.sha2;
 const X25519 = std.crypto.dh.X25519;
 const Secret = tls13.Secret;
 
@@ -39,20 +39,21 @@ pub const Error = error{ TestMissingKeyShare, TestMissingCookie };
 /// transcript code.
 const Transcript = struct {
     bytes: std.ArrayList(u8) = .empty,
+    kind: tls13.Hash = .sha256,
 
     fn add(self: *Transcript, arena: Allocator, msg: []const u8) !void {
         try self.bytes.appendSlice(arena, msg);
     }
 
     fn hash(self: *const Transcript) Secret {
-        return hashOf(self.bytes.items);
+        return hashOf(self.kind, self.bytes.items);
     }
 
     /// RFC 8446 §4.4.1: replace ClientHello1 with message_hash(ClientHello1).
     fn collapse(self: *Transcript, arena: Allocator) !void {
         const digest = self.hash();
         self.bytes.clearRetainingCapacity();
-        try self.bytes.appendSlice(arena, &.{ 0xfe, 0, 0, 32 });
+        try self.bytes.appendSlice(arena, &.{ 0xfe, 0, 0, @intCast(digest.slice().len) });
         try self.bytes.appendSlice(arena, digest.slice());
     }
 };
@@ -73,10 +74,15 @@ fn answerShare(client_share: []const u8) !ServerShare {
     return out;
 }
 
-fn hashOf(bytes: []const u8) Secret {
-    var digest: [32]u8 = undefined;
-    Sha256.hash(bytes, &digest, .{});
-    return Secret.fromSlice(.sha256, &digest);
+fn hashOf(kind: tls13.Hash, bytes: []const u8) Secret {
+    switch (kind) {
+        inline else => |k| {
+            const Sha = if (k == .sha256) sha2.Sha256 else sha2.Sha384;
+            var digest: [Sha.digest_length]u8 = undefined;
+            Sha.hash(bytes, &digest, .{});
+            return Secret.fromSlice(k, &digest);
+        },
+    }
 }
 
 fn certificateBody(arena: Allocator, cert: ?[]const u8) ![]u8 {
@@ -107,7 +113,7 @@ const Flight = struct {
 
     /// Finished with a correct MAC over whatever was sent before it.
     pub fn finished(self: *Flight) !void {
-        const mac = tls13.deriveFinishedVerifyData(.sha256, &self.send_secret, self.transcript.hash());
+        const mac = tls13.deriveFinishedVerifyData(self.transcript.kind, &self.send_secret, self.transcript.hash());
         try self.send(.finished, mac.slice());
     }
 
@@ -124,9 +130,15 @@ const Flight = struct {
 /// Plays the server against a real client Context.
 pub const Server = struct {
     flight: Flight,
+    cipher_suite: tls13_full.CipherSuite = suite,
 
     pub fn init(arena: Allocator) Server {
         return .{ .flight = .{ .arena = arena } };
+    }
+
+    pub fn initWithSuite(arena: Allocator, cipher_suite: tls13_full.CipherSuite) Server {
+        const kind: tls13.Hash = if (cipher_suite == .TLS_AES_256_GCM_SHA384) .sha384 else .sha256;
+        return .{ .flight = .{ .arena = arena, .transcript = .{ .kind = kind } }, .cipher_suite = cipher_suite };
     }
 
     /// Answer ClientHello1 with a cookie-only HelloRetryRequest.
@@ -139,6 +151,8 @@ pub const Server = struct {
         try self.flight.transcript.add(arena, client_hello);
         try self.flight.transcript.collapse(arena);
         const built = try tls13_full.buildHelloRetryRequest(arena, group, cookie, null);
+        // After legacy_version, random and an empty session id.
+        std.mem.writeInt(u16, built[35..][0..2], @intFromEnum(self.cipher_suite), .big);
         const hrr = try tls13.encodeHandshake(arena, .server_hello, try withoutExtension(arena, built, 0x33));
         try self.flight.transcript.add(arena, hrr);
         return hrr;
@@ -155,7 +169,7 @@ pub const Server = struct {
         const body = try tls13_full.buildServerHello(
             arena,
             [_]u8{0x5a} ** 32,
-            suite,
+            self.cipher_suite,
             group,
             &answer.public,
             null,
@@ -164,8 +178,9 @@ pub const Server = struct {
         );
         const framed = try tls13.encodeHandshake(arena, .server_hello, body);
         try self.flight.transcript.add(arena, framed);
-        const early = tls13.deriveEarlySecret(.sha256, psk);
-        const hs = tls13.deriveHandshakeTraffic(.sha256, &answer.shared, self.flight.transcript.hash(), &early);
+        const kind = self.flight.transcript.kind;
+        const early = tls13.deriveEarlySecret(kind, psk);
+        const hs = tls13.deriveHandshakeTraffic(kind, &answer.shared, self.flight.transcript.hash(), &early);
         self.flight.send_secret = hs.server_hs;
         return framed;
     }
