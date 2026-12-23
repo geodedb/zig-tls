@@ -15,7 +15,8 @@
 //! - SNI match on peer_role=.server only; for client certs the SNI field is
 //!   passed as `""` — no hostname validation on mTLS (RFC 8446 §4.4.2).
 //! - OCSP stapled-response validation (RFC 6960 + RFC 8446 §4.4.2.1).
-//! - SCT presence + callback enforcement (RFC 6962 + RFC 8446 §4.4.2.1).
+//! - SCT presence + callback enforcement (RFC 6962 + RFC 8446 §4.4.2.1), and
+//!   signature checks when Config.trusted_ct_logs is set.
 //! - RFC 8446 §4.4.3 signature context-string selection:
 //!     server cert → `"TLS 1.3, server CertificateVerify"`
 //!     client cert → `"TLS 1.3, client CertificateVerify"`
@@ -503,7 +504,8 @@ pub fn checkCrls(
 
 /// QUAL-357: Parses the SCT list and invokes the user callback (if any).
 ///
-/// RFC 6962 + RFC 8446 §4.4.2.1: Signed Certificate Timestamp validation.
+/// RFC 6962 + RFC 8446 §4.4.2.1. This checks presence and encoding only, NOT
+/// the signatures; `verifyScts` does that when Config.trusted_ct_logs is set.
 ///
 /// Behavior matrix:
 ///   - `sct_bytes == null` + `require_scts == true`  → MissingSctList
@@ -529,6 +531,64 @@ pub fn validateSctList(
 
     if (on_sct_list) |cb| {
         cb(parsed_scts) catch return HandshakeError.SctCallbackRejected;
+    }
+}
+
+/// What the server sent about its validated leaf, and what the caller asks.
+pub const SctCheck = struct {
+    leaf: *const x509.Certificate,
+    leaf_der: []const u8,
+    /// SCT list of the TLS extension, without the outer length.
+    tls_list: ?[]const u8,
+    /// Stapled OCSP response, already validated.
+    ocsp_response: ?[]const u8,
+    trusted_logs: []const sct.LogKey,
+    require_scts: bool,
+    on_sct_list: ?*const fn ([]const sct.SignedCertificateTimestamp) anyerror!void,
+    now_unix: i64,
+};
+
+/// The SCT check when Config.trusted_ct_logs is set (RFC 6962 §3.3, §5.2).
+///
+/// Only SCTs that verify against a trusted log count or reach the callback.
+/// Others are ignored one by one, because a list normally names several logs
+/// and not all of them need to be trusted. SCTs embedded in the certificate
+/// are not looked at.
+///
+/// With `require_scts`: no list at all -> MissingSctList; no SCT that verifies
+/// -> SctVerificationFailed. A malformed list -> SctParsingFailed always.
+pub fn verifyScts(alloc: std.mem.Allocator, check: SctCheck) !void {
+    const ocsp_list = if (check.ocsp_response) |response|
+        ocsp.findSctList(response, check.leaf, check.now_unix) catch return HandshakeError.SctParsingFailed
+    else
+        null;
+    if (check.tls_list == null and ocsp_list == null) {
+        if (check.require_scts) return HandshakeError.MissingSctList;
+        return;
+    }
+
+    // `now_unix` is in whole seconds: allow an SCT issued during this one.
+    const now_ms = (std.math.cast(u64, check.now_unix) orelse 0) *| 1000 +| 999;
+    var verified: std.ArrayList(sct.SignedCertificateTimestamp) = .empty;
+    defer verified.deinit(alloc);
+    for ([_]?[]const u8{ check.tls_list, ocsp_list }) |maybe_list| {
+        const parsed = sct.parseList(alloc, maybe_list orelse continue) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => HandshakeError.SctParsingFailed,
+        };
+        defer alloc.free(parsed);
+        for (parsed) |item| {
+            sct.verify(alloc, item, .{ .x509_entry = check.leaf_der }, check.trusted_logs, now_ms, x509.verifySignatureWithSpki) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            try verified.append(alloc, item);
+        }
+    }
+
+    if (verified.items.len == 0 and check.require_scts) return HandshakeError.SctVerificationFailed;
+    if (check.on_sct_list) |cb| {
+        cb(verified.items) catch return HandshakeError.SctCallbackRejected;
     }
 }
 

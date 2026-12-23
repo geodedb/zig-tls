@@ -3397,12 +3397,25 @@ pub const Context = struct {
         );
 
         // QUAL-357 step 3: SCT list validation (RFC 6962 + RFC 8446 §4.4.2.1).
-        try cert_handlers.validateSctList(
-            self.allocator,
-            self.peer_sct_list,
-            self.config.require_scts,
-            self.config.on_sct_list,
-        );
+        if (self.config.trusted_ct_logs) |trusted_logs| {
+            try cert_handlers.verifyScts(self.allocator, .{
+                .leaf = leaf_parsed,
+                .leaf_der = chain[0],
+                .tls_list = self.peer_sct_list,
+                .ocsp_response = self.peer_ocsp_response,
+                .trusted_logs = trusted_logs,
+                .require_scts = self.config.require_scts,
+                .on_sct_list = self.config.on_sct_list,
+                .now_unix = now_unix,
+            });
+        } else {
+            try cert_handlers.validateSctList(
+                self.allocator,
+                self.peer_sct_list,
+                self.config.require_scts,
+                self.config.on_sct_list,
+            );
+        }
         try self.ensureOpen();
 
         // QUAL-357 step 4: CertificateVerify signature (RFC 8446 §4.4.3).

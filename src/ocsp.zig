@@ -205,6 +205,61 @@ pub fn validateStapledResponse(
     try verifySignerChain(allocator, decoded, issuer, now_unix);
 }
 
+/// The SCT list (RFC 6962 §3.3) that `response` carries for `leaf`, without
+/// its outer length field, as `sct.parseList` takes it. Null if there is none.
+///
+/// This only finds the list. Call `validateStapledResponse` first: nothing in
+/// the response is trustworthy before that. The SCTs are UNVERIFIED either way.
+pub fn findSctList(response: []const u8, leaf: *const x509.Certificate, now_unix: i64) OcspError!?[]const u8 {
+    const decoded = try decodeResponseBytes(response);
+    const parsed = try parseResponseData(decoded.response_data_der, now_unix);
+    var responses = asn1.Decoder.init(parsed.responses_seq);
+    while (responses.off < parsed.responses_seq.len) {
+        const single = responses.readSequence() catch return OcspError.MalformedResponse;
+        if (try sctListOfSingleResponse(single, leaf)) |list| return list;
+    }
+    return null;
+}
+
+/// The SCT list in the singleExtensions of one SingleResponse for `leaf`.
+fn sctListOfSingleResponse(single: []const u8, leaf: *const x509.Certificate) OcspError!?[]const u8 {
+    var dec = asn1.Decoder.init(single);
+    const cert_id = dec.readSequence() catch return OcspError.MalformedResponse;
+    var id_dec = asn1.Decoder.init(cert_id);
+    for (0..3) |_| _ = id_dec.readTLV() catch return OcspError.MalformedResponse; // hashes
+    const serial = id_dec.readTLV() catch return OcspError.MalformedResponse;
+    if (!compareSlices(normalizeInteger(leaf.serial_number), normalizeInteger(serial.val))) return null;
+
+    for (0..2) |_| _ = dec.readTLV() catch return OcspError.MalformedResponse; // status, thisUpdate
+    while (dec.off < single.len) {
+        const field = dec.readTLV() catch return OcspError.MalformedResponse;
+        if (asn1.tagClass(field.tag) != .context or asn1.tagNumber(field.tag) != 1) continue; // nextUpdate
+        var explicit = asn1.Decoder.init(field.val);
+        return sctListOfExtensions(explicit.readSequence() catch return OcspError.MalformedResponse);
+    }
+    return null;
+}
+
+fn sctListOfExtensions(extensions: []const u8) OcspError!?[]const u8 {
+    const id_sct_list = [_]u8{ 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x05 }; // 1.3.6.1.4.1.11129.2.4.5
+    var dec = asn1.Decoder.init(extensions);
+    while (dec.off < extensions.len) {
+        const extension = dec.readSequence() catch return OcspError.MalformedResponse;
+        var ext_dec = asn1.Decoder.init(extension);
+        const oid = ext_dec.readOID() catch return OcspError.MalformedResponse;
+        if (!asn1.oidEqual(oid, &id_sct_list)) continue;
+
+        var value = ext_dec.readTLV() catch return OcspError.MalformedResponse;
+        if (value.tag == 0x01) value = ext_dec.readTLV() catch return OcspError.MalformedResponse; // critical
+        if (value.tag != 0x04) return OcspError.MalformedResponse;
+        var inner = asn1.Decoder.init(value.val);
+        const list = inner.readOctetString() catch return OcspError.MalformedResponse;
+        if (list.len < 2 or std.mem.readInt(u16, list[0..2], .big) != list.len - 2) return OcspError.MalformedResponse;
+        return list[2..];
+    }
+    return null;
+}
+
 /// QUAL-340 helper: bundle of BasicOCSPResponse fields produced by
 /// `decodeResponseBytes` and consumed by later validators.
 const DecodedResponse = struct {

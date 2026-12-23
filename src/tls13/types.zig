@@ -229,8 +229,12 @@ pub const HandshakeError = error{
     SctParsingFailed,
 
     /// SCT list is empty when require_scts=true.
-    /// RFC 6962: At least one valid SCT required for Certificate Transparency.
+    /// RFC 6962 §3.3: the list must hold at least one SCT.
     EmptySctList,
+
+    /// No SCT was signed by a log in Config.trusted_ct_logs, with
+    /// require_scts=true.
+    SctVerificationFailed,
 
     /// SCT list validation callback rejected the provided SCTs.
     /// User-defined validation (e.g., checking log inclusion) failed.

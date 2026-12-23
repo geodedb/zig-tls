@@ -322,9 +322,14 @@ pub const Config = struct {
     crls_der: ?[]const []const u8 = null,
 
     /// Require Signed Certificate Timestamps (SCTs) (RFC 6962).
-    /// When true, the handshake aborts if no SCT list is present or if the list
-    /// is empty or rejected by `on_sct_list`. The SCT signatures are NOT
-    /// verified here; see `sct.verify`.
+    ///
+    /// **Without `trusted_ct_logs` this checks only that an SCT list is
+    /// present in the TLS extension and well-formed. No signature is verified,
+    /// so a made-up SCT passes, and it proves nothing about Certificate
+    /// Transparency.**
+    ///
+    /// With `trusted_ct_logs`, the handshake aborts unless at least one SCT
+    /// verifies.
     ///
     /// **Role:** Client only (validates server certificate transparency).
     ///
@@ -335,9 +340,36 @@ pub const Config = struct {
     /// **Default:** false (SCTs not required).
     require_scts: bool = false,
 
-    /// Optional callback invoked with the parsed SCT list for additional
-    /// validation or telemetry. The callback must not retain references to the
-    /// provided slice beyond its lifetime.
+    /// Certificate Transparency logs whose SCTs the client trusts.
+    ///
+    /// When set, the SCTs from the TLS extension and from the stapled OCSP
+    /// response are verified against the server's validated leaf certificate
+    /// (RFC 6962 §5.2). Only an SCT that a log in this list signed counts for
+    /// `require_scts` or reaches `on_sct_list`; any other SCT is ignored. An
+    /// empty slice trusts no log.
+    ///
+    /// SCTs embedded in the certificate are not supported and never count.
+    /// Most public CAs deliver SCTs only that way, so with `require_scts` such
+    /// servers are refused.
+    ///
+    /// On its own this field refuses nothing but a malformed list: set
+    /// `require_scts`, which demands one SCT, or a stricter policy in
+    /// `on_sct_list` as well. A resumed (PSK) handshake has no certificate and
+    /// checks no SCTs.
+    ///
+    /// The library does not fetch or update log lists. The slices are borrowed
+    /// and must outlive the Context.
+    ///
+    /// **Role:** Client only.
+    ///
+    /// **Default:** null (SCT signatures are not verified).
+    trusted_ct_logs: ?[]const sct.LogKey = null,
+
+    /// Optional callback invoked with the SCT list for additional validation or
+    /// telemetry. The SCTs are UNVERIFIED unless `trusted_ct_logs` is set; then
+    /// the callback gets those that verified, possibly none. One SCT may appear
+    /// twice, so count distinct log IDs. The callback must not retain references
+    /// to the provided slice beyond its lifetime.
     ///
     /// **Role:** Client only.
     ///
