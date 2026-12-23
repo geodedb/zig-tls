@@ -11,6 +11,7 @@ const testing = std.testing;
 const tls13 = @import("tls13");
 const certs = @import("test_certs");
 const fixtures = @import("auth_fixtures.zig");
+const hostile = @import("hostile_peer.zig");
 
 const Failing = enum { client, server };
 
@@ -86,4 +87,35 @@ test "a failed allocation leaks nothing in a resumed handshake" {
     client.resumption_psk = &fixtures.psk;
     client.resumption_ticket = fixtures.ticket;
     try expectNoLeaks(.{ .client = client, .server = server, .server_callbacks = .{ .on_ticket_lookup = fixtures.lookupTicket } });
+}
+
+/// A client gets a CertificateRequest that has a context, which our own server
+/// never sends (RFC 8446 §4.3.2).
+fn requestWithContext(arena: std.mem.Allocator, config: tls13.Config) !void {
+    var client = try tls13.Context.init(config, .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
+    try server.encryptedExtensions();
+    // Context "ctx1", then signature_algorithms with ed25519.
+    try server.flight.send(.certificate_request, "\x04ctx1" ++ "\x00\x08" ++ "\x00\x0d\x00\x04\x00\x02\x08\x07");
+    try client.processCrypto(.Handshake, try server.flight.take());
+}
+
+test "a failed allocation frees the context of a CertificateRequest once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var config = fixtures.clientConfig();
+    config.client_cert_der = certs.client_chain_leaf;
+    config.client_key_der = certs.client_chain_leaf_key;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
+        config.allocator = failing.allocator();
+        const result = requestWithContext(arena_state.allocator(), config);
+        if (!failing.has_induced_failure) break try result;
+        result catch {};
+    }
+    try testing.expect(index > 5);
 }
