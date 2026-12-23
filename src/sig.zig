@@ -1628,6 +1628,26 @@ test "ECDSA P-256: PKCS#8 and SEC1 private keys sign" {
     }
 }
 
+test "ECDSA: a scalar with one zero byte in front, as GnuTLS writes it" {
+    const scalar = "\x00" ++ P256TestKey.scalar;
+    const sec1 = "\x30\x26\x02\x01\x01\x04\x21" ++ scalar;
+    const pkcs8 = "\x30\x42\x02\x01\x00" ++ P256TestKey.algorithm ++ "\x04\x28" ++ sec1;
+    const spki = try P256TestKey.spki();
+    for ([_][]const u8{ sec1, pkcs8 }) |der| {
+        const signature = try P256TestKey.sign(der);
+        defer std.testing.allocator.free(signature);
+        try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp256r1_sha256, &spki, signature, "TLS 1.3, server CertificateVerify", &([_]u8{0xab} ** 32), std.testing.allocator));
+    }
+    const p384_scalar = [_]u8{0x11} ** 48;
+    try std.testing.expectEqualSlices(u8, &p384_scalar, try ecPrivateScalar(curve_p384, "\x30\x36\x02\x01\x01\x04\x31\x00" ++ p384_scalar));
+
+    for ([_][]const u8{
+        "\x30\x27\x02\x01\x01\x04\x22\x00" ++ scalar, // two zero bytes
+        "\x30\x26\x02\x01\x01\x04\x21\x01" ++ P256TestKey.scalar, // not zero
+        "\x30\x24\x02\x01\x01\x04\x1f" ++ P256TestKey.scalar[1..], // too short
+    }) |der| try expectNoP256Key(der);
+}
+
 fn expectNoP256Key(der: []const u8) !void {
     if (P256TestKey.sign(der)) |signature| {
         std.testing.allocator.free(signature);
