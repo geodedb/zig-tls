@@ -12,9 +12,10 @@ outside of engine.zig itself and the re-export barrel files
 atomic change with no caller-facing migration. The Engine-only tests
 (OOM propagation via `FailingAllocator`, X25519 `IdentityElement`
 rejection, `parseRealServerHello` supported_versions checks) have
-equivalent behavioural coverage through `handshake_state.zig`
-FailingAllocator tests and the existing RFC 8446 §4.2.1 extension
-tests in `tests/rfc8446/section_4_2_extensions.zig`; the
+equivalent behavioural coverage through the inline tests of
+`src/tls13/handshake_state.zig` (FailingAllocator),
+`src/tls13/messages.zig` (SEC-009) and
+`src/tls13/context/server_hello_parsers.zig` (RFC 8446 §4.2.1); the
 `parseMinimalHelloPub` canonical definition already lived in
 `src/tls13/messages.zig` and is unaffected.
 

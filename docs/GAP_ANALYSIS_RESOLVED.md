@@ -138,9 +138,19 @@ Still open:
 - In `.tls` mode a client that a server refuses between the two Finished messages
   cannot read the alert (SEC-143). The server gets its Application key only with
   the client's Finished.
-- `x509` reports a failed allocation inside an ECDSA or RSA signature check as a bad
-  signature (SEC-149), because `x509.verifySignedData` returns a bool. That fails
-  closed.
+
+The rest of SEC-149 is closed by SEC-163 (signature checks) and SEC-170.
+
+## Fourth review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-170 | A failed allocation dropped a trust anchor, or counted as a bad OCSP response or SCT list. It failed closed | Bug, Low | `OutOfMemory` | `tests/client_chain_tests.zig`, `tests/security/sct_handshake.zig`, `tests/ocsp_unit_tests.zig` |
+| SEC-171 | Transport parameters could allow more than 2^60 streams | Bug, Low | `InvalidParameter`, in a handshake `InvalidTransportParameters` (RFC 9000 §18.2) | `src/quic_transport_params.zig`, `tests/security/extension_rules.zig` |
+| PERF-265 | A server copied every PSK identity and binder of a ClientHello, up to 0.7 MB, though it uses 16 | Performance, P3 | Both lists are checked to the end, 16 entries are kept | `tests/security/sec098_psk_cardinality.zig`, `tests/security/protocol_rules.zig` |
+| PERF-266 | A name of a form without a constraint cost nothing in the budget for name constraints | Performance, P3 | 16 for every name | `tests/rfc5280/name_constraints.zig` |
+| QUAL-396 | Documentation said that the root may always be left out, though `x509.setTrustStore` needs it; also wrong statements about cipher suites, QUIC keys and the ClientHello builder | Documentation, Medium | Corrected | `tests/client_chain_tests.zig` |
+| QUAL-397 | Two tests for RFC 9001 §5.3 did not call the library | Tests, Low | Removed; packet protection belongs to the transport | - |
 
 ## Own certificates that cannot sign (2026-12-23)
 
