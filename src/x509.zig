@@ -2964,19 +2964,19 @@ pub fn findIssuingAnchor(
     var first: ?usize = null;
     var several = false;
     for (anchors, 0..) |a, i| {
-        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        if (!namesMatch(a.subject_der, child.issuer_der)) continue;
         if (first == null) first = i else several = true;
     }
     if (!several) return first;
 
     var cross_signed: ?usize = null;
     for (anchors, 0..) |*a, i| {
-        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        if (!namesMatch(a.subject_der, child.issuer_der)) continue;
         checkValidity(now_unix, a) catch continue;
         if (checks_left.* == 0) break;
         checks_left.* -= 1;
         if (!verifyCertSig(a.spki, child.tbs, child.sig_algo_oid, child.sig_value, alloc)) continue;
-        if (std.mem.eql(u8, a.subject_der, a.issuer_der)) return i;
+        if (namesMatch(a.subject_der, a.issuer_der)) return i;
         if (cross_signed == null) cross_signed = i;
     }
     return cross_signed orelse first;
