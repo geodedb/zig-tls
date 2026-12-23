@@ -1041,6 +1041,12 @@ pub const Context = struct {
         stream.busy = true;
         defer stream.busy = false;
 
+        // RFC 9001 §4.1.3: no new data at a level the peer has left behind. A
+        // fragment would otherwise sit in the buffer unnoticed.
+        if (data.len != 0 and @intFromEnum(level) < @intFromEnum(peer_flight_mod.receiveLevel(self.peer_flight))) {
+            return HandshakeError.UnexpectedMessage;
+        }
+
         // SEC-018: Enforce maximum CRYPTO buffer size per RFC 9001 §7.5 recommendation.
         // Prevents memory exhaustion from excessively large or fragmented handshake messages.
         const max_crypto_buffer = 65536; // 64KB per RFC 9001 §7.5
@@ -1078,6 +1084,13 @@ pub const Context = struct {
             // touch the transcript or any handler state.
             const message = peer_flight_mod.Message.from(parsed.typ, is_hrr);
             if (!peer_flight_mod.permits(self.peer_flight, message, level, self.config.post_handshake_auth)) {
+                return HandshakeError.UnexpectedMessage;
+            }
+
+            // RFC 8446 §5.1, RFC 9001 §4.1.3: bytes that came under the old
+            // keys must not be left over when `message` changes them. Refuse
+            // them before any new key is derived or announced.
+            if (peer_flight_mod.changesKeys(message) and buffer.len != parsed.n) {
                 return HandshakeError.UnexpectedMessage;
             }
 
