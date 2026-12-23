@@ -4,7 +4,7 @@
 //! TLS 1.3 Context and Callbacks
 //!
 //! This module provides the Context struct (main TLS 1.3 driver) and Callbacks
-//! interface for QUIC integration.
+//! interface for transport integration.
 //!
 //! # RFC References
 //! - **RFC 8446 §4**: Handshake Protocol
@@ -27,6 +27,7 @@
 //! - cert_handlers.zig          Cert chain + CertificateVerify
 //! - key_update.zig             Post-handshake KeyUpdate (CWE-226 fixed)
 //! - peer_flight.zig            Which message the peer may send next
+//! - early_data.zig             0-RTT conditions and ticket age check
 //!
 //! Each module is value-in / value-out — no *Context parameter. Context
 //! reads its own fields, builds state-slice literals (or passes explicit
@@ -34,15 +35,14 @@
 //! Context for flows whose Context-state breadth makes pure extraction
 //! impractical (emitServerFlight, negotiateCipherAndKeys, driveServerHandshakeFlight).
 //!
-//! See docs/superpowers/specs/2026-04-20-context-decomposition-design.md
-//! for the full architecture rationale.
+//! See docs/adr/0004-context-decomposition.md for the rationale.
 //!
-//! **Callbacks**: Function pointers for QUIC layer integration
+//! **Callbacks**: Function pointers for transport integration, among them
 //! - on_secret_available: Install traffic secrets for packet protection
 //! - on_handshake_metadata: Receive negotiated ALPN and transport params
 //! - on_peer_finished: Notification of peer Finished verification
 //! - on_handshake_complete: Full handshake completion notification
-//! - fetch_certificate_chain: Dynamic certificate retrieval (server)
+//! - on_ticket_lookup, on_ticket_info, on_session_ticket: Session resumption
 //!
 //! # Usage
 //!
@@ -55,8 +55,15 @@
 //! var ctx = try Context.init(config, callbacks);
 //! defer ctx.deinit();
 //!
+//! // Client only: queue the ClientHello
+//! try ctx.startClientHandshake();
+//!
 //! // Process incoming CRYPTO frame data
 //! try ctx.processCrypto(.Initial, crypto_data);
+//!
+//! // Drain what each level has to send; error.NothingToRead means nothing
+//! const out = try ctx.pollCrypto(config.allocator, .Handshake);
+//! defer config.allocator.free(out);
 //! ```
 
 const std = @import("std");
@@ -74,9 +81,8 @@ const logger = @import("quic_logger");
 const transport_params = @import("quic_transport_params");
 // GAP-0133/0134: Inbound alert dispatch + outbound close_notify/fatal alert API.
 const alert_mod = @import("alert");
-// Observability seam (otel). Every helper collapses to a no-op when
-// -Dwith_otel=false, so unconditionally calling them here is free at
-// runtime (the optimizer drops the calls entirely).
+// Observability seam (otel). Every helper is a no-op in this version, so
+// calling them unconditionally here is free at runtime.
 const observability = @import("observability");
 
 comptime {
@@ -234,6 +240,10 @@ const cipherSuiteHash = types.cipherSuiteHash;
 /// callback is not told the direction; `ctx.secrets.slot(level, dir)` holds the
 /// secrets installed so far.
 ///
+/// With 0-RTT the 0-RTT traffic secret comes first, at level `.Initial`: a
+/// client gets it, to send with, from `startClientHandshake`; a server that
+/// accepts 0-RTT gets it, to receive with, before the Handshake secrets.
+///
 /// # RFC 9001 Integration
 ///
 /// - §5.1: Packet Protection Keys derived from traffic secrets provided via on_secret_available
@@ -267,8 +277,10 @@ pub const Callbacks = struct {
     /// 3. Enable decryption/encryption at this level
     ///
     /// Invoked multiple times as handshake progresses:
+    /// - Initial level: only the 0-RTT traffic secret, if 0-RTT is used
     /// - Handshake level: After ServerHello (both send/recv)
-    /// - Application level: After Finished verified (both send/recv)
+    /// - Application level: After Finished verified (both send/recv), and in
+    ///   `.tls` mode again on every KeyUpdate
     ///
     /// null = Secrets not propagated (testing only).
     on_secret_available: ?*const fn (ctx: *Context, level: EncryptionLevel, secret: []const u8) anyerror!void = null,
@@ -278,11 +290,15 @@ pub const Callbacks = struct {
     ///
     /// Metadata includes:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3)
-    /// - local_transport_parameters: Our advertised QUIC parameters
+    /// - local_transport_parameters: Our QUIC parameters; null on a client that
+    ///   set them only in `Config.quic_transport_parameters`
+    /// - peer_transport_parameters: The peer's QUIC parameters
+    ///
+    /// The handshake is not authenticated yet at this point.
     ///
     /// QUIC implementation uses this to:
     /// - Configure protocol handler based on ALPN
-    /// - Store local parameters for connection state
+    /// - Read the peer's transport parameters
     ///
     /// The slices in `meta` are borrowed: copy what is needed after the call,
     /// or after calling `setTransportParameters` in it.
@@ -310,7 +326,7 @@ pub const Callbacks = struct {
     /// At this point:
     /// - Application secrets installed
     /// - Safe to send/receive application data
-    /// - Handshake messages no longer expected
+    /// - Only NewSessionTicket and, in `.tls` mode, KeyUpdate may still follow
     ///
     /// QUIC implementation typically:
     /// - Transitions to Application Data state
@@ -337,22 +353,17 @@ pub const Callbacks = struct {
     /// the callback is not registered or returns null, 0-RTT is refused and the
     /// handshake goes on as 1-RTT resumption; the lookup callback then has to
     /// refuse expired tickets itself.
+    ///
+    /// This callback stays optional in later versions.
     on_ticket_info: ?*const fn (ctx: *Context, identity: []const u8) ?early_data_mod.TicketInfo = null,
 
-    /// Called to fetch certificate chain for local authentication (Server role).
-    /// RFC 8446 §4.4.2: Certificate message contains certificate_list.
-    ///
-    /// Implementation should return DER-encoded certificate chain:
-    /// - First certificate: Leaf (server identity)
-    /// - Subsequent certificates: Intermediates (optional)
-    ///
-    /// Currently only leaf certificate used; full chain validation planned.
-    /// null = Use Config.server_cert_der directly (no dynamic fetch).
+    /// **Not implemented: this callback is never called.** The server always
+    /// sends `Config.server_cert_der`, and only that certificate.
     fetch_certificate_chain: ?*const fn (ctx: *Context) anyerror![]const u8 = null,
 
-    /// GAP-0133: Invoked when an inbound TLS alert is decoded. The Context
-    /// is terminal after a fatal alert. Callers SHOULD map fatal alerts to
-    /// QUIC CONNECTION_CLOSE(0x01xx) via `alert.toQuicCryptoError(desc)`.
+    /// GAP-0133: Invoked when `Context.deliverAlert` decodes an alert of the
+    /// peer, not for alerts this endpoint sends. The Context is terminal after
+    /// a fatal alert.
     ///
     /// The callback receives the decoded `AlertDescription`; the level
     /// (warning/fatal) is available via `ctx.flags.alert` and the terminal
@@ -371,6 +382,9 @@ pub const Callbacks = struct {
     /// who need to retain them across the callback boundary MUST copy.
     /// Errors propagate back through `processCrypto` and terminate the
     /// connection; to ignore a ticket, return normally.
+    ///
+    /// The Context does not derive the resumption PSK (RFC 8446 §4.6.1), and
+    /// it has no accessor for the resumption_master_secret it comes from.
     ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
@@ -603,39 +617,40 @@ const CryptoStreams = struct {
     }
 };
 
-/// TLS 1.3 driver that orchestrates QUIC CRYPTO data flow (RFC 8446 §4,
+/// TLS 1.3 driver that orchestrates the handshake data flow (RFC 8446 §4,
 /// RFC 9001 §4.1.4).
 ///
 /// # Overview (QUAL-348)
 ///
 /// `Context` owns the full state machine for a single TLS 1.3 endpoint
-/// (client or server) during handshake and post-handshake traffic. It is
-/// QUIC-native: CRYPTO frame data flows in via `processCrypto(level, data)`
-/// and produced flights are drained via the outbound `streams` buffers. It
-/// does **not** own a network socket or framing layer; the embedder wires
-/// that up.
+/// (client or server) during handshake and post-handshake traffic. Handshake
+/// bytes flow in via `processCrypto(level, data)` and produced flights are
+/// drained via `pollCrypto(allocator, level)`. It does **not** own a network
+/// socket, protect packets or, in `.tls` mode, build records; the embedder
+/// does that with the secrets it gets.
 ///
 /// # Lifecycle
 ///
-/// 1. `Context.init(allocator, config, callbacks)` — allocate and configure.
+/// 1. `Context.init(config, callbacks)` — allocate and configure.
 /// 2. Client: call `startClientHandshake` to enqueue ClientHello on the
 ///    Initial encryption level. Server: wait for inbound ClientHello.
 /// 3. Feed inbound CRYPTO bytes via `processCrypto` as they arrive at each
-///    encryption level; drive outbound via the emitted buffers.
+///    encryption level; after each call send what `pollCrypto` returns for
+///    each level.
 /// 4. When `handshakeComplete()` returns true, traffic keys for the
 ///    Application level are installed and the embedder may forward
 ///    application data.
-/// 5. Post-handshake: accept `NewSessionTicket`, send/receive `KeyUpdate`.
+/// 5. Post-handshake: accept `NewSessionTicket`; in `.tls` mode send and
+///    receive `KeyUpdate`.
 /// 6. `deinit()` must be called to release heap-owned handshake state,
 ///    secrets, and transcript hashes.
 ///
 /// # Thread safety
 ///
 /// A `Context` is **not** thread-safe: all mutating methods (processCrypto,
-/// queueKeyUpdate, etc.) must be serialized by the caller. Immutable reads
-/// such as `currentPhase()` are safe to call from any thread that already
-/// holds a synchronization barrier with the last mutator. See `parallel.zig`
-/// for the shared pool used for handshake signature verification.
+/// sendKeyUpdate, etc.) must be serialized by the caller. Immutable reads
+/// such as `negotiatedAlpn()` are safe to call from any thread that already
+/// holds a synchronization barrier with the last mutator.
 ///
 /// # Field ordering (PERF-043)
 ///
@@ -738,9 +753,8 @@ pub const Context = struct {
     // Observability seam (otel). One span per handshake. Started in
     // `init`, ended on success in `bumpPhaseAfterFinished`, or as a
     // failure in `deinit` if `obs_span_ended` is still false (handshake
-    // aborted before reaching `application_ready`). When
-    // -Dwith_otel=false, `Span` is a zero-sized struct and these fields
-    // contribute nothing to the Context layout.
+    // aborted before reaching `application_ready`). While the seam is
+    // off, `Span` is a zero-sized struct.
     obs_span: observability.Span = .{},
     obs_span_ended: bool = false,
 
@@ -802,7 +816,7 @@ pub const Context = struct {
         // Context is constructed. The span is closed in
         // `bumpPhaseAfterFinished` on success, or in `deinit` as a
         // failure if the handshake aborted before reaching
-        // `application_ready`. When -Dwith_otel=false the call is a
+        // `application_ready`. While the seam is off the call is a
         // comptime no-op returning a zero-sized Span.
         const obs_role: observability.Role = switch (config.role) {
             .Client => .client,
@@ -841,11 +855,6 @@ pub const Context = struct {
         // The QUIC layer needs to set transport parameters FIRST via setTransportParameters(),
         // then explicitly call startClientHandshake(). If we call it here, the ClientHello
         // will be generated without transport parameters.
-
-        // SEC-005: allow_insecure disables ALL certificate validation.
-        // This is a runtime opt-in (caller must explicitly pass the flag),
-        // so we permit it in all build modes. The security boundary is the
-        // CLI flag / API parameter, not a compile-time gate.
 
         return ctx;
     }
@@ -966,7 +975,8 @@ pub const Context = struct {
 
     /// Update transport parameters for this Context.
     /// This allows setting transport parameters after Context creation (e.g., when
-    /// they're computed lazily after connection establishment).
+    /// they're computed lazily after connection establishment). They replace
+    /// `Config.quic_transport_parameters`.
     ///
     /// Parameters:
     /// - tp_bytes: Encoded transport parameters (TLV format from quic_transport_params.zig)
@@ -1046,8 +1056,8 @@ pub const Context = struct {
     /// // Internally:
     /// // 1. Parses ServerHello message
     /// // 2. Extracts key_share, derives handshake secrets
-    /// // 3. Calls on_secret_available(.Handshake, ...)
-    /// // 4. Updates phase to .keys_installed
+    /// // 3. Updates phase to .keys_installed
+    /// // 4. Calls on_secret_available(.Handshake, ...) twice
     /// ```
     ///
     /// # Notes
@@ -1252,8 +1262,15 @@ pub const Context = struct {
     /// Produce outbound CRYPTO payload for the given encryption level when available.
     /// The caller owns the result and frees it with `allocator`.
     ///
+    /// Returns `error.NothingToRead` when nothing is queued for `level`.
+    ///
     /// `allocator` must be `Config.allocator`: the buffer that holds the payload
     /// is handed over without a copy.
+    ///
+    /// After `sendCloseNotify`, `sendFatalAlert` or an error of `processCrypto`
+    /// the payload ends with a 2-byte alert. In `.tls` mode send that as an
+    /// alert record. In `.quic` mode do not send it: QUIC carries no alerts in
+    /// CRYPTO frames, see `sendFatalAlert`.
     pub fn pollCrypto(self: *Context, allocator: std.mem.Allocator, level: EncryptionLevel) ![]u8 {
         var stream = self.streams.buffer(level);
         if (stream.outbound.items.len == 0) return ApiError.NothingToRead;
@@ -1267,7 +1284,7 @@ pub const Context = struct {
     /// verified Finished messages. At this point:
     /// - Application traffic secrets are installed
     /// - Safe to send/receive application data
-    /// - Handshake messages no longer expected
+    /// - Only NewSessionTicket and, in `.tls` mode, KeyUpdate may still follow
     ///
     /// # Returns
     /// - true: Both Finished messages exchanged, application keys ready
@@ -1292,7 +1309,8 @@ pub const Context = struct {
     /// # Returns
     /// HandshakeMetadata containing:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3), null if not negotiated
-    /// - local_transport_parameters: Our advertised QUIC parameters, null if not set
+    /// - local_transport_parameters: see `localTransportParameters`
+    /// - peer_transport_parameters: The peer's QUIC parameters, null if it sent none
     ///
     /// # Availability
     /// - Server: Available after sending EncryptedExtensions
@@ -1312,8 +1330,11 @@ pub const Context = struct {
     /// - Server: Sent in EncryptedExtensions (extension 0x0039)
     ///
     /// # Returns
-    /// - Encoded transport parameters if configured (opaque to TLS layer)
-    /// - null if not configured (will cause handshake failure in QUIC)
+    /// - Encoded transport parameters (opaque to TLS layer), once
+    ///   `setTransportParameters` was called or, on a server, once
+    ///   EncryptedExtensions was built from `Config.quic_transport_parameters`
+    /// - null otherwise. On a client this includes parameters set only in
+    ///   `Config.quic_transport_parameters`, which are sent all the same
     pub fn localTransportParameters(self: *const Context) ?[]const u8 {
         return self.local_transport_parameters;
     }
@@ -1331,9 +1352,9 @@ pub const Context = struct {
     /// 3. QUIC layer derives packet protection keys and installs them
     ///
     /// # Parameters
-    /// - level: Encryption level (Handshake or Application)
+    /// - level: Encryption level (`.Initial` is used for the 0-RTT secret)
     /// - dir: Traffic direction (send = encrypt outbound, recv = decrypt inbound)
-    /// - secret: 32-byte traffic secret from key schedule
+    /// - secret: 32-byte or 48-byte traffic secret from key schedule
     ///
     /// # Invocation Timeline (Server)
     /// ```
@@ -1502,7 +1523,8 @@ pub const Context = struct {
         return self.state.clientHello();
     }
 
-    /// Returns the negotiated ALPN protocol after EncryptedExtensions is generated (server role).
+    /// Returns the negotiated ALPN protocol, or null: on a server after it built
+    /// EncryptedExtensions, on a client after it received them.
     pub fn negotiatedAlpn(self: *const Context) ?[]const u8 {
         if (self.negotiated_alpn) |proto| {
             return proto;
@@ -1510,7 +1532,8 @@ pub const Context = struct {
         return null;
     }
 
-    /// Returns the negotiated SignatureScheme once selected during the server flight.
+    /// Returns the scheme this endpoint signs its CertificateVerify with, once
+    /// selected. Null without a certificate of its own.
     pub fn negotiatedSignatureScheme(self: *const Context) ?tls13_full.SignatureScheme {
         return self.negotiated_signature;
     }
@@ -2703,9 +2726,11 @@ pub const Context = struct {
         }
     }
 
-    /// GAP-0133: Public entry point — QUIC transport invokes this when a
-    /// TLS alert content type is seen on the CRYPTO stream. Payload must be
-    /// exactly 2 bytes per RFC 8446 §6.
+    /// GAP-0133: Public entry point — a TLS transport calls this with the
+    /// content of each alert record. QUIC sends no alert messages (RFC 9001
+    /// §4.8): on a CONNECTION_CLOSE with an error code from 0x0100 to 0x01ff a
+    /// QUIC transport may pass `.{ 2, code - 0x0100 }`. Payload must be exactly
+    /// 2 bytes per RFC 8446 §6.
     ///
     /// Behavior:
     /// - Decodes the alert via `alert.Alert.decode`.
@@ -2727,10 +2752,12 @@ pub const Context = struct {
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
     /// ("close_notify"). Writes a 2-byte payload to the Application-level
-    /// outbound stream. Caller retrieves bytes via the Application outbound
-    /// buffer and schedules them on the QUIC CRYPTO stream. The Context is
-    /// transitioned to `.terminated`; no further handshake/application
-    /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
+    /// outbound stream. In `.tls` mode send the bytes `pollCrypto` returns as an
+    /// alert record. QUIC has no close_notify (RFC 9001 §4.8 forbids alerts of
+    /// level warning): in `.quic` mode close with CONNECTION_CLOSE and do not
+    /// send these bytes. The Context is transitioned to `.terminated`; no
+    /// further handshake/application progress is accepted, and `exportSecret`
+    /// and `sendKeyUpdate` fail.
     ///
     /// An orderly close drops nothing: handshake bytes not polled yet stay
     /// queued, and the traffic secrets stay in place to protect the alert until
@@ -2760,9 +2787,10 @@ pub const Context = struct {
     /// Afterwards nothing is dropped: the peer needs our Finished, and any
     /// KeyUpdate, to read the alert.
     ///
-    /// Callers typically follow with drain-and-emit on the QUIC CRYPTO
-    /// stream and a QUIC CONNECTION_CLOSE frame of type 0x1c (CRYPTO_ERROR)
-    /// carrying `alert.toQuicCryptoError(desc)` per RFC 9001 §4.8.
+    /// In `.tls` mode the caller sends the queued bytes as an alert record. In
+    /// `.quic` mode it does not send them, but closes with a CONNECTION_CLOSE
+    /// frame of type 0x1c and the error code `alert.toQuicCryptoError(desc)` (RFC 9001
+    /// §4.8).
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
         const a = alert_mod.Alert{ .level = .fatal, .description = desc };
         const payload = a.encode();
@@ -2797,8 +2825,6 @@ pub const Context = struct {
         return self.sendFatalAlert(.handshake_failure);
     }
 
-    /// Construct and queue a ClientHello with QUIC extensions when acting as the client.
-    /// This must be called by the QUIC layer before polling for Initial CRYPTO data.
     fn supportsActiveGroup(self: *const Context) bool {
         return std.mem.indexOfScalar(tls13_full.NamedGroup, self.config.supported_groups, active_group) != null;
     }
@@ -2842,6 +2868,11 @@ pub const Context = struct {
         }
     }
 
+    /// Construct and queue the ClientHello. Call it once, before polling for
+    /// Initial data; further calls and calls on a server do nothing.
+    ///
+    /// In `.quic` mode the transport parameters must be set before, in the
+    /// config or with `setTransportParameters`.
     pub fn startClientHandshake(self: *Context) !void {
         defer secrets_mod.clearUsedStack();
         if (self.config.role != .Client) return;
@@ -3328,9 +3359,10 @@ pub const Context = struct {
     ///
     /// Both ends of a connection derive the same value. Fails with
     /// `HandshakeError.UnexpectedMessage` before the exporter master secret
-    /// exists and once the context is terminated, `error.ExporterLengthTooLarge` when `out` is longer than
-    /// HKDF-Expand can produce (255 * Hash.length), and
-    /// `error.LabelTooLong` for a label over 249 bytes (RFC 8446 §7.1).
+    /// exists and once the context is terminated,
+    /// `error.ExporterLengthTooLarge` when `out` is longer than HKDF-Expand can
+    /// produce (255 * Hash.length), and `error.LabelTooLong` for a label over
+    /// 249 bytes (RFC 8446 §7.1).
     pub fn exportKeyingMaterial(self: *Context, label: []const u8, context: []const u8, out: []u8) !void {
         defer secrets_mod.clearUsedStack();
         const exp_slot = &self.secrets.exporter_master;
@@ -3456,7 +3488,7 @@ pub const Context = struct {
     /// ## Parameters
     /// - `encrypted_count`: Number of records encrypted with current send key
     /// - `confidentiality_limit`: Maximum records allowed (from AEAD suite)
-    /// - `threshold_percent`: Percentage of limit at which to trigger (default: 90)
+    /// - `threshold_percent`: Percentage of limit at which to trigger
     ///   - 90 = Trigger at 90% of limit (recommended for proactive updates)
     ///   - 100 = Trigger only at hard limit (not recommended)
     ///
@@ -3901,22 +3933,6 @@ pub const Context = struct {
         logger.debugPrint("handleEncryptedExtensions: Extracted {} bytes of transport params, ALPN={s}\n", .{ if (parsed.quic_transport_parameters) |tp| tp.len else 0, if (parsed.alpn) |alpn| alpn else "none" });
     }
 
-    /// Handle received KeyUpdate message (RFC 8446 §4.6.3).
-    ///
-    /// Updates the local receiving traffic secret and optionally sends a
-    /// KeyUpdate in response if the peer requested it.
-    ///
-    /// # Parameters
-    /// - request: The KeyUpdateRequest from peer (update_not_requested or update_requested)
-    ///
-    /// # Flow
-    /// 1. Update local receiving traffic secret
-    /// 2. Install new receiving secret via callback
-    /// 3. If peer requested update, send our own KeyUpdate
-    ///
-    /// # Notes
-    /// - Automatically called when KeyUpdate message is received
-    /// - Private method, not intended for direct use by application
     /// Handle an inbound NewSessionTicket (RFC 8446 §4.6.1).
     ///
     /// QUAL-074 history: this used to be a `debugPrint` swallow. The
@@ -3947,6 +3963,22 @@ pub const Context = struct {
         }
     }
 
+    /// Handle received KeyUpdate message (RFC 8446 §4.6.3).
+    ///
+    /// Updates the local receiving traffic secret and optionally sends a
+    /// KeyUpdate in response if the peer requested it.
+    ///
+    /// # Parameters
+    /// - request: The KeyUpdateRequest from peer (update_not_requested or update_requested)
+    ///
+    /// # Flow
+    /// 1. Update local receiving traffic secret
+    /// 2. Install new receiving secret via callback
+    /// 3. If peer requested update, send our own KeyUpdate
+    ///
+    /// # Notes
+    /// - Automatically called when KeyUpdate message is received
+    /// - Private method, not intended for direct use by application
     fn handleKeyUpdateMessage(self: *Context, request: KeyUpdateRequest) !void {
         // RFC 8446 §7.2: Update receiving traffic secret
         const recv_slot = self.secrets.slot(.Application, .recv);

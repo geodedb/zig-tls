@@ -4,19 +4,21 @@
 //! ztls: TLS 1.3 implementation
 //!
 //! A production-grade TLS 1.3 library strictly adhering to RFC 8446 (TLS 1.3)
-//! and RFC 9001 (QUIC-TLS). Designed for integration into QUIC transport stacks
-//! with zero external dependencies - uses only Zig standard library primitives.
+//! and RFC 9001 (QUIC-TLS). Designed for integration into QUIC transport stacks;
+//! `Config.transport_mode = .tls` selects plain TLS 1.3 over TCP instead.
 //!
 //! ## Features
 //!
 //! - **RFC-compliant**: Every implementation block cites RFC 8446/9001 sections
-//! - **QUIC-native**: No traditional record layer, integrates with CRYPTO frames
+//! - **QUIC-native**: Works on CRYPTO frames; the caller sends the packets
 //! - **Interop-first**: Auto-detects standard TLS 1.3 formats for compatibility
 //!   with quic-go, quinn, msquic, and other real-world implementations
-//! - **Zero dependencies**: Only `std.crypto`, `std.mem`, and Zig stdlib
+//! - **Few dependencies**: The default build uses `std.crypto`. Builds with
+//!   `-Dfips=true` use the `fips` package and OpenSSL instead (docs/FIPS.md)
 //! - **Modern crypto**: AES-GCM, ChaCha20-Poly1305, ECDSA, Ed25519, RSA-PSS
 //! - **Full X.509 support**: Certificate parsing, chain validation, SNI matching
-//! - **0-RTT ready**: Session resumption with anti-replay protection
+//! - **0-RTT**: Off by default; a server also needs an anti-replay store and
+//!   `Callbacks.on_ticket_info`
 //!
 //! ## Quick Start
 //!
@@ -46,12 +48,21 @@
 //! var ctx = try ztls.Context.init(config, callbacks);
 //! defer ctx.deinit();
 //!
+//! // Client only: queue the ClientHello
+//! try ctx.startClientHandshake();
+//!
 //! // Process incoming CRYPTO frames from QUIC
 //! try ctx.processCrypto(encryption_level, crypto_data);
 //!
-//! // Get outgoing CRYPTO data to send
-//! while (ctx.getOutgoingCrypto()) |crypto_frame| {
-//!     try quic_conn.sendCryptoFrame(crypto_frame);
+//! // Send the outgoing CRYPTO data of each level, after every call above.
+//! // The allocator must be `Config.allocator`.
+//! for ([_]ztls.EncryptionLevel{ .Initial, .Handshake, .Application }) |level| {
+//!     const data = ctx.pollCrypto(allocator, level) catch |err| switch (err) {
+//!         error.NothingToRead => continue,
+//!         else => return err,
+//!     };
+//!     defer allocator.free(data);
+//!     try quic_conn.sendCryptoFrame(level, data);
 //! }
 //! ```
 //!
@@ -59,15 +70,16 @@
 //!
 //! ```zig
 //! fn onSecretAvailable(
-//!     user_data: ?*anyopaque,
+//!     ctx: *ztls.Context,
 //!     level: ztls.EncryptionLevel,
-//!     secret: []const u8,
-//! ) void {
-//!     const conn: *QuicConnection = @ptrCast(@alignCast(user_data));
+//!     secret: []const u8, // 32 or 48 bytes, valid only during the call
+//! ) anyerror!void {
 //!     // Install traffic secrets for QUIC packet protection
-//!     conn.installKeys(level, secret);
 //! }
 //! ```
+//!
+//! See `Callbacks.on_secret_available` for the order of the calls, which tells
+//! the client secret from the server secret.
 //!
 //! ### Certificate Validation
 //!
@@ -91,9 +103,9 @@
 //! | RFC 8446 | §8 | 0-RTT session resumption | ✓ Implemented |
 //! | RFC 9001 | §4 | QUIC-TLS integration | ✓ Implemented |
 //! | RFC 9001 | §5 | Packet protection (AEAD) | ✓ Implemented |
-//! | RFC 9001 | §6 | Key update for QUIC | ✓ Implemented |
+//! | RFC 9001 | §6 | Key update for QUIC | Derivation only; a TLS KeyUpdate is refused, the transport runs the update |
 //! | RFC 9001 | §8 | QUIC transport parameters | ✓ Implemented |
-//! | RFC 9369 | §5 | QUIC v2 compatible labels | ✓ Implemented |
+//! | RFC 9369 | §3.3 | QUIC v2 salt and labels | ✓ Implemented |
 //! | RFC 5280 | §4 | X.509 certificate format | ✓ Core features |
 //! | RFC 7301 | - | ALPN extension | ✓ Implemented |
 //!
@@ -106,7 +118,7 @@
 //!
 //! 1. **CRYPTO Frame Processing** (RFC 9001 §4.4):
 //!    - QUIC receives CRYPTO frames → call `ctx.processCrypto(level, data)`
-//!    - TLS produces messages → call `ctx.getOutgoingCrypto()` and send via QUIC
+//!    - TLS produces messages → call `ctx.pollCrypto(allocator, level)` and send via QUIC
 //!
 //! 2. **Secret Installation** (RFC 9001 §5.1):
 //!    - TLS derives traffic secrets → calls `callbacks.on_secret_available`
@@ -117,17 +129,18 @@
 //!    - TLS exchanges them in quic_transport_parameters extension (0x0039)
 //!
 //! 4. **Error Handling** (RFC 9001 §4.8):
-//!    - TLS alerts → mapped to QUIC CRYPTO_ERROR (0x0100 + alert code)
-//!    - Connection terminated with appropriate error code
+//!    - A call fails → `alert.toQuicCryptoError(alert.fromHandshakeError(err))`
+//!      is the error code for CONNECTION_CLOSE (0x0100 + alert code)
+//!    - Do not send the alert itself: QUIC carries no TLS alerts in CRYPTO frames
 //!
 //! ### Encryption Levels (RFC 9001 §4.1)
 //!
-//! QUIC uses four encryption levels that correspond to TLS handshake stages:
+//! `EncryptionLevel` has three values:
 //!
-//! - `Initial`: ClientHello, ServerHello (fixed initial secrets from DCID)
+//! - `Initial`: ClientHello, ServerHello (fixed initial secrets from DCID). The
+//!   0-RTT traffic secret is delivered at this level too
 //! - `Handshake`: EncryptedExtensions, Certificate, CertificateVerify, Finished
-//! - `EarlyData`: 0-RTT application data (client → server only)
-//! - `ApplicationData`: 1-RTT protected application traffic
+//! - `Application`: 1-RTT traffic and NewSessionTicket
 //!
 //! ### Memory Management
 //!
@@ -171,26 +184,27 @@
 //! - `rsa_pss_rsae_sha256` - RSA-PSS with SHA-256
 //! - `ed25519` - EdDSA with Curve25519
 //!
+//! The default build signs with `ed25519` and `ecdsa_secp256r1_sha256` and only
+//! verifies the other two. Builds with `-Dfips=true` sign with all four.
+//!
 //! ## Supported Named Groups
 //!
 //! Key exchange groups for ECDHE (RFC 8446 §4.2.7):
-//! - `x25519` - Curve25519 (recommended, RFC 7748)
-//! - `secp256r1` - NIST P-256
-//! - `secp384r1` - NIST P-384
+//! - `x25519` - Curve25519 (RFC 7748), the group of the default build
+//! - `x25519_mlkem768` - the group of builds with `-Dfips=true`
+//!
+//! `NamedGroup` names other groups as well, but `Context.init` refuses a
+//! configuration without the group of the build.
 //!
 //! ## Testing
 //!
-//! Run module tests directly with `zig test`:
+//! The modules import each other by name, so `zig test <file>` does not work.
+//! Use the build steps:
 //! ```bash
-//! # Test individual modules
-//! zig test src/tls13/mod.zig
-//! zig test src/key_schedule.zig
-//! zig test src/record.zig
-//!
-//! # Test entire library
-//! zig test src/lib.zig
+//! zig build test             # everything except the conformance suite
+//! zig build test-tls13       # one area; `zig build --help` lists all steps
+//! zig build test-conformance # needs the OpenSSL headers
 //! ```
-//!
 //!
 //! ## Security Considerations
 //!
@@ -198,7 +212,7 @@
 //! - **AEAD usage limits**: Enforced per RFC 8446 §5.5 (2^24 messages for AES-GCM)
 //! - **Transcript integrity**: Tampering causes handshake failure (Finished verification)
 //! - **Certificate validation**: Includes validity period, EKU, SNI matching
-//! - **Anti-replay**: 0-RTT protected by sliding window (RFC 8446 §8.1)
+//! - **Anti-replay**: 0-RTT needs `Config.persistent_anti_replay_store` (RFC 8446 §8)
 //! - **Downgrade protection**: ServerHello.random sentinel detection
 //! - **Secret zeroization**: Keys cleared from memory via `std.crypto.secureZero()`
 //!
@@ -211,29 +225,24 @@
 //!
 //! ## Known Limitations
 //!
-//! **Implemented with full test coverage:**
-//! - X.509 parsing: 26 unit tests (x509_unit_tests.zig) + 31 OpenSSL conformance tests
-//! - ASN.1 DER decoder: 15 unit tests in asn1.zig
-//! - Signature verification: 10 unit tests (sig_unit_tests.zig)
-//! - Certificate chain validation (RFC 5280): Fully tested via x509_unit_tests.zig and conformance tests
-//! - KeyUsage extension parsing: Fixed and fully tested with OpenSSL conformance
-//! - OCSP stapling (RFC 6960): 28 unit tests + 13 OpenSSL conformance tests
+//! **Implemented:**
+//! - X.509 parsing and certificate chain validation (RFC 5280)
+//! - OCSP stapling (RFC 6960)
 //! - SCT parsing and signature verification (RFC 6962), x509_entry only: SCTs
 //!   embedded in a certificate are not supported. The handshake verifies SCTs
 //!   only when `Config.trusted_ct_logs` is set.
 //! - CRL checking (RFC 5280 §6.3) of the peer's leaf certificate, against the
 //!   CRLs in `Config.crls_der`
 //! - Advanced X.509 extensions (RFC 5280):
-//!   - Name Constraints (§4.2.1.10): Permitted/excluded DNS name subtrees
-//!   - Policy Mappings (§4.2.1.5): Cross-domain policy equivalence
-//!   - Policy Constraints (§4.2.1.11): Policy validation constraints
-//! - ChaCha20-Poly1305 conformance: 1 OpenSSL test with runtime availability detection
+//!   - Name Constraints (§4.2.1.10): permitted and excluded subtrees of DNS
+//!     names, IP addresses and directory names
+//!   - Policy Mappings (§4.2.1.5) and Policy Constraints (§4.2.1.11): parsed.
+//!     Policies are not evaluated, so a chain with `requireExplicitPolicy` is
+//!     refused
 //!
 //! **Not yet implemented:**
-//! - AES-128-CCM cipher suite variants (RFC 6655): Blocked by Zig 0.15.1 stdlib
-//!   limitation - lacks std.crypto.aead.aes_ccm. Would require custom implementation
-//!   from scratch with extensive cryptographic validation. AES-CCM is less common
-//!   in modern QUIC deployments (most use AES-GCM or ChaCha20-Poly1305).
+//! - AES-128-CCM cipher suites (RFC 8446 §B.4, optional). They are never
+//!   negotiated.
 //! - **Fetching CRLs**, delta and partitioned CRLs, and CRL checks of
 //!   intermediates. The application fetches CRLs and passes them in
 //!   `Config.crls_der`.
@@ -243,12 +252,12 @@
 //! `x509.zig` never checks revocation itself.
 //!
 //! **Intentionally not supported:**
-//! - Post-handshake authentication: Forbidden by RFC 9001 §4.4 for QUIC
-//!   (client authentication must occur during the initial handshake)
+//! - Post-handshake authentication. RFC 9001 §4.4 forbids it for QUIC. In
+//!   `.tls` mode see `Config.post_handshake_auth`, which is incomplete.
 //!
 //! ## Further Reading
 //!
-//! - **CLAUDE.md**: Detailed architecture and development guide
+//! - docs/ARCHITECTURE.md and docs/API.md in the repository
 //! - RFC 8446: https://www.rfc-editor.org/rfc/rfc8446.html (TLS 1.3)
 //! - RFC 9001: https://www.rfc-editor.org/rfc/rfc9001.html (QUIC-TLS)
 //! - RFC 9000: https://www.rfc-editor.org/rfc/rfc9000.html (QUIC Transport)
@@ -293,11 +302,11 @@ pub const key_schedule = @import("quic_tls");
 /// - `TLSPlaintext` and `TLSInnerPlaintext` record framing
 /// - AEAD encryption/decryption (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)
 /// - Nonce derivation (XOR of sequence number with IV)
-/// - Usage limit tracking (2^23 messages for AES-GCM per RFC 8446 §5.5)
+/// - Usage limit tracking (2^24 messages for AES-GCM per RFC 8446 §5.5)
 /// - Record padding and content type handling
 ///
-/// Note: QUIC does not use traditional TLS records, but these primitives
-/// are used for AEAD protection of handshake messages.
+/// Note: `Context` does not protect records or packets. The transport does,
+/// with these primitives if it likes.
 pub const record = @import("record");
 
 // ============================================================================
@@ -381,6 +390,8 @@ pub const asn1 = @import("asn1");
 /// - `AlertLevel`: warning (1) or fatal (2)
 /// - `Alert`: Packed 2-byte alert message structure
 /// - `toQuicCryptoError()`: Maps alerts to QUIC CRYPTO_ERROR (0x0100 + alert)
+/// - `fromHandshakeError()`: Maps an error of the handshake to its alert. This
+///   function stays public, so that transports can choose the close code
 ///
 /// Examples:
 /// - `decode_error` (50) → QUIC CRYPTO_ERROR 0x0132
@@ -403,7 +414,7 @@ pub const zero_rtt = @import("zero_rtt");
 /// - Extension parsing: ALPN, SNI, key_share, supported_groups, etc.
 /// - `ExtensionType`: All TLS 1.3 extensions including QUIC transport params
 /// - `CipherSuite`: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, etc.
-/// - `NamedGroup`: x25519, secp256r1, secp384r1
+/// - `NamedGroup`: x25519, x25519_mlkem768 and others that are not usable
 ///
 /// This is the "INTEROP FIRST" module that handles real-world TLS formats
 /// for compatibility with quic-go, quinn, msquic.
@@ -444,14 +455,17 @@ pub const Context = tls13.Context;
 /// - `require_client_cert`: Whether to refuse a client that sends none (server only)
 pub const Config = tls13.Config;
 
-/// Callback functions for QUIC integration.
+/// Callback functions for transport integration. All are optional.
 ///
-/// Required callbacks:
-/// - `on_secret_available`: Called when new encryption level secrets are ready
+/// - `on_secret_available`: Called when new encryption level secrets are ready;
+///   without it the transport gets no keys
+/// - `on_handshake_metadata`: ALPN or transport parameters became known
+/// - `on_peer_finished`: The peer's Finished message verified
 /// - `on_handshake_complete`: Called when handshake finishes successfully
-/// - `on_alert`: Called when TLS alert is sent or received
-///
-/// Optional callbacks:
+/// - `on_alert`: Called when a TLS alert is received (`Context.deliverAlert`)
+/// - `on_ticket_lookup`: Server: return the PSK of a session ticket
+/// - `on_ticket_info`: Server: describe a session ticket. It stays optional;
+///   without it 0-RTT is refused and resumption still works
 /// - `on_session_ticket`: GAP-0132 — invoked on the client when a server
 ///   NewSessionTicket message arrives. Receives a `ParsedNewSessionTicket`
 ///   with borrowed slices into the inbound frame; copy if you need to
@@ -469,19 +483,16 @@ pub const TransportMode = tls13.TransportMode;
 /// QUIC encryption levels (RFC 9001 §4.1).
 ///
 /// Values:
-/// - `Initial`: ClientHello, ServerHello
+/// - `Initial`: ClientHello, ServerHello, and the 0-RTT traffic secret
 /// - `Handshake`: EncryptedExtensions, Certificate, Finished
-/// - `EarlyData`: 0-RTT application data (client → server)
-/// - `ApplicationData`: 1-RTT protected traffic
+/// - `Application`: 1-RTT protected traffic
 pub const EncryptionLevel = tls13.EncryptionLevel;
 
-/// Metadata about completed handshake.
+/// What the peers negotiated, passed to `Callbacks.on_handshake_metadata`.
 ///
 /// Contains:
-/// - Selected cipher suite
 /// - Negotiated ALPN protocol
-/// - Peer certificate (if provided)
-/// - Whether 0-RTT was used
+/// - Local and peer QUIC transport parameters
 pub const HandshakeMetadata = tls13.HandshakeMetadata;
 
 /// Signature algorithm identifiers (RFC 8446 §4.2.3).
@@ -503,10 +514,9 @@ pub const CipherSuite = tls13_full.CipherSuite;
 
 /// ECDHE key exchange groups (RFC 8446 §4.2.7).
 ///
-/// Supported groups:
-/// - `x25519` (recommended)
-/// - `secp256r1` (P-256)
-/// - `secp384r1` (P-384)
+/// Usable groups:
+/// - `x25519` in the default build
+/// - `x25519_mlkem768` in builds with `-Dfips=true`
 pub const NamedGroup = tls13_full.NamedGroup;
 
 /// TLS extension type identifiers (RFC 8446 §4.2).
@@ -528,7 +538,7 @@ pub const H = key_schedule.H;
 /// Fixed value: `0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a`
 pub const initial_salt_v1 = key_schedule.initial_salt_v1;
 
-/// Initial salt for QUIC v2 key derivation (RFC 9369 §4).
+/// Initial salt for QUIC v2 key derivation (RFC 9369 §3.3.1).
 ///
 /// Fixed value: `0x0dede3def700a6db819381be6e269dcbf9bd2ed9`
 pub const initial_salt_v2 = key_schedule.initial_salt_v2;
@@ -552,19 +562,14 @@ pub const Alert = alert.Alert;
 // Observability (otel)
 // ============================================================================
 
-/// Observability seam (otel). The seam is always compiled, but its
-/// `enabled` flag tracks `-Dwith_otel`; when off, every call collapses
-/// to a comptime-known no-op (verified by the disabled-mode test under
-/// tests/observability_disabled_test.zig). Imported as a named module
-/// so it lives in a single module tree across all consumers.
+/// Observability seam (otel). `enabled` is always false in this version, and
+/// there is no build option for it: every call is a comptime-known no-op
+/// (verified by tests/observability_disabled_test.zig). Imported as a named
+/// module so it lives in a single module tree across all consumers.
 pub const observability = @import("observability");
 
-/// Bootstrap helper: builds OTEL TracerProvider/MeterProvider/LoggerProvider
-/// from OTEL_* env vars and publishes Tracer/Meter handles to
-/// `observability.global`. Application entry-point code calls
-/// `observability_init.Otel.init` then `installGlobals()` to publish
-/// providers; when `-Dwith_otel=false` this collapses to an empty
-/// struct so the import never resolves the otel namespace.
+/// Bootstrap helper for otel providers. An empty struct in this version,
+/// because `observability.enabled` is false.
 pub const observability_init = if (observability.enabled)
     @import("observability_init")
 else
