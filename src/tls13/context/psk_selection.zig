@@ -32,6 +32,7 @@ const HandshakeError = types.HandshakeError;
 const HsType = messages_mod.HsType;
 pub const Hash = ks.Hash;
 pub const Secret = ks.Secret;
+const secureZero = std.crypto.secureZero;
 pub const ClientHelloPskIdentityView = handshake_state_mod.ClientHelloPskIdentityView;
 
 /// Callback that resolves a PSK identity to its secret bytes. Returns null
@@ -218,10 +219,12 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
 
             // 1. Derive early secret and binder key (RFC 8446 §7.1)
             // early_secret = HKDF-Extract(0, psk)
-            const early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            defer secureZero(u8, &early_secret.bytes);
             // binder_key = Derive-Secret(early_secret, "ext binder" | "res binder", "")
             // RFC 8446 §7.1: Use "ext binder" for external PSKs, "res binder" for resumption PSKs.
-            const binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
+            var binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
+            defer secureZero(u8, &binder_key.bytes);
 
             // 2. Calculate truncated ClientHello for binder verification (RFC 8446 §4.2.11.2)
             // The transcript for binder computation is the ClientHello truncated before the binders list.
@@ -257,12 +260,14 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             // binder = HMAC(finished_key, Transcript-Hash(Truncated ClientHello))
             const digest_len = ks.digestLength(input.hash_kind);
             var finished_key_buf: [ks.max_digest_length]u8 = undefined;
+            defer secureZero(u8, &finished_key_buf);
             const finished_key = finished_key_buf[0..digest_len];
             ks.expandLabelHash(input.hash_kind, &binder_key, "finished", &[_]u8{}, finished_key) catch {
                 return HandshakeError.CryptoError;
             };
 
-            const expected_binder = ks.hmacHash(input.hash_kind, finished_key, transcript_hash.slice());
+            var expected_binder = ks.hmacHash(input.hash_kind, finished_key, transcript_hash.slice());
+            defer secureZero(u8, &expected_binder.bytes);
 
             // 5. Verify binder using constant-time comparison (security critical!)
             // RFC 8446 §4.2.11.2: "Servers SHOULD check that it is valid"
