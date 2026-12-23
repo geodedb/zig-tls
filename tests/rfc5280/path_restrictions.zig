@@ -141,3 +141,15 @@ test "RFC 5280 §6.1.5: critical policy extensions without a required policy cha
         try b.extension(a, 0x36, "\x02\x01\x00"), // inhibitAnyPolicy 0
     });
 }
+
+test "RFC 5280 §6.1.4(a): a policy mapped to or from anyPolicy is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const policy = "\x06\x03\x2A\x03\x04";
+    const any_policy = "\x06\x04\x55\x1D\x20\x00";
+    for ([_][]const u8{ policy ++ any_policy, any_policy ++ policy }) |mapping| {
+        const value = try b.tlv(a, 0x30, &.{try b.tlv(a, 0x30, &.{mapping})});
+        try std.testing.expectError(error.InvalidPolicyMapping, checkIntermediate(a, &.{try b.extension(a, 0x21, value)}));
+    }
+}
