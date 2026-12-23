@@ -293,7 +293,7 @@ pub const key_schedule = @import("quic_tls");
 /// - `TLSPlaintext` and `TLSInnerPlaintext` record framing
 /// - AEAD encryption/decryption (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)
 /// - Nonce derivation (XOR of sequence number with IV)
-/// - Usage limit tracking (2^23 messages for AES-GCM per RFC 8446 §5.5)
+/// - Usage limit tracking (2^24 messages for AES-GCM per RFC 8446 §5.5)
 /// - Record padding and content type handling
 ///
 /// Note: QUIC does not use traditional TLS records, but these primitives
