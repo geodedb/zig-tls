@@ -811,6 +811,7 @@ pub const HandshakeError = error{
     MissingTransportParameters,
     AlpnNegotiationFailed,
     NoSignatureScheme,
+    MissingSignatureAlgorithms, // a client that does not resume must send them
     FinishedVerifyFailed,
     DowngradeAttempt,
     EmptyCertificateChain,
@@ -842,7 +843,7 @@ keep compiling.
 | Error | Returned by |
 |-------|-------------|
 | `ClientCertificateNotRequested` | `Context.init`: `require_client_cert` without `request_client_cert` |
-| `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der` |
+| `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der`. On a server `processCrypto`: `server_cert_der` without `server_key_der`, and the client does not resume. `Context.init` accepts that, because resuming needs no key |
 
 ### RecordError
 
