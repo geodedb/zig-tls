@@ -12,19 +12,20 @@ A **TLS 1.3** implementation for QUIC written in Zig, strictly adhering to RFC 8
 
 ### Performance note
 
-The <2 ms handshake target is validated on Ed25519 and RSA-2048
-certificate configurations. secp256r1 (P-256) workloads currently
-run 2–3 ms per handshake due to an upstream Zig stdlib limitation
-(PERF-229). See [ADR-0002](docs/adr/0002-ecdsa-p256-performance.md)
-for the full decision record.
+The handshake target is <2 ms. It is a goal, not a measured result: the
+repository has no full-handshake benchmark yet (PERF-232).
+`zig build bench -Doptimize=ReleaseFast` times single operations, among them
+ECDSA P-256 and Ed25519 verification. See
+[ADR-0002](docs/adr/0002-ecdsa-p256-performance.md) for the P-256 decision
+record.
 
 ## Features
 
 ✅ **RFC Compliant** - Implements TLS 1.3 (RFC 8446) and QUIC-TLS (RFC 9001)
-✅ **Zero Dependencies** - Uses only Zig standard library
+✅ **Few Dependencies** - The Zig standard library plus the `thread_pool` package; `-Dfips=true` also needs the `fips` package and OpenSSL
 ✅ **Interop Tested** - Conformance tests against BoringSSL and OpenSSL
 ✅ **QUIC Native** - Designed for QUIC integration, no traditional record layer
-✅ **Well Tested** - 551 unit tests + RFC test vectors + 449 conformance tests
+✅ **Tested** - Unit tests, RFC test vectors and conformance tests
 
 ## Quick Start
 
@@ -85,23 +86,19 @@ zig build -Doptimize=ReleaseFast
 
 ## Test Results
 
-```text
-Build Summary: All steps succeeded; 1000 tests passed ✅
-```
+`zig build test --summary all` and `zig build test-conformance --summary all`
+print the current test counts.
 
-**Comprehensive Test Coverage:**
+**Test Coverage:**
 
-- **551 unit tests** - Per-module tests with RFC subsection references (553 total, 2 skipped)
-- **449 conformance tests** - BoringSSL and OpenSSL parity testing
+- **Unit tests** - Per-module tests with RFC subsection references
+- **Conformance tests** - BoringSSL and OpenSSL parity testing
   - Cryptographic operations (HKDF, AEAD, signatures)
   - X.509 certificate validation and chain building
   - Advanced X.509 extensions (OCSP, CRL, AIA, name constraints, policies)
   - TLS 1.3 protocol compliance (extensions, handshake flows)
-  - Performance benchmarks (latency <2ms, memory <100KB)
   - Security testing (fuzzing, input validation)
   - Post-quantum algorithm readiness (parsing-only)
-
-**Total: 1000 tests** ensuring RFC compliance, cryptographic parity, and production readiness
 
 ## Project Structure
 
@@ -113,7 +110,7 @@ src/
 ├── key_schedule.zig      # HKDF-based key derivation
 ├── record.zig            # Record layer & AEAD operations
 ├── x509.zig              # Certificate parsing & validation
-├── sig.zig               # Signature verification
+├── sig.zig               # CertificateVerify signing and verification
 ├── asn1.zig              # ASN.1 DER decoder
 ├── alert.zig             # TLS alert protocol
 ├── entropy.zig           # Fail-closed RNG helper (SEC-074)
@@ -128,37 +125,52 @@ tests/
 
 ## Usage Example
 
+A client. `transport_params` holds your encoded QUIC transport parameters, and
+`sendCryptoFrame` stands for your QUIC stack.
+
 ```zig
 const std = @import("std");
 const tls = @import("ztls");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+fn onSecret(ctx: *tls.Context, level: tls.EncryptionLevel, secret: []const u8) anyerror!void {
+    // Derive and install the packet protection keys for `level`.
+    _ = .{ ctx, level, secret };
+}
 
-    // Configure TLS context
+fn onComplete(ctx: *tls.Context) anyerror!void {
+    _ = ctx;
+}
+
+fn connect(allocator: std.mem.Allocator, transport_params: []const u8) !void {
     const config = tls.Config{
-        .allocator = gpa.allocator(),
-        .role = .client,
-        .supported_cipher_suites = &.{.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{.x25519},
+        .allocator = allocator,
+        .role = .Client,
+        .server_name = "example.com",
+        .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
         .alpn_protocols = &.{"h3"},
+        .quic_transport_parameters = transport_params,
     };
 
-    // Set up callbacks
-    const callbacks = tls.Callbacks{
-        .on_secret_available = mySecretCallback,
-        .on_handshake_complete = myHandshakeCallback,
-    };
-
-    // Initialize TLS context
-    var ctx = try tls.Context.init(config, callbacks);
+    var ctx = try tls.Context.init(config, .{
+        .on_secret_available = onSecret,
+        .on_handshake_complete = onComplete,
+    });
     defer ctx.deinit();
 
-    // Process incoming CRYPTO frames from QUIC
-    try ctx.processCrypto(crypto_data);
+    // Queue the ClientHello, then send it in Initial CRYPTO frames.
+    try ctx.startClientHandshake();
+    const hello = try ctx.pollCrypto(allocator, .Initial);
+    defer allocator.free(hello);
+    try sendCryptoFrame(.Initial, hello);
+
+    // For every CRYPTO frame received:
+    //   try ctx.processCrypto(level, data);
+    // then poll each level again and send what it returns.
 }
 ```
+
+The client needs a trust anchor: set `Config.trusted_ca_der` or install a
+callback with `tls.x509.setTrustStore`.
 
 ## Architecture
 
@@ -166,14 +178,16 @@ pub fn main() !void {
 
 1. **INTEROP FIRST** - Auto-detects and supports standard TLS 1.3 formats for compatibility with real-world QUIC implementations (quic-go, quinn, msquic)
 2. **RFC-Driven Development** - Every implementation block cites the relevant RFC section
-3. **Zero External Dependencies** - Uses only Zig stdlib primitives
+3. **Standard Library Crypto** - The default build uses only `std.crypto`; `-Dfips=true` uses the OpenSSL FIPS provider ([docs/FIPS.md](docs/FIPS.md))
 
 ### Key Components
 
 - **Key Schedule** - HKDF-based key derivation using `std.crypto.kdf.hkdf`
 - **AEAD Protection** - AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305
 - **Certificate Validation** - X.509 parsing with SNI matching and validity checks
+- **Key Exchange** - X25519; X25519MLKEM768 under `-Dfips=true`. P-256 and P-384 key exchange is not implemented
 - **Signature Verification** - ECDSA (P-256, P-384), RSA-PSS, Ed25519
+- **Signing (server and client certificates)** - Ed25519 and ECDSA P-256. ECDSA P-384 and RSA-PSS keys can sign only under `-Dfips=true`
 
 ## Conformance Testing
 
@@ -205,39 +219,20 @@ make test-conformance
 
 ## Observability
 
-ztls ships with an opt-in OpenTelemetry seam. When the `-Dwith_otel=true`
-build flag is set, the library emits exactly one span per TLS handshake
-(span name: `"TLS handshake"`) with the following semantic-convention
-attributes attached on completion:
-
-- `tls.role` -- `"client"` or `"server"`
-- `tls.protocol.version` -- `"1.3"` (always for ztls)
-- `tls.cipher_suite` -- the negotiated cipher (e.g.
-  `TLS_AES_128_GCM_SHA256`)
-- `network.protocol.name` -- `"tls"`
-
-```bash
-# Default build: no otel symbols, zero overhead.
-zig build test
-
-# Enabled build: one span per handshake, exported via the OTLP
-# defaults (http://localhost:4318) or whatever OTEL_* env vars
-# specify.
-zig build test -Dwith_otel=true
-```
-
-The seam is gated behind a lazy dependency, so the `otel` package is
-only fetched when the flag is on. Application entry-point code that
-wants to install a TracerProvider should call
-`ztls.observability_init.Otel.init` then `installGlobals()`; consult
-the upstream `otel` integration recipe (`otel/docs/integration/RECIPE.md`)
-for the full host-application bootstrap.
+OpenTelemetry export is not available. `src/observability.zig` contains the
+span calls for a TLS handshake, but the seam is a permanent no-op: `enabled`
+is hardcoded to `false`, `build.zig` has no `-Dwith_otel` option, and the
+`otel` dependency was removed on 2026-05-02 because of a Zig 0.16 module
+deduplication problem. No spans are emitted.
 
 ## Documentation
 
-- **BUILD_SYSTEM.md** - Detailed build system documentation
-- **CONFORMANCE_TESTS.md** - BoringSSL/OpenSSL compatibility test documentation
-- **CLAUDE.md** - Project overview and AI assistance context
+- **[docs/API.md](docs/API.md)** - API overview
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** - Modules, data flow and scope
+- **[docs/FIPS.md](docs/FIPS.md)** - FIPS 140-3 and post-quantum mode
+- **[docs/RFC_COVERAGE.md](docs/RFC_COVERAGE.md)** - RFC coverage matrix
+- **[docs/RUNBOOK.md](docs/RUNBOOK.md)** - Operations and release
+- **[docs/adr/](docs/adr/README.md)** - Architecture decision records
 - **RFC References** - All code includes RFC section citations
 
 ## Development
@@ -263,9 +258,10 @@ make clean build
 ### ✅ Completed
 
 - TLS 1.3 handshake state machine
-- HKDF key schedule (RFC 8446 §7, RFC 9001 §5.1)
+- HKDF key schedule, including HKDF-Expand-Label (RFC 8446 §7, RFC 9001 §5.1)
 - AEAD record protection (AES-GCM, ChaCha20-Poly1305)
-- X.509 certificate parsing and validation
+- X.509 certificate parsing and chain validation
+- OCSP staple validation and SCT list parsing
 - Signature verification (ECDSA, RSA-PSS, Ed25519)
 - Alert protocol
 - 0-RTT anti-replay
@@ -273,11 +269,10 @@ make clean build
 
 ### 🚧 Future Work
 
-- HKDF-Expand-Label wrapper (tracked in test vectors)
-- OCSP stapling and SCT support
-- Full certificate chain validation
-- Additional cipher suites (AES-256-GCM-SHA384, AES-CCM)
-- Post-handshake authentication
+- P-256 and P-384 key exchange (QUAL-351)
+- P-384 and RSA-PSS signing in the default build
+- AES-CCM cipher suites
+- OpenTelemetry export
 - Migration to stdlib X.509 when stable
 
 ## Contributing

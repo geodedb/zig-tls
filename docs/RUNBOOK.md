@@ -89,22 +89,23 @@ deviations):
 ### Handshake latency SLO
 
 The library targets <2 ms per TLS 1.3 handshake on commodity x86_64
-hardware. This SLO is validated on Ed25519 and RSA-2048 certificate
-configurations.
+hardware. This is unmeasured for every certificate type: there is no
+full-handshake benchmark (PERF-232).
 
 ### secp256r1 (P-256) performance note
 
-Handshakes using secp256r1 (P-256) certificates currently run in the
-2-3 ms range, above the <2 ms SLO. This is due to an upstream Zig
-stdlib limitation: `std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, ...)`
-verify is ~400-1000 µs vs ~30-80 µs in optimized implementations
-(BoringSSL nistz256).
+P-256 verification uses the generic field arithmetic in the Zig stdlib and is
+expected to be slower than an optimized implementation such as BoringSSL
+nistz256. The ratio and the effect on a full handshake are unmeasured here.
+`zig build bench -Doptimize=ReleaseFast` times the P-256 and Ed25519 verify
+operations on your own hardware.
 
 Guidance:
 
-- **Preferred cert types for meeting the SLO:** Ed25519 or RSA-2048.
-- **Deployments that must use P-256:** expect 2-3 ms per handshake
-  until Zig stdlib improves or a `-Dnistz256=true` opt-in lands.
+- **Prefer Ed25519** where you control both ends.
+- **RSA certificates cannot be used by a server in the default build:** signing
+  needs `-Dfips=true` ([FIPS.md](FIPS.md) §4). A client can verify them.
+- **Deployments that must use P-256:** measure your own handshake latency.
 - **Tracking:** [PERF-229](https://gitlab.com/devnw/zig/tls/-/issues/243),
   [ADR-0002](adr/0002-ecdsa-p256-performance.md).
 
@@ -113,7 +114,8 @@ Guidance:
 The benchmark suite (`zig build bench -Doptimize=ReleaseFast`) includes:
 
 - `benchEcdsaP256Verify` — P-256 verify micro-benchmark. Baseline
-  must not regress >10% between releases.
+  must not regress >10% between releases. Check it by hand with
+  `zig build bench-check-baseline`; no CI job runs it (PERF-236).
 - `benchAeadSeal` / `benchAeadOpen` — record-layer AEAD throughput.
 - `benchKeyDerivation` / `benchTranscriptHash` — handshake path.
 
