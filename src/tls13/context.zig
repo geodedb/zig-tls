@@ -2813,6 +2813,17 @@ pub const Context = struct {
         try self.emitClientHello(rnd, &client_share, null, false);
     }
 
+    /// Whether the client asks for a staple. `trusted_ct_logs` also reads the
+    /// SCTs inside the OCSP response.
+    fn requestsOcsp(self: *const Context) bool {
+        return self.config.require_ocsp or self.config.trusted_ct_logs != null;
+    }
+
+    /// Whether the client asks for SCTs in the TLS extension.
+    fn requestsScts(self: *const Context) bool {
+        return self.config.require_scts or self.config.trusted_ct_logs != null or self.config.on_sct_list != null;
+    }
+
     fn emitClientHello(self: *Context, rnd: [32]u8, client_share: []const u8, cookie: ?[]const u8, retry: bool) !void {
         // Determine PSK parameters
         const has_resumption_psk = self.config.resumption_psk != null;
@@ -2854,6 +2865,8 @@ pub const Context = struct {
             // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
             .server_name = self.config.server_name,
             .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
+            .request_ocsp = self.requestsOcsp(),
+            .request_scts = self.requestsScts(),
             .cookie = cookie,
             .include_early_data = offers_early_data,
             .include_psk = has_any_psk,
