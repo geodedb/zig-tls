@@ -79,6 +79,11 @@ const alert_mod = @import("alert");
 // runtime (the optimizer drops the calls entirely).
 const observability = @import("observability");
 
+comptime {
+    // What a store may forget must no longer pass the ticket age check.
+    if (zero_rtt_mod.replay_period_ms <= 2 * early_data_mod.age_tolerance_ms) @compileError("zero_rtt.replay_period_ms is too short");
+}
+
 /// Zig 0.16 compat: unixTimestamp() was removed; use Io clock to get unix seconds.
 fn unixTimestamp() i64 {
     const ts = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .real);

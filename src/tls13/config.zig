@@ -211,8 +211,8 @@ pub const Config = struct {
     ///
     /// When null, 0-RTT is refused and every handshake is 1-RTT: the per-
     /// Context `AntiReplayWindow` does not outlive the connection, so it would
-    /// accept every replay (RFC 8446 §8). A single-process server may back the
-    /// store with one shared `AntiReplayWindowSized`; servers that share
+    /// accept every replay (RFC 8446 §8). For a server that is one process use
+    /// one `zero_rtt.AntiReplayStore` for all connections; servers that share
     /// tickets MUST share the store.
     ///
     /// See `src/zero_rtt.zig:PersistentAntiReplayStore` for the interface
