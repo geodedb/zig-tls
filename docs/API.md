@@ -468,11 +468,17 @@ ctx.deliverAlert(level, two_byte_payload) catch |e| switch (e) {
 
 ### Outbound alerts
 
-- `Context.sendCloseNotify()` — RFC 8446 §6.1 orderly shutdown. Emits a
-  warning `close_notify` on the Application outbound stream.
-- `Context.sendFatalAlert(desc)` — emit a fatal alert on the current
-  encryption level (Initial/Handshake/Application, selected by `ctx.phase`).
+- `Context.sendCloseNotify()` — RFC 8446 §6.1 orderly shutdown.
+- `Context.sendFatalAlert(desc)` — end the connection with a fatal alert.
   Convenience wrappers: `sendInternalError()`, `sendHandshakeFailure()`.
+- `Context.sentAlert()` — the alert this side closed with, also after an error of
+  `processCrypto`, or null.
+
+In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto`: a
+`close_notify` at Application, a fatal alert at the current encryption level. Send
+them as an alert record. In `.quic` mode nothing is queued, because a CRYPTO
+stream carries no alerts (RFC 9001 §4.8). Close with a CONNECTION_CLOSE frame, for
+a fatal alert of type 0x1c with the code `alert.toQuicCryptoError(desc)`.
 
 `sendCloseNotify()` drops nothing that is still queued, and keeps the traffic
 secrets until `deinit` so that the alert can be protected.
@@ -485,19 +491,15 @@ After any alert send, `exportSecret`, `exportKeyingMaterial` and `sendKeyUpdate`
 fail with `HandshakeError.UnexpectedMessage`. In `.quic` mode `sendKeyUpdate`
 always does, because QUIC has its own key update (RFC 9001 §6).
 
-After any alert send, the Context is `.terminated`; the caller MUST drain
-outbound bytes and emit them on the QUIC CRYPTO stream, then close the
-QUIC connection. Map fatal alerts to QUIC CONNECTION_CLOSE(0x01xx) via
-`alert.toQuicCryptoError(desc)` per RFC 9001 §4.8.
+After any alert send, the Context is `.terminated`.
 
 ```zig
-// Orderly shutdown (peer finished app-data exchange):
+// .tls mode: orderly shutdown. The last 2 bytes are the alert.
 try ctx.sendCloseNotify();
-// drain Application outbound, emit on QUIC CRYPTO, then QUIC CONNECTION_CLOSE.
+const bytes = try ctx.pollCrypto(allocator, .Application);
 
-// Fatal error path (e.g., no cipher in common):
-try ctx.sendHandshakeFailure();
-// drain outbound on current level, CONNECTION_CLOSE with code 0x0128.
+// .quic mode: after an error of processCrypto or sendFatalAlert.
+if (ctx.sentAlert()) |desc| closeQuicConnection(ztls.alert.toQuicCryptoError(desc));
 ```
 
 ## Signature Module
@@ -533,6 +535,26 @@ defer rsa_spki.deinit();
 ## Zero-RTT Module
 
 0-RTT session resumption support (RFC 8446 Section 8).
+
+### Ticket PSK
+
+`Context.resumptionPsk(ticket_nonce, out)` computes the PSK of a ticket (RFC 8446
+§4.6.1) on either side once the handshake is complete. Do not use anything else as
+the PSK of a ticket.
+
+```zig
+// Server: issue a ticket. Each one of a connection gets its own nonce.
+var buf: [48]u8 = undefined;
+const psk = try ctx.resumptionPsk(&nonce, &buf); // store it for on_ticket_lookup
+const body = try ztls.tls13.buildNewSessionTicket(allocator, .{ .ticket_nonce = &nonce, ... });
+
+// Client: in on_session_ticket.
+const psk = try ctx.resumptionPsk(ticket.ticket_nonce, &buf);
+// Store with it: ticket.ticket, ticket.ticket_age_add, ticket.ticket_lifetime, the
+// time of arrival and ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
+```
+
+The PSK is a secret: wipe `buf` when it is stored.
 
 ### Cipher Suite
 

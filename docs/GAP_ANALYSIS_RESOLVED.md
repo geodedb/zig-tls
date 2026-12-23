@@ -33,6 +33,21 @@
 
 ---
 
+## Second handshake review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-120 | 0-RTT refused by a starting or full `AntiReplayStore` could be accepted from a copy later, after the client had sent the data again | Security, Low | The store records what it refuses; without room for that it refuses all 0-RTT for another `replay_period_ms` | `tests/security/early_data_rules.zig` |
+| SEC-121 | The resumption master secret was never derived, so applications could not compute the PSK of a ticket | Security, Medium | `Context.resumptionPsk` (RFC 8446 §4.6.1) | `tests/security/ticket_psk.zig` |
+| SEC-122 | HelloRetryRequest for a group the client does not list | Bug, Low | `NoSharedGroup`, alert handshake_failure (§4.1.1) | `tests/security/negotiation_rules.zig` |
+| SEC-123 | Unauthenticated peers could write to a server's log above debug level | Security, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
+| SEC-124 | Alerts queued as CRYPTO data in `.quic` mode | Bug, Low | Not queued (RFC 9001 §4.8); `Context.sentAlert` | `tests/security/protocol_rules.zig` |
+
+Still open: a ClientHello whose ticket age is more than 10 seconds ahead of the
+server's clock is refused 0-RTT without being recorded, and a copy passes the check
+once the ages match. Only a client with a wrong clock sends one. The store cannot
+help, since that may be days later.
+
 ## Handshake review fixes (2026-12-23)
 
 | Finding | Category | Resolution | Tests |

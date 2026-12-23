@@ -55,6 +55,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server uses the PSK only if the first suite it shares with the client has that
   hash.
 - A client no longer offers a ticket whose hash fits none of its cipher suites.
+- In `.quic` mode alerts are no longer queued for `pollCrypto`: a CRYPTO stream
+  carries none (RFC 9001 section 4.8). The new `Context.sentAlert` returns the
+  description for CONNECTION_CLOSE. **If you send the output of `pollCrypto` over
+  something other than QUIC**, set `transport_mode = .tls` to keep the alerts.
+- `localTransportParameters` and `metadataView` return the parameters from
+  `Config` before they are sent, and on a client.
+- A server without a key exchange group in common with the client fails with the
+  new `HandshakeError.NoSharedGroup` and the alert `handshake_failure`.
+- Refused ClientHellos, refused 0-RTT and installed secrets are logged at debug
+  level only, so that nobody can fill a server's log. Log the error of
+  `processCrypto` if you need them.
 - With `Config.resumption_cipher_suite` set, a client offers 0-RTT only if it
   still has that suite, and refuses a server that accepts 0-RTT with another.
 - The client asks for a stapled OCSP response (`status_request`) with
@@ -164,6 +175,9 @@ These accept valid peers that were refused:
 - `ClientHello.key_share_empty`.
 - `Config.external_psk_hash`, `Config.resumption_cipher_suite`, and
   `Context.earlyDataCipherSuite`: the suite that protects early data.
+- `Context.resumptionPsk`: the PSK of a ticket (RFC 8446 section 4.6.1). Until now
+  an application could not compute it.
+- `Context.sentAlert` and `HandshakeError.NoSharedGroup`.
 
 ## [0.1.32] - 2026-12-22
 
