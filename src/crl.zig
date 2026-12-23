@@ -606,3 +606,18 @@ test "crl parse: an unknown field is an error, not the end of the list" {
     der[serial - 4] = 0x31;
     try testing.expectError(error.UnexpectedTag, CertificateList.parse(a, &der));
 }
+
+fn checkCase(crl_der: []const u8) !void {
+    return checkHsWith(test_certs.rv_leaf, test_certs.rv_ca, &.{crl_der}, hs_now);
+}
+
+test "requireNotRevoked: a partial CRL that is not marked critical decides nothing (RFC 5280 §5.2.4, §5.2.5)" {
+    try testing.expectError(error.CrlUnsupported, checkCase(test_certs.rv_crl_delta));
+    try testing.expectError(error.CrlUnsupported, checkCase(test_certs.rv_crl_idp));
+}
+
+test "requireNotRevoked: fields out of order are an error (RFC 5280 §5.1)" {
+    // In both, the leaf is in a list that follows the last regular field.
+    try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_ext_first));
+    try testing.expectError(error.CrlMalformed, checkCase(test_certs.rv_crl_two_lists));
+}
