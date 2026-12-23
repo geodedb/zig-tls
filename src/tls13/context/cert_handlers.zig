@@ -327,16 +327,24 @@ pub fn validateClientChainAndLeaf(
 fn presentedAnchor(
     alloc: std.mem.Allocator,
     chain: []const []const u8,
-    anchors: anytype,
-    anchor_spkis: []const []const u8,
+    anchors: []const x509.Certificate,
+    anchor_ders: []const []const u8,
+    now_unix: i64,
 ) ?struct { index: usize, der: []const u8 } {
     var i: usize = 1;
     while (i < chain.len) : (i += 1) {
         var c = x509.parseCert(alloc, chain[i]) catch continue;
         defer c.deinit(alloc);
-        for (anchors, anchor_spkis) |a, sp| {
-            if (std.mem.eql(u8, a.subject, c.subject_der) and std.mem.eql(u8, sp, c.spki)) return .{ .index = i, .der = a.der };
+        // A renewed certificate can repeat the name and key; prefer a valid one.
+        var match: ?[]const u8 = null;
+        for (anchors, anchor_ders) |*a, der| {
+            if (!std.mem.eql(u8, a.subject_der, c.subject_der) or !std.mem.eql(u8, a.spki, c.spki)) continue;
+            if (match == null) match = der;
+            x509.checkValidity(now_unix, a) catch continue;
+            match = der;
+            break;
         }
+        if (match) |der| return .{ .index = i, .der = der };
     }
     return null;
 }
@@ -351,7 +359,10 @@ fn presentedAnchor(
 ///     certificate or no anchor issued it. SONNY-6457: this used to append
 ///     EVERY anchor the peer had not sent, so the chain walk (each
 ///     certificate signed by the next) failed as soon as a second, unrelated
-///     anchor was configured.
+///     anchor was configured. Of several anchors with that name, the one
+///     that signed the certificate is appended; the returned issuer is
+///     therefore the anchor that was used. Choosing costs at most one
+///     signature check per configured anchor for the whole path.
 /// (c) SONNY-7881: a presented certificate (other than the leaf) with an
 ///     anchor's subject AND key is that trust anchor (RFC 5280 §6.1.1(d)), so
 ///     the path ends there and the anchor replaces it. WebPKI servers send
@@ -369,53 +380,48 @@ fn validateWithAnchors(
 ) !x509.LeafAndIssuer {
     if (chain.len == 0) return HandshakeError.CertificateValidationFailed;
 
+    // Parallel lists; unparseable anchors are left out. Reserved up front so
+    // that no append can fail halfway.
+    var anchors = std.ArrayList(x509.Certificate).empty;
+    defer {
+        for (anchors.items) |a| a.deinit(alloc);
+        anchors.deinit(alloc);
+    }
+    var anchor_ders = std.ArrayList([]const u8).empty;
+    defer anchor_ders.deinit(alloc);
     var anchor_spkis = std.ArrayList([]const u8).empty;
-    defer {
-        for (anchor_spkis.items) |sp| alloc.free(sp);
-        anchor_spkis.deinit(alloc);
-    }
-    var anchor_subjects = std.ArrayList(struct { der: []const u8, subject: []u8 }).empty;
-    defer {
-        for (anchor_subjects.items) |a| alloc.free(a.subject);
-        anchor_subjects.deinit(alloc);
-    }
+    defer anchor_spkis.deinit(alloc);
+    try anchors.ensureTotalCapacity(alloc, trusted_ca_der.len);
+    try anchor_ders.ensureTotalCapacity(alloc, trusted_ca_der.len);
+    try anchor_spkis.ensureTotalCapacity(alloc, trusted_ca_der.len);
     for (trusted_ca_der) |anchor_der| {
-        var parsed = x509.parseCert(alloc, anchor_der) catch continue;
-        defer parsed.deinit(alloc);
-        const spki_copy = try alloc.dupe(u8, parsed.spki);
-        anchor_spkis.append(alloc, spki_copy) catch |e| {
-            alloc.free(spki_copy);
-            return e;
-        };
-        const subject_copy = try alloc.dupe(u8, parsed.subject_der);
-        anchor_subjects.append(alloc, .{ .der = anchor_der, .subject = subject_copy }) catch |e| {
-            alloc.free(subject_copy);
-            return e;
-        };
+        const parsed = x509.parseCert(alloc, anchor_der) catch continue;
+        anchors.appendAssumeCapacity(parsed);
+        anchor_ders.appendAssumeCapacity(anchor_der);
+        anchor_spkis.appendAssumeCapacity(parsed.spki);
     }
 
     var effective = std.ArrayList([]const u8).empty;
     defer effective.deinit(alloc);
-    if (presentedAnchor(alloc, chain, anchor_subjects.items, anchor_spkis.items)) |hit| {
+    if (presentedAnchor(alloc, chain, anchors.items, anchor_ders.items, now_unix)) |hit| {
         // (c): end the path at the anchor itself.
         try effective.appendSlice(alloc, chain[0..hit.index]);
         try effective.append(alloc, hit.der);
     } else {
         try effective.appendSlice(alloc, chain);
     }
+    var checks_left = anchors.items.len;
     var added: usize = 0;
-    while (added < anchor_subjects.items.len) : (added += 1) {
+    while (added < anchors.items.len) : (added += 1) {
         var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch break;
         defer last.deinit(alloc);
         if (std.mem.eql(u8, last.subject_der, last.issuer_der)) break; // path ends at a self-issued cert
-        const next: ?[]const u8 = for (anchor_subjects.items) |a| {
-            if (!std.mem.eql(u8, a.subject, last.issuer_der)) continue;
-            const already = for (effective.items) |e| {
-                if (std.mem.eql(u8, e, a.der)) break true;
-            } else false;
-            if (!already) break a.der;
-        } else null;
-        try effective.append(alloc, next orelse break);
+        const next = x509.findIssuingAnchor(alloc, &last, anchors.items, now_unix, &checks_left) orelse break;
+        const already = for (effective.items) |e| {
+            if (std.mem.eql(u8, e, anchor_ders.items[next])) break true;
+        } else false;
+        if (already) break;
+        try effective.append(alloc, anchor_ders.items[next]);
     }
 
     const prev = tl_trusted_anchor_spkis;

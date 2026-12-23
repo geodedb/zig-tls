@@ -2918,6 +2918,45 @@ pub const LeafAndIssuer = struct {
     }
 };
 
+/// Index of the trust anchor in `anchors` that issued `child`, or null when no
+/// anchor has the issuer's name.
+///
+/// Several anchors can share a name, for example after a CA renewed its key or
+/// its certificate. Then the one that is valid at `now_unix` and whose key
+/// verifies `child` is chosen, preferably a self-issued one because the path
+/// ends there. If none qualifies, the first match is returned; validating the
+/// path then fails.
+///
+/// Each signature check takes one from `checks_left`, and none is made at zero.
+/// Share one counter across a path so that a peer cannot multiply the work.
+pub fn findIssuingAnchor(
+    alloc: std.mem.Allocator,
+    child: *const Certificate,
+    anchors: []const Certificate,
+    now_unix: i64,
+    checks_left: *usize,
+) ?usize {
+    var first: ?usize = null;
+    var several = false;
+    for (anchors, 0..) |a, i| {
+        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        if (first == null) first = i else several = true;
+    }
+    if (!several) return first;
+
+    var cross_signed: ?usize = null;
+    for (anchors, 0..) |*a, i| {
+        if (!std.mem.eql(u8, a.subject_der, child.issuer_der)) continue;
+        checkValidity(now_unix, a) catch continue;
+        if (checks_left.* == 0) break;
+        checks_left.* -= 1;
+        if (!verifyCertSig(a.spki, child.tbs, child.sig_algo_oid, child.sig_value, alloc)) continue;
+        if (std.mem.eql(u8, a.subject_der, a.issuer_der)) return i;
+        if (cross_signed == null) cross_signed = i;
+    }
+    return cross_signed orelse first;
+}
+
 /// PERF-262: Like `validateChainReturnParsed`, but also hands back the parsed
 /// issuer (`chain_der[1]`) so the OCSP-staple validator does not re-parse it
 /// (`validateChainReturnParsed` parses and then frees every intermediate).
