@@ -112,6 +112,17 @@ fn keyPair(seed: u8) !Ecdsa.KeyPair {
     return Ecdsa.KeyPair.generateDeterministic([_]u8{seed} ** 32);
 }
 
+/// SEC1 ECPrivateKey of the key derived from `seed`.
+pub fn privateKey(a: std.mem.Allocator, seed: u8) ![]u8 {
+    const key = try keyPair(seed);
+    return tlv(a, 0x30, &.{
+        "\x02\x01\x01",
+        try tlv(a, 0x04, &.{&key.secret_key.toBytes()}),
+        "\xA0\x0A\x06\x08\x2A\x86\x48\xCE\x3D\x03\x01\x07",
+        try tlv(a, 0xA1, &.{try tlv(a, 0x03, &.{ "\x00", &key.public_key.toUncompressedSec1() })}),
+    });
+}
+
 /// Critical extension with OID 2.5.29.`id`.
 pub fn extension(a: std.mem.Allocator, id: u8, value: []const u8) ![]u8 {
     return tlv(a, 0x30, &.{ &.{ 0x06, 0x03, 0x55, 0x1D, id, 0x01, 0x01, 0xFF }, try tlv(a, 0x04, &.{value}) });

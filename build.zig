@@ -921,6 +921,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_tls13_test = b.addRunArtifact(tls13_test);
     test_step.dependOn(&run_tls13_test.step);
+    b.step("test-tls13", "Run the inline tests of the tls13 module").dependOn(&run_tls13_test.step);
 
     // SEC-077: the gate in Context.init is a panic, which a test block cannot
     // observe. This program exits 0 only if the gate behaved as it must.
@@ -1146,6 +1147,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_x509_unit_test = b.addRunArtifact(x509_unit_test);
     test_step.dependOn(&run_x509_unit_test.step);
+    b.step("test-x509", "Run the X.509 unit tests").dependOn(&run_x509_unit_test.step);
 
     const sig_unit_test = b.addTest(.{
         .root_module = b.createModule(.{

@@ -71,6 +71,8 @@ const Setup = struct {
     /// Anchors the client trusts for the server certificate (null: global).
     client_server_anchors: ?[]const []const u8 = null,
     mtls: bool = true,
+    client_cert: []const u8 = client_leaf,
+    client_key: []const u8 = client_leaf_key,
 };
 
 /// Runs one handshake; true when both sides completed it and, with mTLS,
@@ -87,7 +89,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .role = .Server,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
         .supported_groups = &.{.x25519},
-        .supported_signature_schemes = &.{.ed25519},
+        .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
         .server_cert_der = server_cert,
         .server_key_der = server_key,
         .request_client_cert = setup.mtls,
@@ -100,10 +102,10 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .role = .Client,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
         .supported_groups = &.{.x25519},
-        .supported_signature_schemes = &.{.ed25519},
+        .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
         .server_name = "ed25519.example.com",
-        .client_cert_der = if (setup.mtls) client_leaf else null,
-        .client_key_der = if (setup.mtls) client_leaf_key else null,
+        .client_cert_der = if (setup.mtls) setup.client_cert else null,
+        .client_key_der = if (setup.mtls) setup.client_key else null,
         .trusted_ca_der = setup.client_server_anchors,
         .quic_transport_parameters = &[_]u8{},
     }, .{});
@@ -165,4 +167,24 @@ test "client chain: anchors with the same name and key, one expired or cross-sig
     try expectAnyOrder(try builder.cert(a, .{ .subject = ca.subject_der, .issuer = ca.subject_der, .key = 7, .signer = 7, .ca = true, .spki = ca.spki, .not_after = "210101000000Z" }));
     // Issued by a CA that is not configured, so its path cannot be completed.
     try expectAnyOrder(try builder.cert(a, .{ .subject = ca.subject_der, .issuer = try builder.cn(a, "Older CA"), .key = 7, .signer = 8, .ca = true, .spki = ca.spki }));
+}
+
+test "client chain: an anchor whose name has another encoding" {
+    if (comptime tls13.fips_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const as_issued = try builder.cn(a, "Client CA");
+    const as_configured = try builder.name(a, &.{try builder.cnAttr(a, builder.printable, "CLIENT CA")});
+    const anchor = try builder.cert(a, .{ .subject = as_configured, .issuer = as_configured, .key = 2, .signer = 2, .ca = true });
+    // Same name, other key: the choice between anchors must compare names alike.
+    const renewed = try builder.cert(a, .{ .subject = as_issued, .issuer = as_issued, .key = 3, .signer = 3, .ca = true });
+    const leaf = try builder.cert(a, .{ .subject = try builder.cn(a, "client"), .issuer = as_issued, .key = 1, .signer = 2, .san = &.{try builder.dns(a, "client.test")} });
+    for ([_][]const []const u8{ &.{anchor}, &.{ renewed, anchor }, &.{ anchor, renewed } }) |anchors| {
+        try testing.expect(try handshake(testing.allocator, .{
+            .server_client_anchors = anchors,
+            .client_cert = leaf,
+            .client_key = try builder.privateKey(a, 1),
+        }));
+    }
 }
