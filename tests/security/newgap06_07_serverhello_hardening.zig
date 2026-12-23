@@ -163,6 +163,7 @@ test "QUAL-391: ServerHello with non-zero legacy_compression_method -> IllegalCo
 
 fn assertFatalAlert(ctx: *tls13.Context, level: tls13.EncryptionLevel, description: u8) !void {
     try testing.expect(ctx.phase == .terminated);
+    try testing.expectEqual(description, @intFromEnum(ctx.sentAlert().?));
     const out = try ctx.pollCrypto(testing.allocator, level);
     defer testing.allocator.free(out);
     try testing.expect(out.len >= 2);
@@ -174,6 +175,8 @@ test "QUAL-393: IllegalSessionIdEcho queues an illegal_parameter fatal alert" {
     const alloc = testing.allocator;
     var ctx = try clientCtx();
     defer ctx.deinit();
+    // Over QUIC no alert is queued (RFC 9001 §4.8).
+    ctx.config.transport_mode = .tls;
     try ctx.startClientHandshake();
     // A server answers only a ClientHello that was sent.
     testing.allocator.free(try ctx.pollCrypto(testing.allocator, .Initial));
@@ -197,6 +200,8 @@ test "QUAL-393: TooManyExtensions queues a decode_error fatal alert" {
     const alloc = testing.allocator;
     var ctx = try clientCtx();
     defer ctx.deinit();
+    // Over QUIC no alert is queued (RFC 9001 §4.8).
+    ctx.config.transport_mode = .tls;
     try ctx.startClientHandshake();
     // A server answers only a ClientHello that was sent.
     testing.allocator.free(try ctx.pollCrypto(testing.allocator, .Initial));
