@@ -154,7 +154,8 @@ Each of these can refuse a peer that was accepted before:
   parse a P-256 key, for example with the seed of an Ed25519 key. The peer
   refused that signature. After the key only what the format allows may follow:
   curve and public key in SEC1; attributes and, in version 1, a public key in
-  PKCS#8.
+  PKCS#8. Keys that GnuTLS wrote with a zero byte before the private value now
+  work in the default build too.
 - An endpoint whose own private key is malformed, or of another type or curve
   than its certificate, fails with `BadKey` and the alert `internal_error` in
   every build. The error was often one of the DER decoder, and the alert
