@@ -117,7 +117,27 @@ test "negotiation: no retry for a client that repeats the empty list or lacks ou
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
-    try testing.expectError(error.UnsupportedKeyShareGroup, server.processCrypto(.Initial, try client.clientHello(.{ .empty_share = true, .supported_groups = &.{.secp256r1} })));
+    try testing.expectError(error.NoSharedGroup, server.processCrypto(.Initial, try client.clientHello(.{ .empty_share = true, .supported_groups = &.{.secp256r1} })));
+}
+
+test "negotiation: no retry for a group the client does not list" {
+    // It would have to abort (RFC 8446 §4.1.4).
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
+        var config = fixtures.serverConfig();
+        config.transport_mode = mode;
+        var server = try Context.init(config, .{});
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        const hello = try client.clientHello(.{ .wrong_group = true, .supported_groups = &.{.secp256r1} });
+        try testing.expectError(error.NoSharedGroup, server.processCrypto(.Initial, hello));
+        try testing.expect(!server.hrr_sent);
+        // handshake_failure (§4.1.1), and no HelloRetryRequest before it.
+        try testing.expectEqualSlices(u8, &.{ 2, 40 }, try poll(arena, &server, .Initial));
+    }
 }
 
 test "negotiation: the server keeps only so many ALPN names" {

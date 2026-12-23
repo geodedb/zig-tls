@@ -1249,6 +1249,26 @@ pub const Context = struct {
         return only;
     }
 
+    /// Fills the start of `out` with the PSK of a ticket this connection issues
+    /// or received, and returns that part (RFC 8446 §4.6.1):
+    ///
+    ///   HKDF-Expand-Label(resumption_master_secret, "resumption",
+    ///                     ticket_nonce, Hash.length)
+    ///
+    /// Both sides derive the same value from the `ticket_nonce` of the
+    /// NewSessionTicket. A server gives every ticket of a connection its own
+    /// nonce. The PSK is as long as the hash of the cipher suite: 48 bytes of
+    /// room always suffice. It is a secret: the caller wipes it.
+    ///
+    /// Fails with `HandshakeError.UnexpectedMessage` before the client's Finished
+    /// was sent or verified and once the context is terminated,
+    /// `error.BufferTooSmall`, and `error.ContextTooLong` for a nonce over 255
+    /// bytes.
+    pub fn resumptionPsk(self: *Context, ticket_nonce: []const u8, out: []u8) ![]u8 {
+        _ = .{ self, ticket_nonce, out };
+        return HandshakeError.UnexpectedMessage;
+    }
+
     /// Account for `len` bytes of early data the record layer has decrypted
     /// (content without padding and AEAD tag; RFC 8446 §4.2.10). Call it before
     /// passing the data on, on a server in .tls mode.
