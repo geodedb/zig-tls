@@ -174,16 +174,6 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
     // costs the embedder a lookup. Later ones are treated as unknown.
     const considered = input.offered_identities[0..@min(input.offered_identities.len, max_considered_identities)];
     for (considered, 0..) |ident, idx| {
-        // RFC 8446 §4.2.11.1: Validate obfuscated_ticket_age bounds
-        // The ticket age should not be unreasonably large (e.g., > 7 days in milliseconds)
-        // This is a basic sanity check; full validation must be done by the callback
-        const max_ticket_age_ms = 7 * 24 * 60 * 60 * 1000; // 7 days
-        if (ident.obfuscated_ticket_age > max_ticket_age_ms * 2) {
-            // Skip this PSK if the obfuscated age is unreasonably large
-            // Note: The factor of 2 accounts for obfuscation via ticket_age_add
-            continue;
-        }
-
         // RFC 8446 §4.2.11: Try external PSK config first, then fall back to ticket lookup callback.
         // External PSKs are provisioned out-of-band and use "ext binder" label.
         // Resumption PSKs come from NewSessionTicket and use "res binder" label.
