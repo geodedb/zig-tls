@@ -151,7 +151,7 @@ pub fn parseCookie(data: []const u8) CookieError![]const u8 {
     if (data.len < 2) return error.TooShort;
 
     // Read 2-byte big-endian length
-    const len = std.mem.readInt(u16, data[0..2], .big);
+    const len: usize = std.mem.readInt(u16, data[0..2], .big);
 
     // Check for empty cookie (invalid per RFC)
     if (len == 0) return error.EmptyCookie;

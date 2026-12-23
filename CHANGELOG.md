@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Length checks on peer data no longer overflow. One malformed ClientHello from
+  an unauthenticated peer (`server_name`, `signature_algorithms`, ALPN or
+  `pre_shared_key` with a length near 2^16) panicked a server in Debug and
+  ReleaseSafe, and could make it read out of bounds in ReleaseFast and
+  ReleaseSmall. EncryptedExtensions, CertificateVerify and the SCT list of a
+  Certificate had the same mistake.
+- A HelloRetryRequest cookie too large to echo fails the handshake with
+  `ClientHelloTooLarge`. It panicked the client, or produced a ClientHello with
+  a wrong length in ReleaseFast and ReleaseSmall.
 - Handshake messages are accepted only in the order of RFC 8446 App. A. A
   client accepted a server Finished without Certificate or CertificateVerify,
   and an mTLS server accepted a client Certificate without CertificateVerify
