@@ -19,9 +19,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server looks up at most 16 of the PSK identities a client offers.
 - Key schedule and handshake secrets, including `finished_key`, no longer stay
   behind on the stack.
+- An OCSP response without nextUpdate expires 24 hours after thisUpdate. It
+  never did, so one saved before a revocation could be stapled forever.
+- "Revoked" in any entry of an OCSP response for the certificate counts, and a
+  responder certificate must name the issuer.
+- CRL checks fail closed: malformed and partial CRLs are refused instead of
+  hiding revoked certificates.
 
 ### Changed
 
+- The client asks for a stapled OCSP response (`status_request`) with
+  `require_ocsp` or `trusted_ct_logs`, and for SCTs
+  (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
+  `on_sct_list`. It never asked before, so servers that follow the RFCs sent
+  neither. Other ClientHellos do not change.
+- A staple or SCT list that nobody asked for ends the handshake with
+  `UnsolicitedExtension` (RFC 8446 section 4.2). Clients used to accept them
+  without any of these settings. Servers refuse them from clients, because they
+  never ask.
+- A client that asked for a staple refuses a must-staple certificate without
+  one (`MissingOcspResponse`).
+- A staple that identifies the certificate only by a SHA-1 hash counts as no
+  staple instead of an error, unless a staple is mandatory.
 - A server accepts 0-RTT only with a persistent anti-replay store and an
   `on_ticket_info` callback. Without them it uses 1-RTT.
 - Alerts sent before the Handshake keys exist go out at Initial.
@@ -31,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OCSP responses signed by a delegated responder were always refused, and so
+  was any staple when the server sent only its leaf certificate.
 - Valid tickets were refused because their obfuscated age was read as an age.
 - Accepted early data was never confirmed, limited or ended.
 - The signature scheme now fits the key type of the configured certificate.
@@ -42,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Config.crls_der`: check the peer's leaf certificate against CRLs you supply
+  (`CertificateRevoked`, `CrlValidationFailed`).
+- `Config.trusted_ct_logs`: verify SCT signatures (`SctVerificationFailed`).
+  SCTs embedded in a certificate do not count yet. Most public CAs deliver SCTs
+  only that way, so `require_scts` refuses their servers.
 - `on_ticket_info`, `TicketInfo`, `resumption_ticket_age_ms`,
   `recordEarlyData`, `Context.early_data` and `EarlyDataStatus`.
 
