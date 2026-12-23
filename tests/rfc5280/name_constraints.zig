@@ -87,13 +87,14 @@ test "RFC 5280 §4.2.1.10: excluding all addresses leaves DNS-only certificates 
 }
 
 test "RFC 5280 §4.2.1.10: an address given as a DNS name or CN is still constrained" {
-    // matchDnsName accepts an IP literal in either place.
+    // It never authenticates an address; without a host name (mTLS) the
+    // constraint itself has to refuse it.
     var f = Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const nc = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
-    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "10.1.2.3"), &.{}, "10.1.2.3"));
-    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "leaf"), &.{try b.dns(a, "10.1.2.3")}, "10.1.2.3"));
+    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "10.1.2.3"), &.{}, ""));
+    try std.testing.expectError(violation, f.check(nc, try b.cn(a, "leaf"), &.{try b.dns(a, "10.1.2.3")}, ""));
 }
 
 test "RFC 5280 §4.2.1.10: constraints past the 32nd subtree are enforced" {
