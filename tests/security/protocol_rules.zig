@@ -447,7 +447,7 @@ test "bounds: a retry cookie too long to echo ends the handshake with an error" 
     @memset(cookie, 'c');
     const retry = try server.helloRetryRequestWithCookie(try poll(arena, &client, .Initial), cookie);
     try testing.expectError(error.ClientHelloTooLarge, client.processCrypto(.Initial, retry));
-    try expectAlertAtInitial(arena, &client, 50);
+    try expectAlertAtInitial(arena, &client, 80);
 }
 
 test "bounds (control): a client echoes a long cookie that fits" {
