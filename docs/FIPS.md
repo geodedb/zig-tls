@@ -66,6 +66,7 @@ module.
 | CSPRNG (`entropy.fillRandom`) | platform `randomSecure` | SP 800-90A DRBG via `Csprng.bytes` (fail-closed) |
 | CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`; **ML-DSA** handshake sigs available |
 | X.509 cert-CHAIN sigs (`verifyCertSig`) | std.crypto (Ed25519/ECDSA/RSA-PKCS#1/RSA-PSS) | classical cert-chain verification routed through the FIPS provider for the canonical (curve/hash) pairings (see §8); residual off-diagonal combos stay on std.crypto with `// fips-exempt` annotations; **ML-DSA** cert-chain verification via `fromPublicBytes` |
+| RSA keys that verify signatures | 2048, 3072 or 4096 bits (more exactly, a modulus of 256, 384 or 512 bytes); odd exponents from 3 | any length from 2048 to 4096 bits; odd exponents from 65537 (FIPS 186-5) |
 | Compressed EC points | refused everywhere | the leaf key that verifies CertificateVerify may be compressed, because the provider decodes the whole SPKI. Issuer keys may not, as in the default build. RFC 5480 §2.2 allows both forms in certificates. Key shares are not affected: neither build negotiates a NIST curve |
 | Startup self-test | n/a | `Context.init` calls `cb.assertActive()` → the OpenSSL FIPS provider module self-test (KATs); hard-fails (panic) if the provider is absent or not self-tested (spec §3.1) |
 

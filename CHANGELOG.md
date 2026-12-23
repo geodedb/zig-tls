@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server looks up at most 16 of the PSK identities a client offers.
 - With `-Dfips=true`, RSA keys above 4096 bits are refused, as in the standard
   build. A peer could use larger ones to make verification expensive.
+- `AeadCipher` stops working after `wipe()` and past its integrity limit: seal
+  and open fail with `AeadLimitExceeded`. A wiped cipher used an all-zero key.
 - Key schedule and handshake secrets, including `finished_key`, no longer stay
   behind on the stack.
 - An OCSP response without nextUpdate expires 24 hours after thisUpdate. It
@@ -47,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
 - Parsed ClientHellos are logged at debug level, not as errors.
+- The TLS record helpers apply the limits of RFC 8446 section 5.
+  `packInnerPlaintext` and `unpackInnerPlaintext` take up to 2^14 bytes of
+  content, one more than before, and only the types `alert`, `handshake` and
+  `application_data`. `encodePlaintext` takes up to 2^14 + 256 bytes for
+  `application_data`. `decodePlaintext` refuses larger records and accepts any
+  legacy version, so `LegacyVersion` is now a non-exhaustive enum.
 - The client asks for a stapled OCSP response (`status_request`) with
   `require_ocsp` or `trusted_ct_logs`, and for SCTs
   (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
@@ -93,6 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Each of these can refuse a peer that was accepted before:
 
+- RSA keys must have 2048 to 4096 bits to verify any signature. The standard
+  build accepted 1024 bits on certificates, CRLs, OCSP responses, SCTs and in
+  the handshake. A trust anchor with a shorter key can no longer issue anything.
+- An empty `Config.trusted_ca_der` trusts nothing. It meant the process-wide
+  trust store; use null for that.
 - With `Config.trusted_ca_der`, the path must end in one of the listed
   certificates. Any certificate with the key of a listed one was trusted, so a
   listed sub-CA could sign itself under another name and escape its name
