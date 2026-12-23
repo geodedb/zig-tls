@@ -246,6 +246,7 @@ test "running out of memory is not the certificate's fault" {
     // It has a SAN: parsing a certificate without one allocates nothing.
     client_config.client_cert_der = certs.client_chain_leaf;
     client_config.client_key_der = certs.client_chain_leaf_key;
+    client_config.client_intermediates_der = &.{certs.client_chain_ca};
     for ([_]bool{ true, false }) |client_fails| for ([_]bool{ true, false }) |own_anchors| {
         var index: usize = 0;
         while (true) : (index += 1) {
