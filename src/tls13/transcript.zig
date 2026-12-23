@@ -433,58 +433,6 @@ pub const Transcript = struct {
     }
 };
 
-/// Create a synthetic message_hash message for HelloRetryRequest.
-///
-/// RFC 8446 §4.4.1: The message_hash is a synthetic handshake message with
-/// type 254 containing Hash(ClientHello1).
-///
-/// ## Parameters
-///
-/// - `allocator`: Memory allocator for the returned buffer
-/// - `client_hello1_hash`: Hash of the first ClientHello (32 or 48 bytes)
-///
-/// ## Returns
-///
-/// - Handshake-framed message: [254][0][0][len][hash_bytes]
-/// - Caller owns returned slice and must free it
-///
-/// ## Wire Format
-///
-/// ```
-/// struct {
-///     HandshakeType msg_type = message_hash(254);
-///     uint24 length = Hash.length;
-///     opaque hash_output<Hash.length>;
-/// } MessageHash;
-/// ```
-///
-/// ## Usage
-///
-/// ```zig
-/// const ch1_hash: [32]u8 = ...; // Hash(ClientHello1)
-/// const msg_hash = try createMessageHash(allocator, &ch1_hash);
-/// defer allocator.free(msg_hash);
-/// transcript.update(msg_hash);
-/// ```
-pub fn createMessageHash(allocator: std.mem.Allocator, client_hello1_hash: []const u8) ![]u8 {
-    // Validate hash length (must be 32 for SHA-256 or 48 for SHA-384)
-    if (client_hello1_hash.len != 32 and client_hello1_hash.len != 48) {
-        return error.InvalidHashLength;
-    }
-
-    // Allocate buffer: 4-byte header + hash
-    var buf = try allocator.alloc(u8, 4 + client_hello1_hash.len);
-
-    // Construct message: [type][length:3][hash]
-    buf[0] = MESSAGE_HASH_TYPE; // 254
-    buf[1] = 0; // Length high byte
-    buf[2] = 0; // Length middle byte
-    buf[3] = @intCast(client_hello1_hash.len); // Length low byte
-    @memcpy(buf[4..], client_hello1_hash);
-
-    return buf;
-}
-
 /// Cache of transcript hash digests for both SHA-256 and SHA-384.
 /// Used to store snapshots at key handshake points.
 pub const HashDigestCache = struct {
@@ -525,63 +473,6 @@ test "MESSAGE_HASH_TYPE constant value" {
 
     // RFC 8446 §4.4.1: message_hash type is 254 (0xFE)
     try testing.expectEqual(254, MESSAGE_HASH_TYPE);
-}
-
-test "createMessageHash - SHA-256" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    // Create a 32-byte hash (SHA-256)
-    var ch1_hash: [32]u8 = undefined;
-    std.testing.io.random(&ch1_hash);
-
-    const msg_hash = try createMessageHash(allocator, &ch1_hash);
-    defer allocator.free(msg_hash);
-
-    // Verify structure: [type:1][length:3][hash:32]
-    try testing.expectEqual(4 + 32, msg_hash.len);
-    try testing.expectEqual(MESSAGE_HASH_TYPE, msg_hash[0]);
-    try testing.expectEqual(@as(u8, 0), msg_hash[1]); // Length high byte
-    try testing.expectEqual(@as(u8, 0), msg_hash[2]); // Length middle byte
-    try testing.expectEqual(@as(u8, 32), msg_hash[3]); // Length low byte
-    try testing.expectEqualSlices(u8, &ch1_hash, msg_hash[4..]);
-}
-
-test "createMessageHash - SHA-384" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    // Create a 48-byte hash (SHA-384)
-    var ch1_hash: [48]u8 = undefined;
-    std.testing.io.random(&ch1_hash);
-
-    const msg_hash = try createMessageHash(allocator, &ch1_hash);
-    defer allocator.free(msg_hash);
-
-    // Verify structure: [type:1][length:3][hash:48]
-    try testing.expectEqual(4 + 48, msg_hash.len);
-    try testing.expectEqual(MESSAGE_HASH_TYPE, msg_hash[0]);
-    try testing.expectEqual(@as(u8, 0), msg_hash[1]);
-    try testing.expectEqual(@as(u8, 0), msg_hash[2]);
-    try testing.expectEqual(@as(u8, 48), msg_hash[3]);
-    try testing.expectEqualSlices(u8, &ch1_hash, msg_hash[4..]);
-}
-
-test "createMessageHash - invalid hash length" {
-    const testing = std.testing;
-    const allocator = testing.allocator;
-
-    // 31 bytes (invalid - not 32 or 48)
-    var invalid_hash: [31]u8 = undefined;
-    std.testing.io.random(&invalid_hash);
-
-    try testing.expectError(error.InvalidHashLength, createMessageHash(allocator, &invalid_hash));
-
-    // 40 bytes (invalid)
-    var invalid_hash2: [40]u8 = undefined;
-    std.testing.io.random(&invalid_hash2);
-
-    try testing.expectError(error.InvalidHashLength, createMessageHash(allocator, &invalid_hash2));
 }
 
 test "Transcript.handleHelloRetryRequest - SHA-256" {

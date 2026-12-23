@@ -26,6 +26,7 @@ test {
     _ = @import("ticket_psk.zig");
     _ = @import("negotiation_rules.zig");
     _ = @import("extension_rules.zig");
+    _ = @import("server_hello_rules.zig");
 }
 
 const Context = tls13.Context;

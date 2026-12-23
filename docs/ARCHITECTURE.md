@@ -20,8 +20,7 @@ src/
 │   │   ├── key_update.zig
 │   │   ├── peer_flight.zig # Legal order of the peer's messages
 │   │   ├── psk_selection.zig
-│   │   ├── server_flight_builders.zig
-│   │   └── server_hello_parsers.zig
+│   │   └── server_flight_builders.zig
 │   ├── types.zig           # Core types (Role, errors, metadata)
 │   ├── transcript.zig      # Transcript hash management
 │   ├── handshake_state.zig # State machine, CRYPTO buffering

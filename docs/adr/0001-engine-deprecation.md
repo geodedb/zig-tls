@@ -15,7 +15,7 @@ rejection, `parseRealServerHello` supported_versions checks) have
 equivalent behavioural coverage through the inline tests of
 `src/tls13/handshake_state.zig` (FailingAllocator),
 `src/tls13/messages.zig` (SEC-009) and
-`src/tls13/context/server_hello_parsers.zig` (RFC 8446 §4.2.1); the
+`tests/security/server_hello_rules.zig` (RFC 8446 §4.2.1); the
 `parseMinimalHelloPub` canonical definition already lived in
 `src/tls13/messages.zig` and is unaffected.
 
