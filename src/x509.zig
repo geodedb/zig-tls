@@ -1589,23 +1589,12 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
     const tbs_bytes = cert_seq[tbs_start..tbs_end];
     ci.off = tbs_end;
 
-    // PERF-017: Extract outer signatureAlgorithm OID and signatureValue.
-    var outer_sig_algo_oid: []const u8 = &[_]u8{};
-    var outer_sig_value: []const u8 = &[_]u8{};
-    {
-        const saved_off = ci.off;
-        if (ci.readSequence()) |sa_seq| {
-            var sa_dec = asn1.Decoder.init(sa_seq);
-            if (sa_dec.readOID()) |oid| {
-                outer_sig_algo_oid = oid;
-            } else |_| {}
-        } else |_| {
-            ci.off = saved_off;
-        }
-        if (ci.readBitString()) |sig_bits| {
-            outer_sig_value = sig_bits;
-        } else |_| {}
-    }
+    // PERF-017 / PERF-214: signatureAlgorithm OID and signatureValue. Both are
+    // mandatory, so chain validation never has to parse the certificate again.
+    var sa_dec = asn1.Decoder.init(try ci.readSequence());
+    const outer_sig_algo_oid = try sa_dec.readOID();
+    const outer_sig_value = try ci.readBitString();
+    if (outer_sig_value.len == 0) return error.Truncated;
 
     var ti = asn1.Decoder.init(tbs_seq);
 
@@ -2311,7 +2300,6 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `KuNotAllowed`: Leaf certificate missing digitalSignature bit in KeyUsage
 /// - `BasicConstraints`: CA certificate missing required basicConstraints
 /// - `PathLenExceeded`: Intermediate cert violates path length constraint
-/// - `SignatureParse`: Malformed certificate signature
 /// - `BadSignature`: Certificate signature verification failed
 /// - `InvalidNameConstraints`: Malformed nameConstraints extension
 /// - `NameConstraintsViolation`: A name is outside its issuers' constraints
@@ -2716,13 +2704,11 @@ fn namesMatchNormalised(a_der: []const u8, b_der: []const u8) !bool {
 /// PERF-016: Trust-store resolution is hoisted out of the walk so the
 /// override / global-store lookup runs once per chain.
 ///
-/// PERF-017: Prefer the `sig_algo_oid` / `sig_value` fields that were
-/// populated by `parseCert`; fall back to a full `parseCertSignature`
-/// only if those fields are empty (defensive path for older parses).
+/// PERF-017: Uses the `sig_algo_oid` / `sig_value` fields that `parseCert`
+/// always fills in.
 fn validateSignatureChain(
     alloc: std.mem.Allocator,
     certs: []Certificate,
-    chain_der: []const []const u8,
     trust_store_override: ?TrustStore,
 ) !void {
     const resolved_trust_store: ?TrustStore = trust_store_override orelse getTrustStore();
@@ -2731,19 +2717,7 @@ fn validateSignatureChain(
     while (i < certs.len) : (i += 1) {
         const issuer_index: usize = if (i + 1 < certs.len) i + 1 else i; // root self-signed
         const issuer_spki = certs[issuer_index].spki;
-        const algo_oid = if (certs[i].sig_algo_oid.len > 0)
-            certs[i].sig_algo_oid
-        else blk: {
-            const parsed_sig = parseCertSignature(chain_der[i]) catch return error.SignatureParse;
-            break :blk parsed_sig.algo_oid;
-        };
-        const sig_der = if (certs[i].sig_value.len > 0)
-            certs[i].sig_value
-        else blk: {
-            const parsed_sig = parseCertSignature(chain_der[i]) catch return error.SignatureParse;
-            break :blk parsed_sig.sig_der;
-        };
-        const ok = verifyCertSig(issuer_spki, certs[i].tbs, algo_oid, sig_der, alloc);
+        const ok = verifyCertSig(issuer_spki, certs[i].tbs, certs[i].sig_algo_oid, certs[i].sig_value, alloc);
         if (!ok) return error.BadSignature;
         // RFC 5280 §6.1.3(a)(4): the signer must also be the named issuer. The
         // last certificate is the trust anchor and has no issuer in the path.
@@ -2767,7 +2741,6 @@ fn validateSignatureChain(
 fn runChainChecks(
     alloc: std.mem.Allocator,
     certs: []Certificate,
-    chain_der: []const []const u8,
     now_unix: i64,
     server_name: []const u8,
     eku_purpose: EkuPurpose,
@@ -2778,7 +2751,7 @@ fn runChainChecks(
     // pre-refactor failure priority (leaf validity -> name/EKU ->
     // BasicConstraints+KU+intermediate validity -> name constraints ->
     // signature chain + anchor trust).
-    const is_single_self_signed = chain_der.len == 1 and
+    const is_single_self_signed = certs.len == 1 and
         std.mem.eql(u8, certs[0].subject_der, certs[0].issuer_der);
 
     try validateLeafValidity(certs, now_unix);
@@ -2788,7 +2761,7 @@ fn runChainChecks(
     try validateEku(certs, server_name, eku_purpose);
     try validateBasicConstraintsAndKu(certs, now_unix, is_single_self_signed);
     try validateNameConstraints(certs, is_single_self_signed);
-    try validateSignatureChain(alloc, certs, chain_der, trust_store_override);
+    try validateSignatureChain(alloc, certs, trust_store_override);
 }
 
 /// PERF-016: Extended validateChain that accepts an optional pre-resolved TrustStore.
@@ -2825,7 +2798,7 @@ pub fn validateChainEx(alloc: std.mem.Allocator, chain_der: []const []const u8, 
         }
     }
 
-    try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+    try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
 }
 
 /// PERF-207: Like `validateChainEx`, but returns the parsed leaf certificate
@@ -2892,7 +2865,7 @@ pub fn validateChainReturnParsed(
     }
 
     if (insecure == .secure) {
-        try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+        try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
     }
 
     // Success: caller takes the leaf; free intermediate + root.
@@ -2964,7 +2937,7 @@ pub fn validateChainReturnLeafAndIssuer(
     }
 
     if (insecure == .secure) {
-        try runChainChecks(alloc, certs, chain_der, now_unix, server_name, eku_purpose, trust_store_override);
+        try runChainChecks(alloc, certs, now_unix, server_name, eku_purpose, trust_store_override);
     }
 
     // Success: transfer leaf (and issuer, if any) to the caller; free the rest.
