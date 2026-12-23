@@ -2952,6 +2952,11 @@ pub const LeafAndIssuer = struct {
 /// ends there. If none qualifies, the first match is returned; validating the
 /// path then fails.
 ///
+/// Limitation: anchors that share both name and key all verify `child`, and only
+/// the chosen one is tried. If they differ in name constraints or path length,
+/// the limits of the chosen one decide, so a path that only another one allows
+/// is refused. Configure one anchor per name and key.
+///
 /// Each signature check takes one from `checks_left`, and none is made at zero.
 /// Share one counter across a path so that a peer cannot multiply the work.
 pub fn findIssuingAnchor(
