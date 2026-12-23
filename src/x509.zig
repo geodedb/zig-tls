@@ -2080,8 +2080,11 @@ fn oidIsEd25519(oid: []const u8) bool {
 fn fipsVerifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) ?bool {
     // ML-DSA (PQC): provider-only; raw SPKI public key.
     if (sigmod.oidIsMlDsa(algo_oid)) |alg| {
+        // Decode the whole SPKI: given raw key bytes, the provider first tries to
+        // decode them as an SPKI of any type, which would drop the ML-DSA binding.
         const parsed = sigmod.parseMlDsaSpki(issuer_spki_der) catch return false;
-        var kp = fips_cb.Sig.KeyPair.fromPublicBytes(sigmod.policySigAlg(alg), parsed.raw_pubkey) catch return false;
+        if (parsed.alg != alg) return false;
+        var kp = fips_cb.Sig.KeyPair.fromPublicBytes(sigmod.policySigAlg(alg), issuer_spki_der) catch return false;
         defer kp.deinit();
         fips_cb.Sig.verify(sigmod.policySigAlg(alg), &kp, tbs, sig_der) catch return false;
         return true;
