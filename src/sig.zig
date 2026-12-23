@@ -745,28 +745,7 @@ pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []co
     if (comptime cb.fips_enabled) {
         var ts_buf: [512]u8 = undefined;
         const to_sign = try tls13_build_context_and_hash(alg, context, transcript_hash, &ts_buf);
-        var kp = switch (alg) {
-            .ed25519 => blk: {
-                var seed = try parsePkcs8Ed25519PrivateKey(privkey_der);
-                defer secureZero(u8, &seed);
-                break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ed25519, &seed);
-            },
-            // ECDSA/RSA private keys are the DER PKCS#8 blob; ML-DSA is the
-            // FIPS provider raw private-key encoding. The provider is less
-            // strict about ECDSA keys than the default build.
-            .ecdsa_secp256r1_sha256 => blk: {
-                _ = try ecPrivateScalar(curve_p256, privkey_der);
-                break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p256, privkey_der);
-            },
-            .ecdsa_secp384r1_sha384 => blk: {
-                _ = try ecPrivateScalar(curve_p384, privkey_der);
-                break :blk try cb.Sig.KeyPair.fromPrivateBytes(.ecdsa_p384, privkey_der);
-            },
-            .rsa_pss_sha256 => try cb.Sig.KeyPair.fromPrivateBytes(.rsa_pss, privkey_der),
-            .ml_dsa_44 => try cb.Sig.KeyPair.fromPrivateBytes(.ml_dsa_44, privkey_der),
-            .ml_dsa_65 => try cb.Sig.KeyPair.fromPrivateBytes(.ml_dsa_65, privkey_der),
-            .ml_dsa_87 => try cb.Sig.KeyPair.fromPrivateBytes(.ml_dsa_87, privkey_der),
-        };
+        var kp = try providerKeyPair(alg, privkey_der);
         defer kp.deinit();
         // Two-call pattern: size then fill. cb.Sig.sign writes into a caller
         // buffer and returns the length. ML-DSA-87 sigs are up to ~4627
@@ -783,6 +762,24 @@ pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []co
     const entry = schemeEntry(alg);
     const signer = entry.sign orelse return error.Unsupported;
     return signer(privkey_der, context, transcript_hash, alloc);
+}
+
+/// Our private key for the FIPS provider. It takes ECDSA and RSA keys as DER,
+/// ML-DSA keys in its own raw encoding. It is less strict about ECDSA keys than
+/// `ecPrivateScalar`, so that has to accept them first.
+fn providerKeyPair(alg: SigAlg, privkey_der: []const u8) error{BadKey}!cb.Sig.KeyPair {
+    const policy_alg = policySigAlg(alg);
+    switch (alg) {
+        .ed25519 => {
+            var seed = try parsePkcs8Ed25519PrivateKey(privkey_der);
+            defer secureZero(u8, &seed);
+            return cb.Sig.KeyPair.fromPrivateBytes(policy_alg, &seed) catch error.BadKey;
+        },
+        .ecdsa_secp256r1_sha256 => _ = try ecPrivateScalar(curve_p256, privkey_der),
+        .ecdsa_secp384r1_sha384 => _ = try ecPrivateScalar(curve_p384, privkey_der),
+        .rsa_pss_sha256, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => {},
+    }
+    return cb.Sig.KeyPair.fromPrivateBytes(policy_alg, privkey_der) catch error.BadKey;
 }
 
 // --- QUAL-341: Scheme-dispatch infrastructure ---------------------------------
@@ -948,8 +945,10 @@ fn signEcdsaP256Sha256(
     var ts_buf: [512]u8 = undefined;
     const to_sign = try tls13_build_context_and_hash(.ecdsa_secp256r1_sha256, context, transcript_hash, &ts_buf);
     traceSig("[SIG] Message to sign len={d}\n", .{to_sign.len});
-    const secret = try Ecdsa.SecretKey.fromBytes(sk);
-    const key_pair = try Ecdsa.KeyPair.fromSecretKey(secret);
+    // The scalar must be from 1 to n - 1. `fromSecretKey` refuses only 0.
+    std.crypto.ecc.P256.scalar.rejectNonCanonical(sk, .big) catch return error.BadKey;
+    const secret = Ecdsa.SecretKey.fromBytes(sk) catch return error.BadKey;
+    const key_pair = Ecdsa.KeyPair.fromSecretKey(secret) catch return error.BadKey;
     // Pass message then optional random noise (null => deterministic per RFC6979)
     const signature = try key_pair.sign(to_sign, null);
     traceSigBytes("[SIG] Generated signature r=", signature.r[0..8]);
@@ -1007,9 +1006,6 @@ fn trimLeading(x: []const u8) []const u8 {
     return x[j..];
 }
 
-// ---- Minimal PKCS#8 / ECPrivateKey parsing (P-256 only) ----
-// Returns error.BadKey on generic structural or OID mismatch, error.Parse on malformed DER.
-// Writes 32-byte scalar into out and returns void on success.
 /// Parse Ed25519 public key from SubjectPublicKeyInfo (returns 32-byte public key)
 pub fn parseEd25519Spki(spki_der: []const u8) ![32]u8 {
     var d = asn1.Decoder.init(spki_der);
@@ -1163,16 +1159,21 @@ const DerWriter = struct {
     }
 };
 
-/// The seed of an Ed25519 private key in PKCS#8 (RFC 8410 §7). Version 1 (RFC
-/// 5958) may carry the public key as well, which is not read.
-fn parsePkcs8Ed25519PrivateKey(der: []const u8) ![32]u8 {
-    var info = try onlySequence(der);
-    if (try info.readInteger() > 1) return error.BadKey;
-    var algorithm = asn1.Decoder.init(try info.readSequence());
-    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2b\x65\x70")) return error.UnexpectedAlgorithm; // id-Ed25519
-    var private_key = asn1.Decoder.init(try info.readOctetString());
+/// The seed of an Ed25519 private key in PKCS#8 (RFC 8410 §7).
+///
+/// Like every reader of our own keys it fails with `BadKey` only. The decoder's
+/// errors would say that the peer sent something malformed.
+fn parsePkcs8Ed25519PrivateKey(der: []const u8) error{BadKey}![32]u8 {
+    return ed25519Seed(der) catch error.BadKey;
+}
+
+fn ed25519Seed(der: []const u8) ![32]u8 {
+    const info = try readPrivateKeyInfo(der);
+    var algorithm = asn1.Decoder.init(info.algorithm);
+    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2b\x65\x70")) return error.BadKey; // id-Ed25519
+    var private_key = asn1.Decoder.init(info.private_key);
     const seed = try private_key.readOctetString();
-    if (seed.len != 32 or private_key.off != private_key.buf.len) return error.BadKey;
+    if (seed.len != 32 or !atEnd(private_key)) return error.BadKey;
     return seed[0..32].*;
 }
 
@@ -1182,40 +1183,70 @@ const curve_p384 = EcCurve{ .oid = "\x2b\x81\x04\x00\x22", .scalar_len = 48 };
 
 /// The private scalar of an ECDSA key on `curve`, a slice of `der`. Accepts a
 /// PrivateKeyInfo (PKCS#8, RFC 5208 and RFC 5958) and a bare ECPrivateKey (SEC1,
-/// RFC 5915), as `openssl ecparam -genkey` writes it. Anything else is an error:
-/// bytes that only look like a key must not sign.
-fn ecPrivateScalar(curve: EcCurve, der: []const u8) ![]const u8 {
-    var info = try onlySequence(der);
-    const version = try info.readInteger();
-    const second = try info.readTLV();
-    if (second.tag == 0x04) return ecPrivateKeyScalar(curve, der);
-    if (second.tag != 0x30 or version > 1) return error.BadKey;
-    var algorithm = asn1.Decoder.init(second.val);
-    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2a\x86\x48\xce\x3d\x02\x01")) return error.UnexpectedAlgorithm; // id-ecPublicKey
-    if (!std.mem.eql(u8, try algorithm.readOID(), curve.oid)) return error.UnexpectedAlgorithm;
-    if (algorithm.off != algorithm.buf.len) return error.BadKey;
-    return ecPrivateKeyScalar(curve, try info.readOctetString());
+/// RFC 5915), as `openssl ecparam -genkey` writes it. Anything else is `BadKey`:
+/// bytes that only look like a key must not sign. The public key that either may
+/// carry is not compared with the scalar.
+fn ecPrivateScalar(curve: EcCurve, der: []const u8) error{BadKey}![]const u8 {
+    return ecScalar(curve, der) catch error.BadKey;
 }
 
-/// `ecPrivateScalar` of an ECPrivateKey. The curve in it is optional.
+fn ecScalar(curve: EcCurve, der: []const u8) ![]const u8 {
+    var fields = try onlySequence(der);
+    _ = try fields.readInteger();
+    if (nextTagIs(fields, 0x04)) return ecPrivateKeyScalar(curve, der);
+    const info = try readPrivateKeyInfo(der);
+    var algorithm = asn1.Decoder.init(info.algorithm);
+    if (!std.mem.eql(u8, try algorithm.readOID(), "\x2a\x86\x48\xce\x3d\x02\x01")) return error.BadKey; // id-ecPublicKey
+    if (!std.mem.eql(u8, try algorithm.readOID(), curve.oid) or !atEnd(algorithm)) return error.BadKey;
+    return ecPrivateKeyScalar(curve, info.private_key);
+}
+
+/// `ecPrivateScalar` of an ECPrivateKey, which is version 1, the scalar and
+/// optionally the curve as [0] and the public key as [1].
 fn ecPrivateKeyScalar(curve: EcCurve, der: []const u8) ![]const u8 {
     var key = try onlySequence(der);
     if (try key.readInteger() != 1) return error.BadKey;
     const scalar = try key.readOctetString();
     if (scalar.len != curve.scalar_len) return error.BadKey;
-    if (key.off < key.buf.len and key.buf[key.off] == 0xa0) { // [0] parameters
-        const parameters = try key.readTLV();
-        var named_curve = asn1.Decoder.init(parameters.val);
-        if (!std.mem.eql(u8, try named_curve.readOID(), curve.oid)) return error.UnexpectedAlgorithm;
+    if (nextTagIs(key, 0xa0)) {
+        var parameters = asn1.Decoder.init((try key.readTLV()).val);
+        if (!std.mem.eql(u8, try parameters.readOID(), curve.oid) or !atEnd(parameters)) return error.BadKey;
     }
+    if (nextTagIs(key, 0xa1)) _ = try key.readTLV();
+    if (!atEnd(key)) return error.BadKey;
     return scalar;
+}
+
+const PrivateKeyInfo = struct { algorithm: []const u8, private_key: []const u8 };
+
+/// Split a PrivateKeyInfo: version 0 (RFC 5208), or version 1 (RFC 5958), which
+/// may carry the public key. After the key come optional attributes, as [0], and
+/// that public key, as [1]. Neither is read.
+fn readPrivateKeyInfo(der: []const u8) !PrivateKeyInfo {
+    var info = try onlySequence(der);
+    const version = try info.readInteger();
+    if (version > 1) return error.BadKey;
+    const out: PrivateKeyInfo = .{ .algorithm = try info.readSequence(), .private_key = try info.readOctetString() };
+    if (nextTagIs(info, 0xa0)) _ = try info.readTLV();
+    // The tag is 0x81. Some versions of ring, a Rust library, write 0xa1.
+    if (version == 1 and (nextTagIs(info, 0x81) or nextTagIs(info, 0xa1))) _ = try info.readTLV();
+    if (!atEnd(info)) return error.BadKey;
+    return out;
+}
+
+fn nextTagIs(d: asn1.Decoder, tag: u8) bool {
+    return !atEnd(d) and d.buf[d.off] == tag;
+}
+
+fn atEnd(d: asn1.Decoder) bool {
+    return d.off == d.buf.len;
 }
 
 /// The content of the SEQUENCE that `der` consists of.
 fn onlySequence(der: []const u8) !asn1.Decoder {
     var d = asn1.Decoder.init(der);
     const content = try d.readSequence();
-    if (d.off != der.len) return error.BadKey;
+    if (!atEnd(d)) return error.BadKey;
     return asn1.Decoder.init(content);
 }
 
