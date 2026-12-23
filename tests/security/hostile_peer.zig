@@ -132,6 +132,8 @@ const Flight = struct {
 pub const Server = struct {
     flight: Flight,
     cipher_suite: tls13_full.CipherSuite = suite,
+    /// Whether the client sent QUIC transport parameters. Then it gets ours.
+    quic: bool = true,
 
     pub fn init(arena: Allocator) Server {
         return .{ .flight = .{ .arena = arena } };
@@ -165,6 +167,7 @@ pub const Server = struct {
         const arena = self.flight.arena;
         try self.flight.transcript.add(arena, client_hello);
         const parsed = try tls13_full.parseClientHello(arena, client_hello[4..]);
+        self.quic = parsed.quic_transport_parameters != null;
         const share = parsed.key_share orelse return Error.TestMissingKeyShare;
         const answer = try answerShare(share.key_exchange);
         const body = try tls13_full.buildServerHello(
@@ -188,7 +191,11 @@ pub const Server = struct {
     }
 
     pub fn encryptedExtensions(self: *Server) !void {
-        try self.flight.send(.encrypted_extensions, try tls13_full.buildEncryptedExtensions(self.flight.arena, null, &.{}));
+        try self.encryptedExtensionsWith(if (self.quic) &.{} else null);
+    }
+
+    pub fn encryptedExtensionsWith(self: *Server, transport_parameters: ?[]const u8) !void {
+        try self.flight.send(.encrypted_extensions, try tls13_full.buildEncryptedExtensions(self.flight.arena, null, transport_parameters));
     }
 
     pub fn certificateRequest(self: *Server) !void {
@@ -216,6 +223,8 @@ pub const Client = struct {
     public_key: [client_share_len]u8,
     /// PSK behind the identity the server is expected to select, if any.
     psk: ?[]const u8 = null,
+    /// Null for TLS over records.
+    quic_transport_parameters: ?[]const u8 = &.{},
 
     pub const Identity = struct {
         name: []const u8,
@@ -236,6 +245,7 @@ pub const Client = struct {
         supported_groups: []const tls13_full.NamedGroup = &.{ .secp256r1, group },
         cookie: ?[]const u8 = null,
         early_data: bool = false,
+        signature_algorithms: bool = true,
         identities: []const Identity = &.{},
     };
 
@@ -272,8 +282,8 @@ pub const Client = struct {
             .key_share_group = if (options.wrong_group) .secp256r1 else group,
             .cipher_suites = &.{suite},
             .supported_groups = options.supported_groups,
-            .signature_algorithms = &.{.ed25519},
-            .quic_transport_parameters = &.{},
+            .signature_algorithms = if (options.signature_algorithms) &.{.ed25519} else &.{},
+            .quic_transport_parameters = self.quic_transport_parameters,
             .cookie = options.cookie,
         });
         var extra: std.ArrayList(u8) = .empty;
@@ -387,6 +397,14 @@ fn withEmptyShare(arena: Allocator, body: []const u8) ![]u8 {
 /// Offset of the extensions length field in a ServerHello-shaped body.
 fn serverExtensionsOffset(body: []const u8) usize {
     return 2 + 32 + 1 + @as(usize, body[2 + 32]) + 2 + 1;
+}
+
+/// The ServerHello-shaped message `msg` with more extensions.
+pub fn withServerExtensions(arena: Allocator, msg: []const u8, extra: []const u8) ![]const u8 {
+    const body = try std.mem.concat(arena, u8, &.{ msg[4..], extra });
+    const at = serverExtensionsOffset(body);
+    std.mem.writeInt(u16, body[at..][0..2], @intCast(body.len - at - 2), .big);
+    return tls13.encodeHandshake(arena, .server_hello, body);
 }
 
 /// Data of extension `kind` in a ServerHello-shaped body.
