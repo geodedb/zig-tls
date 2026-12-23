@@ -648,6 +648,15 @@ pub const Config = struct {
     /// The length tells which hash the PSK belongs to, unless `resumption_cipher_suite` is set.
     /// Without a suite of that hash in `supported_cipher_suites` it is not offered.
     ///
+    /// **Security:** a resumed handshake checks no certificate, name, CRL, OCSP
+    /// response or SCT. Whoever knows the PSK is accepted as `server_name`, and
+    /// the library cannot tell where the ticket came from. Set it only if the
+    /// ticket
+    /// - came from the same server name, port and service,
+    /// - came from a connection with the same trust settings, and not from one
+    ///   with `allow_insecure`,
+    /// - is not older than its lifetime, 7 days at most (RFC 8446 §4.6.1).
+    ///
     /// **Interactions:** Takes priority over `external_psk` if both are set.
     ///
     /// **Default:** null (no resumption PSK).

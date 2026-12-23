@@ -388,6 +388,11 @@ pub const Callbacks = struct {
     /// with the ticket (`Config.resumption_psk`), and
     /// `ctx.negotiated_cipher_suite` the `Config.resumption_cipher_suite`.
     ///
+    /// Store the server name, port and service too, and use the ticket only for
+    /// them: a resumed handshake checks no certificate and no name. Store none
+    /// from a connection with `Config.allow_insecure`. The ticket expires after
+    /// `ticket.ticket_lifetime` seconds, 7 days at most.
+    ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
     on_session_ticket: ?*const fn (ctx: *Context, ticket: messages_mod.ParsedNewSessionTicket) anyerror!void = null,

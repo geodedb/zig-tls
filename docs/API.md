@@ -139,7 +139,7 @@ Setting it without `request_client_cert` makes `Context.init` return
 A PSK handshake carries no client certificate, with either setting: RFC 8446
 §4.3.2 forbids `CertificateRequest` when a PSK is selected. On a resumed mTLS
 session the server therefore sees `ctx.peer_cert_chain == null`. Store the
-client's identity with the ticket if you need it after resumption.
+client's identity with the ticket; see [Ticket PSK](#ticket-psk).
 
 After completion, `ctx.peer_authentication` (`ztls.tls13.PeerAuthentication`)
 says how the peer proved its identity:
@@ -683,11 +683,38 @@ const body = try ztls.tls13.buildNewSessionTicket(allocator, .{ .ticket_nonce = 
 
 // Client: in on_session_ticket.
 const psk = try ctx.resumptionPsk(ticket.ticket_nonce, &buf);
-// Store with it: ticket.ticket, ticket.ticket_age_add, ticket.ticket_lifetime, the
-// time of arrival and ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
+// Store with it: the server name, port and service, ticket.ticket,
+// ticket.ticket_age_add, ticket.ticket_lifetime, the time of arrival and
+// ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
 ```
 
 The PSK is a secret: wipe `buf` when it is stored.
+
+**A resumed handshake checks no certificate.** Name, chain, CRL, OCSP and SCT
+checks do not run: whoever knows the PSK is accepted. The library does not know
+where a ticket came from, so the client must do the following.
+
+- Use a ticket only for the server name it came from, and only for the same port
+  or service. With one cache for several hosts, whoever controls one of them can
+  impersonate the others to this client.
+- Use it only with the same trust settings (`trusted_ca_der`, trust store,
+  `crls_der`, `require_ocsp`, `require_scts`, `trusted_ct_logs`). Discard the
+  tickets when these change: a ticket outlives the removal of an anchor and the
+  revocation of the certificate.
+- Store no ticket from a connection with `allow_insecure`. That server was never
+  authenticated, but after resumption `ctx.peer_authentication` is `.psk`.
+- Discard it after `ticket_lifetime` seconds, and after 7 days at the latest
+  (RFC 8446 §4.6.1).
+
+**On the server**, a ticket stands for the client that got it. A resumed
+connection has no client certificate: `ctx.peer_cert_chain` is null and
+`ctx.peer_authentication` is `.psk`, whether or not the first connection used mTLS.
+Store with the PSK who the client was, or that it had no certificate, and check
+that identity again after resumption. `require_client_cert` does not apply to a
+resumed connection: if a certificate is mandatory, issue tickets only to clients
+that had one (`.certificate`), and let `on_ticket_lookup` return null for a
+client that has been revoked. Accept no ticket after the lifetime you gave it, 7
+days at most.
 
 ### Cipher Suite
 
