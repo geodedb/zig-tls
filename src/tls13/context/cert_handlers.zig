@@ -362,7 +362,7 @@ fn presentedAnchor(
         // A renewed certificate can repeat the name and key; prefer a valid one.
         var match: ?[]const u8 = null;
         for (anchors, anchor_ders) |*a, der| {
-            if (!std.mem.eql(u8, a.subject_der, c.subject_der) or !std.mem.eql(u8, a.spki, c.spki)) continue;
+            if (!std.mem.eql(u8, a.spki, c.spki) or !x509.namesMatch(a.subject_der, c.subject_der)) continue;
             if (match == null) match = der;
             x509.checkValidity(now_unix, a) catch continue;
             match = der;
@@ -439,7 +439,7 @@ fn validateWithAnchors(
     while (added < anchors.items.len) : (added += 1) {
         var last = x509.parseCert(alloc, effective.items[effective.items.len - 1]) catch break;
         defer last.deinit(alloc);
-        if (std.mem.eql(u8, last.subject_der, last.issuer_der)) break; // path ends at a self-issued cert
+        if (x509.namesMatch(last.subject_der, last.issuer_der)) break; // path ends at a self-issued cert
         const next = x509.findIssuingAnchor(alloc, &last, anchors.items, now_unix, &checks_left) orelse break;
         const already = for (effective.items) |e| {
             if (std.mem.eql(u8, e, anchor_ders.items[next])) break true;
