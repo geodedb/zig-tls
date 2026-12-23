@@ -1081,6 +1081,23 @@ test "RSA-PSS certificate: tampered TBS and tampered signature are rejected" {
     try std.testing.expect(!x509.verifyCertSig(cert.spki, cert.tbs, cert.sig_algo_oid, bad_sig, alloc));
 }
 
+// The functions answer yes or no, so running out of memory would look like a
+// forged signature.
+test "verifySignedData needs no memory from the caller" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        @embedFile("test_certs/rsa_pss_cert.der"),
+        @embedFile("test_certs/rsa2048_cert.der"),
+        @embedFile("test_certs/p256_cert.der"),
+        @embedFile("test_certs/p384_cert.der"),
+        @embedFile("test_certs/ed25519_cert.der"),
+    }) |der| {
+        const cert = try x509.parseCert(alloc, der);
+        defer cert.deinit(alloc);
+        try std.testing.expect(x509.verifySignedData(cert.spki, cert.tbs, cert.sig_algo, cert.sig_value, std.testing.failing_allocator));
+    }
+}
+
 // std's EMSA-PSS verifier asserts that the encoded message is as long as the
 // modulus, which is false when the modulus has 8k+1 bits. The key comes from a
 // certificate that is not trusted yet, so this must be a rejection.
