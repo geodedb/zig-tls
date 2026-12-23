@@ -1119,3 +1119,53 @@ test "FIPS seam - RFC 9001 A.1 client key via active backend" {
     try testing.expectEqualSlices(u8, &expected_client_key, &keys.key);
     try testing.expectEqualSlices(u8, &expected_client_iv, &keys.iv);
 }
+
+test "expandLabelHash - output past the HKDF limit is an error" {
+    // RFC 5869 §2.3: L <= 255 * HashLen. Both backends report this as an error.
+    const prk = Secret.fromSlice(.sha256, &([_]u8{0x11} ** 32));
+    var out: [255 * 32 + 1]u8 = undefined;
+    try expandLabelHash(.sha256, &prk, "exporter", "", out[0 .. 255 * 32]);
+    try testing.expectError(error.OpensslFailure, expandLabelHash(.sha256, &prk, "exporter", "", &out));
+}
+
+// Functions that return a plain Secret cannot report an error. They must stop
+// the process in every build mode; `unreachable` would continue with garbage
+// keys in ReleaseFast. The child process fails on an over-long label.
+test "deriveSecretHash - a failure panics with a clear message" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer _ = linux.close(fds[0]);
+
+    const pid = linux.fork();
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(pid));
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], 2);
+        const secret = zeroSecret(.sha256);
+        const derived = deriveSecretHash(.sha256, &secret, "x" ** 250, "");
+        std.mem.doNotOptimizeAway(derived);
+        linux.exit_group(0);
+    }
+    _ = linux.close(fds[1]);
+
+    var output: [16 * 1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < output.len) {
+        const n = linux.read(fds[0], output[len..].ptr, output.len - len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        len += n;
+    }
+    // Drain, so that the child cannot block on a full pipe.
+    var rest: [512]u8 = undefined;
+    while (true) {
+        const n = linux.read(fds[0], &rest, rest.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+    }
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try testing.expect(status != 0);
+    try testing.expect(std.mem.indexOf(u8, output[0..len], "TLS key schedule: HKDF-Expand-Label failed") != null);
+}

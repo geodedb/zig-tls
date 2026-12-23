@@ -1375,3 +1375,30 @@ test "sealBuf and openBuf - empty plaintext" {
     var opened: [0]u8 = undefined;
     try decipher.openBuf(&opened, 0, aad, &sealed);
 }
+
+// The FIPS backend refuses an AAD longer than maxInt(c_int) before it reads any
+// of it, which gives a deterministic backend failure without fault injection.
+test "a FIPS backend failure is an error, not undefined behaviour" {
+    if (comptime !cb.fips_enabled) return error.SkipZigTest;
+    var small = [_]u8{0} ** 32;
+    const refused_aad = @as([*]const u8, &small)[0 .. @as(usize, math.maxInt(c_int)) + 1];
+    const iv = [_]u8{0x22} ** 12;
+    const key = [_]u8{0x11} ** 32;
+
+    inline for (.{ .{ CipherSuite.TLS_AES_128_GCM_SHA256, 16 }, .{ CipherSuite.TLS_AES_256_GCM_SHA384, 32 } }) |case| {
+        var cipher = try AeadCipher.init(case[0], key[0..case[1]], &iv, null);
+        defer cipher.wipe();
+
+        var sealed: [4 + 16]u8 = undefined;
+        try testing.expectError(error.CryptoBackendFailure, cipher.sealBuf(&sealed, 0, refused_aad, "data"));
+        try testing.expectEqual(@as(u64, 0), cipher.usage.encrypted);
+
+        try cipher.sealBuf(&sealed, 0, "", "data");
+        var opened = [_]u8{0xAA} ** 4;
+        try testing.expectError(error.CryptoBackendFailure, cipher.openBuf(&opened, 0, refused_aad, &sealed));
+        // Not a forgery, so it does not count towards the integrity limit, and
+        // no unverified plaintext may be left behind.
+        try testing.expectEqual(@as(u64, 0), cipher.usage.auth_failures);
+        try testing.expectEqualSlices(u8, &([_]u8{0} ** 4), &opened);
+    }
+}
