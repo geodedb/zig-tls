@@ -288,6 +288,18 @@ data record before it uses the data. The call fails, and ends the connection,
 once the limit is exceeded. The client's EndOfEarlyData message is queued and
 received at level `.Initial`. In `.quic` mode flow control limits early data.
 
+If the server refuses early data in `.tls` mode, the client's 0-RTT records arrive
+all the same, and the record layer has to skip them (RFC 8446 §4.2.10):
+
+- After a HelloRetryRequest, drop records of type application_data until the
+  second ClientHello.
+- Otherwise drop records that do not open with the Handshake key, until the first
+  one that does.
+
+Stop at `zero_rtt_limits.max_early_data_size` bytes, and end the connection with
+`bad_record_mac` if a record still does not open. Do not pass the skipped records
+to `processCrypto` or `recordEarlyData`.
+
 ### Session tickets
 
 The library does not issue tickets on its own. A server builds one with
@@ -737,7 +749,14 @@ config.persistent_anti_replay_store = replay_store.interface();
 It holds every ClientHello for 30 seconds (`replay_period_ms`), longer than one
 could be replayed. For the first 30 seconds after `init`, and for 30 seconds after
 a ClientHello that found it full, it refuses 0-RTT and the handshake goes on as
-1-RTT. Capacity: 0-RTT handshakes per second times 30. Servers that accept each other's tickets have to share a store:
+1-RTT. Capacity: 0-RTT handshakes per second times 30.
+
+One client with a valid ticket can fill the store by resuming often enough, and so
+stop 0-RTT for everyone. That costs the others a round trip, nothing else. If it
+matters, limit how often one ticket is accepted in `on_ticket_info`: null refuses
+0-RTT without using the store.
+
+Servers that accept each other's tickets have to share a store:
 implement `PersistentAntiReplayStore` (see [RUNBOOK.md](RUNBOOK.md)).
 
 `AntiReplayWindow` and `AntiReplayWindowSized(N)` drop their oldest entry by

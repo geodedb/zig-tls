@@ -15,13 +15,13 @@
 //!
 //! ## Key Challenges
 //!
-//! ### Replay Attacks (RFC 8446 §8.1)
+//! ### Replay Attacks (RFC 8446 §8)
 //!
 //! Unlike regular TLS handshakes, 0-RTT data is **not replay-protected** by the protocol.
 //! An attacker can capture and replay a ClientHello with 0-RTT data to the server.
 //! This module provides mechanisms to detect and prevent such replays.
 //!
-//! ### Ticket Management (RFC 8446 §8.2)
+//! ### Ticket Management (RFC 8446 §8.1, §8.2)
 //!
 //! Session tickets must be carefully managed to prevent replay attacks:
 //! - Single-use tickets: Each ticket can only be used once
@@ -31,10 +31,10 @@
 //! ## RFC Coverage
 //!
 //! ### TLS 1.3 (RFC 8446)
-//! - §8: 0-RTT Data
-//! - §8.1: Anti-Replay mechanisms (client random tracking, time windows)
-//! - §8.2: Client Hello Recording (single-use tickets)
-//! - §8.3: 0-RTT and Anti-Replay security considerations
+//! - §8: 0-RTT and Anti-Replay
+//! - §8.1: Single-Use Tickets
+//! - §8.2: Client Hello Recording (random tracking within a time window)
+//! - §8.3: Freshness Checks (ticket age)
 //! - §4.2.10: Early Data Indication extension
 //! - §4.6.1: NewSessionTicket message
 //!
@@ -44,7 +44,7 @@
 //! - §4.6.2: Accepting and Rejecting 0-RTT
 //! - §5.2: Early Data protection (0-RTT packet encryption)
 //!
-//! ## Security Considerations (RFC 8446 §8.3)
+//! ## Security Considerations (RFC 8446 §8, App. E.5)
 //!
 //! ### Replay Risks
 //!
@@ -104,7 +104,7 @@
 //!   not sufficient as that store
 const std = @import("std");
 
-/// Session ticket state for 0-RTT replay prevention (RFC 8446 §8.2).
+/// Session ticket state for 0-RTT replay prevention (RFC 8446 §8.1).
 ///
 /// Tracks the usage state of session tickets issued via NewSessionTicket.
 /// Single-use tickets are a critical anti-replay mechanism: each ticket can
@@ -118,7 +118,7 @@ const std = @import("std");
 ///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.2: ClientHello Recording (single-use ticket enforcement)
+/// - RFC 8446 §8.1: Single-Use Tickets
 /// - RFC 8446 §4.6.1: NewSessionTicket message
 ///
 /// ## Security Critical
@@ -133,8 +133,8 @@ const std = @import("std");
 /// to track which tickets have been consumed. For production systems, ticket
 /// state must be synchronized across all servers in a cluster.
 pub const TicketState = enum {
-    unused, // RFC 8446 §8.2: Ticket issued but not yet used
-    used, // RFC 8446 §8.2: Ticket consumed for 0-RTT (prevent replay)
+    unused, // RFC 8446 §8.1: Ticket issued but not yet used
+    used, // RFC 8446 §8.1: Ticket consumed for 0-RTT (prevent replay)
     revoked, // Ticket explicitly invalidated (security event, expiration, etc.)
 };
 
@@ -162,7 +162,7 @@ pub const WindowSizeRecommendations = struct {
     pub const very_high_traffic: usize = 4096;
 };
 
-/// Sliding window anti-replay cache for 0-RTT replay detection (RFC 8446 §8.1).
+/// Sliding window anti-replay cache for 0-RTT replay detection (RFC 8446 §8.2).
 ///
 /// **Do not use it as the anti-replay store of a server.** It drops its oldest
 /// entry when it is full, even if that ClientHello can still be replayed: whoever
@@ -200,8 +200,7 @@ pub const WindowSizeRecommendations = struct {
 ///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.1: Single-Use Tickets (anti-replay window)
-/// - RFC 8446 §8.2: ClientHello Recording
+/// - RFC 8446 §8.2: Client Hello Recording
 ///
 /// ## Trade-offs
 ///
@@ -286,7 +285,7 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
         ///
         /// ## RFC Compliance
         ///
-        /// - RFC 8446 §8.1: Anti-replay mechanism based on ClientHello recording
+        /// - RFC 8446 §8.2: Client Hello Recording
         ///
         /// ## Security Note
         ///
@@ -321,7 +320,7 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
         ///
         /// ## RFC Compliance
         ///
-        /// - RFC 8446 §8.2: ClientHello Recording (single-use enforcement)
+        /// - RFC 8446 §8.2: Client Hello Recording
         ///
         /// ## Security Critical
         ///
@@ -332,13 +331,13 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
             // SEC-067: Serialize the check-then-insert sequence. Without the
             // mutex two threads could both observe `contains == false`,
             // each reach the insert, and silently accept a replayed
-            // ClientHello (violating RFC 8446 §8.1 single-use guarantee).
+            // ClientHello (violating RFC 8446 §8).
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
 
             if (self.contains(random)) {
-                return error.ReplayDetected; // RFC 8446 §8.1: Reject replay
+                return error.ReplayDetected; // RFC 8446 §8.2: Reject replay
             }
             const idx = self.count % window_size; // FIFO eviction
             self.randoms[idx] = random;
@@ -364,7 +363,7 @@ pub fn AntiReplayWindowSized(comptime size: usize) type {
 /// For custom sizes, use `AntiReplayWindowSized(N)` instead.
 pub const AntiReplayWindow = AntiReplayWindowSized(default_window_size);
 
-/// Interface for persistent anti-replay storage backends (RFC 8446 §8.1).
+/// Interface for persistent anti-replay storage backends (RFC 8446 §8.2).
 ///
 /// ## Overview
 ///
@@ -636,7 +635,7 @@ test "AntiReplayStore: the system clock starts with a refusal" {
     try std.testing.expect(!try store.interface().checkAndAdd(@splat(2)));
 }
 
-/// Limits on 0-RTT early data usage (RFC 8446 §8.3).
+/// Limits on 0-RTT early data usage (RFC 8446 §4.2.10).
 ///
 /// Defines constraints on the amount and timing of 0-RTT data that can be sent.
 /// These limits mitigate replay attack risks and ensure bounded resource consumption.
@@ -647,7 +646,7 @@ test "AntiReplayStore: the system clock starts with a refusal" {
 ///
 /// ## RFC Compliance
 ///
-/// - RFC 8446 §8.3: 0-RTT and Anti-Replay security considerations
+/// - RFC 8446 §8: 0-RTT and Anti-Replay
 /// - RFC 8446 §4.2.10: early_data extension (max_early_data_size in NewSessionTicket)
 /// - RFC 9001 §4.6.1: Enabling 0-RTT in QUIC (early_data_size limit)
 ///

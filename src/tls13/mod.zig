@@ -288,7 +288,8 @@ pub const ConfigError = types.ConfigError;
 /// How the peer proved its identity (`Context.peer_authentication`).
 pub const PeerAuthentication = context.PeerAuthentication;
 
-/// SEC-077: whether a build may skip certificate validation.
+/// SEC-077: whether a build may skip certificate validation. Internal: public
+/// only for the test of that gate.
 pub const insecureModePermitted = context.insecureModePermitted;
 
 // ============================================================================
