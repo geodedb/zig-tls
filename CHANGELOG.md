@@ -14,9 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Length checks on peer data no longer overflow. One malformed ClientHello from
   an unauthenticated peer (`server_name`, `signature_algorithms`, ALPN or
   `pre_shared_key` with a length near 2^16) panicked a server in Debug and
-  ReleaseSafe, and could make it read out of bounds in ReleaseFast and
-  ReleaseSmall. EncryptedExtensions, CertificateVerify and the SCT list of a
-  Certificate had the same mistake.
+  ReleaseSafe, and was undefined behavior in ReleaseFast and ReleaseSmall.
+  EncryptedExtensions, CertificateVerify, the SCT list of a Certificate and
+  `record.decodePlaintext` had the same mistake; ReleaseFast accepted a
+  CertificateVerify whose signature reached past the message.
+- `verifyCookie` checks the MAC before it uses the timestamp. A client that
+  answered a HelloRetryRequest with a forged timestamp panicked a server in
+  Debug and ReleaseSafe, before authentication.
+- A certificate extension is matched by its complete OID. 2.5.29.17.1, for
+  example, counted as subjectAltName: each such copy leaked the previous one
+  for the life of the allocator, before the peer was authenticated, and a
+  critical one was accepted although it is unknown.
 - A HelloRetryRequest cookie too large to echo fails the handshake with
   `ClientHelloTooLarge`. It panicked the client, or produced a ClientHello with
   a wrong length in ReleaseFast and ReleaseSmall.

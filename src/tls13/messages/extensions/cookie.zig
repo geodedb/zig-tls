@@ -329,14 +329,6 @@ pub fn verifyCookie(
     // Cookie must be exactly 40 bytes (32 HMAC + 8 timestamp)
     if (cookie.len != 40) return false;
 
-    // Extract timestamp
-    const timestamp = std.mem.readInt(i64, cookie[32..40], .big);
-
-    // Check freshness
-    const now = milliTimestamp();
-    const age_ms = now - timestamp;
-    if (age_ms < 0 or age_ms > max_age_seconds * 1000) return false;
-
     // Recompute HMAC-SHA256 over the same concatenation, via the seam.
     var expected_hmac: [32]u8 = undefined;
     var mac_input: [max_cookie_mac_input]u8 = undefined;
@@ -351,7 +343,12 @@ pub fn verifyCookie(
 
     // Constant-time comparison (critical for security)
     const actual_hmac: *const [32]u8 = cookie[0..32];
-    return timing_safe.eql([32]u8, expected_hmac, actual_hmac.*);
+    if (!timing_safe.eql([32]u8, expected_hmac, actual_hmac.*)) return false;
+
+    // Only now is the timestamp ours; before, the client chose it.
+    const timestamp = std.mem.readInt(i64, cookie[32..40], .big);
+    const age_ms = std.math.sub(i64, milliTimestamp(), timestamp) catch return false;
+    return age_ms >= 0 and age_ms <= max_age_seconds * 1000;
 }
 
 // ============================================================================
