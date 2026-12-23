@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const tls13_full = @import("tls13_full");
 const certs = @import("test_certs");
 const hostile = @import("hostile_peer.zig");
 const fixtures = @import("auth_fixtures.zig");
@@ -483,4 +484,54 @@ test "bounds (control): a client echoes a long cookie that fits" {
     try client.processCrypto(.Initial, try server.helloRetryRequestWithCookie(try poll(arena, &client, .Initial), cookie));
     const second = try poll(arena, &client, .Initial);
     try testing.expect(std.mem.indexOf(u8, second, cookie) != null);
+}
+
+// ---------------------------------------------------------------------------
+// Key shares: one group per build, never a NIST curve (RFC 8446 §4.2.8.2)
+// ---------------------------------------------------------------------------
+
+/// The P-256 generator, a valid point in each encoding. TLS 1.3 allows only the
+/// last.
+fn p256GeneratorShares(arena: std.mem.Allocator) ![3][]const u8 {
+    const generator = std.crypto.ecc.P256.basePoint;
+    const compressed = generator.toCompressedSec1();
+    const negated = generator.neg().toCompressedSec1();
+    return .{ try arena.dupe(u8, &compressed), try arena.dupe(u8, &negated), try arena.dupe(u8, &generator.toUncompressedSec1()) };
+}
+
+test "key share: a server never uses a P-256 share, compressed or not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (try p256GeneratorShares(arena)) |share| {
+        var server = try Context.init(serverConfig(), .{});
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true, .wrong_share = share }));
+        try testing.expect(server.hrr_sent);
+        try testing.expect(!server.secrets.slot(.Handshake, .send).valid);
+        _ = try poll(arena, &server, .Initial);
+        // The same share again, although the server asked for another group.
+        try testing.expectError(error.UnsupportedKeyShareGroup, server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true, .wrong_share = share })));
+        try testing.expect(!server.secrets.slot(.Handshake, .send).valid);
+        try expectAlertAtInitial(arena, &server, 47);
+    }
+}
+
+test "key share: a client never uses a P-256 share, compressed or not" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (try p256GeneratorShares(arena)) |share| {
+        var client = try Context.init(clientConfig(), .{});
+        defer client.deinit();
+        try client.startClientHandshake();
+        _ = try poll(arena, &client, .Initial);
+        const body = try tls13_full.buildServerHello(arena, [_]u8{0x5a} ** 32, hostile.suite, .secp256r1, share, null, null, null);
+        const hello = try tls13.encodeHandshake(arena, .server_hello, body);
+        try testing.expectError(error.UnsupportedKeyShareGroup, client.processCrypto(.Initial, hello));
+        try testing.expect(!client.secrets.slot(.Handshake, .recv).valid);
+        try expectAlertAtInitial(arena, &client, 47);
+    }
 }
