@@ -461,6 +461,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "build_options", .module = build_options_mod },
             },
         },
+        .{ .name = "link", .source = "src/link.zig", .imports = &.{} },
         .{ .name = "quic_logger", .source = "src/quic_logger.zig", .imports = &.{} },
         .{
             .name = "quic_transport_params",
