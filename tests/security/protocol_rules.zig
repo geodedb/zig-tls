@@ -236,3 +236,119 @@ test "key update: QUIC refuses the message before touching a key" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bytes left over when the peer's keys change (RFC 8446 §5.1, RFC 9001 §4.1.3)
+// ---------------------------------------------------------------------------
+
+const Announced = struct {
+    var secrets: usize = 0;
+    fn onSecret(_: *Context, _: Level, _: []const u8) anyerror!void {
+        secrets += 1;
+    }
+};
+
+/// `message` changes the peer's keys, so `ctx` must refuse one more byte after
+/// it, and must do so before it announces any new key.
+fn expectNoRemainder(arena: std.mem.Allocator, ctx: *Context, level: Level, message: []const u8) !void {
+    const before = Announced.secrets;
+    try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(level, try std.mem.concat(arena, u8, &.{ message, &.{8} })));
+    try testing.expectEqual(before, Announced.secrets);
+    try testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
+}
+
+fn announcingContext(config: tls13.Config) !Context {
+    return Context.init(config, .{ .on_secret_available = Announced.onSecret });
+}
+
+test "key change: nothing may follow a ServerHello or the server's Finished" {
+    for ([_]Level{ .Initial, .Handshake }) |level| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var client = try announcingContext(clientConfig());
+        defer client.deinit();
+        try client.startClientHandshake();
+        var server = hostile.Server.init(arena);
+        const hello = try server.serverHello(try poll(arena, &client, .Initial), null);
+        if (level == .Initial) {
+            try expectNoRemainder(arena, &client, .Initial, hello);
+            continue;
+        }
+        try client.processCrypto(.Initial, hello);
+        try server.encryptedExtensions();
+        try server.flight.certificate(certs.ed25519);
+        try server.certificateVerify(certs.ed25519_key);
+        try server.flight.finished();
+        try expectNoRemainder(arena, &client, .Handshake, try server.flight.take());
+    }
+}
+
+test "key change: nothing may follow a ClientHello or the client's Finished" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        var server = try announcingContext(serverConfig());
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        try expectNoRemainder(arena, &server, .Initial, try client.clientHello(.{}));
+    }
+    var server = try announcingContext(serverConfig());
+    defer server.deinit();
+    var client = try fixtures.clientAfterServerFlight(arena, &server);
+    defer client.deinit();
+    try client.flight.finished();
+    try expectNoRemainder(arena, &server, .Handshake, try client.flight.take());
+}
+
+test "key change: nothing may follow a KeyUpdate" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = clientConfig();
+    config.transport_mode = .tls;
+    var client = try announcingContext(config);
+    defer client.deinit();
+    try runClient(arena, &client, .complete);
+    try client.processCrypto(.Application, &.{ 24, 0, 0, 1, 0 });
+    try expectNoRemainder(arena, &client, .Application, &.{ 24, 0, 0, 1, 0 });
+}
+
+test "key change: no more bytes are taken at a level the peer has left" {
+    for ([_]Level{ .Initial, .Handshake }) |stale| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var server = try Context.init(serverConfig(), .{});
+        defer server.deinit();
+        var client = try Context.init(clientConfig(), .{});
+        defer client.deinit();
+        try relay(arena, &client, &server);
+        for ([_]*Context{ &client, &server }) |ctx| {
+            // Not a whole message, so message order alone does not catch it.
+            try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(stale, &.{8}));
+            try testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
+        }
+    }
+}
+
+test "key change (control): messages may arrive one byte at a time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server = try Context.init(serverConfig(), .{});
+    defer server.deinit();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    for ([_]Level{ .Initial, .Handshake }) |level| {
+        for (try poll(arena, &client, level)) |byte| try server.processCrypto(level, &.{byte});
+        try client.processCrypto(level, &.{});
+        for (try poll(arena, &server, level)) |byte| try client.processCrypto(level, &.{byte});
+    }
+    for (try poll(arena, &client, .Handshake)) |byte| try server.processCrypto(.Handshake, &.{byte});
+    try testing.expect(client.handshakeComplete());
+    try testing.expect(server.handshakeComplete());
+}
