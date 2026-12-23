@@ -220,6 +220,8 @@ pub const Client = struct {
         /// Key for the binder. Unknown identities may use any key.
         key: []const u8,
         obfuscated_age: u32 = 0,
+        /// Not from a ticket.
+        external: bool = false,
     };
 
     pub const HelloOptions = struct {
@@ -306,7 +308,7 @@ pub const Client = struct {
             try truncated.add(arena, msg[0 .. msg.len - binders_len - 2]);
             for (options.identities, 0..) |id, i| {
                 const early = tls13.deriveEarlySecret(.sha256, id.key);
-                const binder_key = tls13.deriveBinderKey(.sha256, &early, false);
+                const binder_key = tls13.deriveBinderKey(.sha256, &early, id.external);
                 const binder = tls13.deriveFinishedVerifyData(.sha256, &binder_key, truncated.hash());
                 @memcpy(msg[msg.len - binders_len + i * 33 + 1 ..][0..32], binder.slice());
             }
