@@ -1618,3 +1618,70 @@ fn nestInMlDsa65Spki(inner: []const u8, out: []u8) ![]u8 {
     for (inner.len..key_len) |_| try w.byte(0x00);
     return out[0..w.pos];
 }
+
+// ---- ECDSA P-256 private keys ------------------------------------------------
+
+const EcdsaP256 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, Sha256);
+
+/// Test encodings of the P-256 key with a fixed scalar.
+const P256TestKey = struct {
+    const scalar = [_]u8{0x11} ** 31 ++ [_]u8{0x22};
+    const curve_oid = "\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+    const algorithm = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01" ++ curve_oid;
+    const p384_oid = "\x06\x05\x2b\x81\x04\x00\x22";
+
+    /// ECPrivateKey (RFC 5915), without and with the curve.
+    const sec1 = "\x30\x25\x02\x01\x01\x04\x20" ++ scalar;
+    const sec1_curve = "\x30\x31\x02\x01\x01\x04\x20" ++ scalar ++ "\xa0\x0a" ++ curve_oid;
+    const sec1_p384 = "\x30\x2e\x02\x01\x01\x04\x20" ++ scalar ++ "\xa0\x07" ++ p384_oid;
+    /// PrivateKeyInfo (RFC 5208) around them.
+    const pkcs8 = "\x30\x41\x02\x01\x00" ++ algorithm ++ "\x04\x27" ++ sec1;
+    const pkcs8_curve = "\x30\x4d\x02\x01\x00" ++ algorithm ++ "\x04\x33" ++ sec1_curve;
+    const pkcs8_p384 = "\x30\x3e\x02\x01\x00\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01" ++ p384_oid ++ "\x04\x27" ++ sec1;
+
+    fn spki() ![91]u8 {
+        const pair = try EcdsaP256.KeyPair.fromSecretKey(try EcdsaP256.SecretKey.fromBytes(scalar));
+        return ("\x30\x59" ++ algorithm ++ "\x03\x42\x00").* ++ pair.public_key.toUncompressedSec1();
+    }
+
+    fn sign(der: []const u8) ![]u8 {
+        return signCertificateVerify(.ecdsa_secp256r1_sha256, der, "TLS 1.3, server CertificateVerify", &([_]u8{0xab} ** 32), std.testing.allocator);
+    }
+};
+
+test "ECDSA P-256: PKCS#8 and SEC1 private keys sign" {
+    const spki = try P256TestKey.spki();
+    for ([_][]const u8{
+        P256TestKey.pkcs8, P256TestKey.pkcs8_curve, P256TestKey.sec1, P256TestKey.sec1_curve,
+    }) |der| {
+        const signature = try P256TestKey.sign(der);
+        defer std.testing.allocator.free(signature);
+        try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp256r1_sha256, &spki, signature, "TLS 1.3, server CertificateVerify", &([_]u8{0xab} ** 32), std.testing.allocator));
+    }
+}
+
+fn expectNoP256Key(der: []const u8) !void {
+    if (P256TestKey.sign(der)) |signature| {
+        std.testing.allocator.free(signature);
+        return error.TestSignedWithAnotherKey;
+    } else |_| {}
+}
+
+test "ECDSA P-256: nothing else is taken for a private key" {
+    // Every one has 04 20 and 32 bytes somewhere.
+    for ([_][]const u8{
+        &ed25519_test_pkcs8,
+        P256TestKey.sec1_p384,
+        P256TestKey.pkcs8_p384,
+        "\x04\x20" ++ P256TestKey.scalar,
+        "\x00" ++ P256TestKey.pkcs8,
+        P256TestKey.pkcs8 ++ "\x00",
+        P256TestKey.sec1 ++ "\x00",
+    }) |der| try expectNoP256Key(der);
+}
+
+test "ECDSA P-256: a private key cut short is refused" {
+    for ([_][]const u8{ P256TestKey.pkcs8_curve, P256TestKey.sec1_curve }) |der| {
+        for (0..der.len) |len| try expectNoP256Key(der[0..len]);
+    }
+}
