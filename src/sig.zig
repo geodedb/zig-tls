@@ -733,6 +733,12 @@ pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []
     return entry.verify(pubkey_spki_der, sig, context, transcript_hash, alloc);
 }
 
+/// Whether `signCertificateVerify` can sign with `alg` in this build.
+pub fn canSign(alg: SigAlg) bool {
+    if (cb.fips_enabled) return true;
+    return !isMlDsa(alg) and schemeEntry(alg).sign != null;
+}
+
 /// Sign a TLS 1.3 CertificateVerify for given algorithm using a DER private key blob (currently supports raw PKCS#8 EC for P-256 and Ed25519) and transcript hash.
 pub fn signCertificateVerify(alg: SigAlg, privkey_der: []const u8, context: []const u8, transcript_hash: []const u8, alloc: std.mem.Allocator) ![]u8 {
     if (!cb.fips_enabled and isMlDsa(alg)) return error.Unsupported;

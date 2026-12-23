@@ -106,6 +106,11 @@ pub const client_chain_other_ca = @embedFile("test_certs/client_chain_other_ca.d
 pub const client_chain_leaf = @embedFile("test_certs/client_chain_leaf.der");
 pub const client_chain_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
 
+// Handshake credentials with a key no build can sign a handshake with
+// (gen_ml_dsa.sh).
+pub const ml_dsa_65 = @embedFile("test_certs/ml_dsa_65_cert.der");
+pub const ml_dsa_65_key = @embedFile("test_certs/ml_dsa_65_key.der");
+
 // CRLs and OCSP responses signed with RSA-PSS (gen_revocation_rsa_pss.py).
 pub const rvp_ca = @embedFile("test_certs/rvp_ca.der");
 pub const rvp_crl_inner_oid = @embedFile("test_certs/rvp_crl_inner_oid.der");

@@ -46,28 +46,40 @@ const HandshakeError = types.HandshakeError;
 
 pub const Role = enum { client, server };
 
-/// The one scheme this library signs with for the key in `cert_der`, or null if
-/// the certificate cannot be read or its key type is unknown.
-pub fn schemeForCertificate(alloc: std.mem.Allocator, cert_der: []const u8) ?tls13_full.SignatureScheme {
-    const cert = x509.parseCert(alloc, cert_der) catch return null;
+pub const OwnKey = union(enum) {
+    /// The one scheme this build signs with for the key.
+    scheme: tls13_full.SignatureScheme,
+    /// This build cannot sign a handshake with a key of this type.
+    unusable,
+    /// The certificate cannot be parsed, so the key type is unknown.
+    unreadable,
+};
+
+/// What this build can sign with for the key in our own certificate.
+pub fn ownKey(alloc: std.mem.Allocator, cert_der: []const u8) error{OutOfMemory}!OwnKey {
+    const cert = x509.parseCert(alloc, cert_der) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .unreadable,
+    };
     defer cert.deinit(alloc);
     // SubjectPublicKeyInfo is SEQUENCE { AlgorithmIdentifier, BIT STRING }.
-    if (cert.spki.len < 2) return null;
+    if (cert.spki.len < 2) return .unreadable;
     const header_len: usize = if (cert.spki[1] < 0x80) 2 else 2 + @as(usize, cert.spki[1] & 0x7f);
-    if (header_len > cert.spki.len) return null;
+    if (header_len > cert.spki.len) return .unreadable;
     for (key_schemes) |known| {
-        if (std.mem.startsWith(u8, cert.spki[header_len..], known.algorithm)) return known.scheme;
+        if (!std.mem.startsWith(u8, cert.spki[header_len..], known.algorithm)) continue;
+        return if (sig.canSign(known.signer)) .{ .scheme = known.scheme } else .unusable;
     }
-    return null;
+    return .unusable;
 }
 
 /// DER AlgorithmIdentifiers (RFC 8410 §3, RFC 5480 §2.1.1, RFC 3279
 /// §2.3.1). ECDSA schemes fix the curve (RFC 8446 §4.2.3).
-const key_schemes = [_]struct { algorithm: []const u8, scheme: tls13_full.SignatureScheme }{
-    .{ .algorithm = "\x30\x05\x06\x03\x2b\x65\x70", .scheme = .ed25519 },
-    .{ .algorithm = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", .scheme = .ecdsa_secp256r1_sha256 },
-    .{ .algorithm = "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", .scheme = .ecdsa_secp384r1_sha384 },
-    .{ .algorithm = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00", .scheme = .rsa_pss_rsae_sha256 },
+const key_schemes = [_]struct { algorithm: []const u8, scheme: tls13_full.SignatureScheme, signer: sig.SigAlg }{
+    .{ .algorithm = "\x30\x05\x06\x03\x2b\x65\x70", .scheme = .ed25519, .signer = .ed25519 },
+    .{ .algorithm = "\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", .scheme = .ecdsa_secp256r1_sha256, .signer = .ecdsa_secp256r1_sha256 },
+    .{ .algorithm = "\x30\x10\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22", .scheme = .ecdsa_secp384r1_sha384, .signer = .ecdsa_secp384r1_sha384 },
+    .{ .algorithm = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00", .scheme = .rsa_pss_rsae_sha256, .signer = .rsa_pss_sha256 },
 };
 
 /// Owned storage for a parsed certificate chain.

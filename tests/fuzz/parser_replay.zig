@@ -24,21 +24,7 @@ const Parser = fn ([]const u8) anyerror!void;
 /// Inside the validity of the OCSP fixtures (tests/test_certs/gen_ocsp.sh).
 const ocsp_now: i64 = 1812585600;
 
-/// Seeds that stop the parser with an integer overflow at the time of writing,
-/// so they are not replayed. When a parser is fixed, move its seeds to the
-/// test of that parser with the error it should return. `0xff` can then join
-/// `masks`, which leaves it out because it reaches the same overflows.
-///
-///   client_hello_overflow/overflow_server_name.bin
-///   client_hello_overflow/overflow_signature_algorithms.bin
-///   client_hello_overflow/overflow_alpn.bin
-///   client_hello_overflow/overflow_psk_identities.bin
-///   encrypted_extensions/overflow_block.bin
-///   encrypted_extensions/overflow_alpn_list.bin
-///   encrypted_extensions/overflow_alpn_name.bin
-///   certificate/overflow_sct_list.bin
-///   certificate_verify/overflow_signature.bin
-const masks = [_]u8{ 0x01, 0x80 };
+const masks = [_]u8{ 0x01, 0x80, 0xff };
 
 fn replay(comptime parser: Parser, seed: []const u8, expected: ?anyerror) !void {
     if (expected) |err| {
@@ -77,6 +63,12 @@ fn serverHello(bytes: []const u8) anyerror!void {
     defer ctx.deinit();
     try ctx.startClientHandshake();
     try ctx.processCrypto(.Initial, bytes);
+}
+
+fn clientHello(bytes: []const u8) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try tls13_full.parseClientHello(arena.allocator(), bytes);
 }
 
 fn encryptedExtensions(bytes: []const u8) anyerror!void {
@@ -118,22 +110,34 @@ test "SEC-083: ServerHello seeds" {
     try replay(serverHello, @embedFile("corpus/server_hello/session_id_echo.bin"), error.IllegalSessionIdEcho);
 }
 
+test "SEC-083: ClientHello seeds" {
+    try replay(clientHello, @embedFile("corpus/client_hello_overflow/overflow_server_name.bin"), error.MalformedExtensions);
+    try replay(clientHello, @embedFile("corpus/client_hello_overflow/overflow_signature_algorithms.bin"), error.MalformedExtensions);
+    try replay(clientHello, @embedFile("corpus/client_hello_overflow/overflow_alpn.bin"), error.MalformedExtensions);
+    try replay(clientHello, @embedFile("corpus/client_hello_overflow/overflow_psk_identities.bin"), error.TooShort);
+}
+
 test "SEC-083: EncryptedExtensions seeds" {
     try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/valid.bin"), null);
     try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/duplicate_extension.bin"), error.DuplicateExtension);
     try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/forbidden_key_share.bin"), error.ForbiddenExtension);
+    try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/overflow_block.bin"), error.TooShort);
+    try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/overflow_alpn_list.bin"), error.MalformedExtensions);
+    try replay(encryptedExtensions, @embedFile("corpus/encrypted_extensions/overflow_alpn_name.bin"), error.MalformedExtensions);
 }
 
 test "SEC-083: Certificate seeds" {
     try replay(certificate, @embedFile("corpus/certificate/valid_stapled.bin"), null);
     try replay(certificate, @embedFile("corpus/certificate/duplicate_extension.bin"), error.DuplicateExtension);
     try replay(certificate, @embedFile("corpus/certificate/overlong_list.bin"), error.MalformedCertificateList);
+    try replay(certificate, @embedFile("corpus/certificate/overflow_sct_list.bin"), error.MalformedSctList);
 }
 
 test "SEC-083: CertificateVerify seeds" {
     try replay(certificateVerify, @embedFile("corpus/certificate_verify/valid_ed25519.bin"), null);
     try replay(certificateVerify, @embedFile("corpus/certificate_verify/unknown_scheme.bin"), error.UnsupportedSignatureScheme);
     try replay(certificateVerify, @embedFile("corpus/certificate_verify/truncated_signature.bin"), error.InvalidMessage);
+    try replay(certificateVerify, @embedFile("corpus/certificate_verify/overflow_signature.bin"), error.InvalidMessage);
 }
 
 test "SEC-083: SCT list seeds" {

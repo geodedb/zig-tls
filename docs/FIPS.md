@@ -63,7 +63,7 @@ module.
 | HKDF-Expand-Label | std `HkdfShaXXX.expand` | OpenSSL EVP_KDF "HKDF" `MODE=EXPAND_ONLY` via `Kdf.hkdfExpand` |
 | HKDF-Extract / HMAC | std | OpenSSL HMAC / HKDF |
 | CSPRNG (`entropy.fillRandom`) | platform `randomSecure` | SP 800-90A DRBG via `Csprng.bytes` (fail-closed) |
-| CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`; **ML-DSA** handshake sigs available |
+| CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`. **ML-DSA** is not negotiated: only the `sig` functions support it (see §4) |
 | Signatures on certificates, CRLs and OCSP responses (`verifySignedData`) | std.crypto (Ed25519/ECDSA/RSA-PKCS#1/RSA-PSS) | all through the FIPS provider, none through std.crypto (see §8); **ML-DSA** too |
 | RSA-PSS salt in those signatures | up to the digest length | exactly the digest length |
 | RSA keys that verify signatures | 2048, 3072 or 4096 bits (more exactly, a modulus of 256, 384 or 512 bytes); odd exponents from 3 | any length from 2048 to 4096 bits; odd exponents from 65537 (FIPS 186-5) |
@@ -83,7 +83,13 @@ All swaps are covered by dual-mode tests (both `-Dfips=false` and
 | ECDSA P-256 | ✅ | ✅ (std) | ✅ (`cb.Sig`) |
 | ECDSA P-384 | ✅ | ❌ `error.Unsupported` (pre-existing std limitation, unchanged) | ✅ (`cb.Sig`) |
 | RSA-PSS | ✅ | ❌ `error.Unsupported` (pre-existing std limitation, unchanged) | ✅ (`cb.Sig`) |
-| ML-DSA-44/65/87 | fips-only | ❌ `error.Unsupported` | ✅ (`cb.Sig`) |
+| ML-DSA-44/65/87 | fips-only, function call only | ❌ `error.Unsupported` | function call only (`cb.Sig`) |
+
+The TLS handshake never uses ML-DSA: `SignatureScheme` has no values for it. With
+an ML-DSA certificate of its own, a client sends an empty Certificate and a server
+fails with `NoSignatureScheme` unless it resumes. The same holds for ECDSA P-384
+and RSA certificates under `-Dfips=false`. ML-DSA signatures on certificates, CRLs
+and OCSP responses work in the FIPS build (§8).
 
 The `-Dfips=false` RSA-PSS / ECDSA-P384 sign limitation is **pre-existing and
 unchanged** by this work; under `-Dfips=true` all four classical schemes sign
