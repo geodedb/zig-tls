@@ -1235,6 +1235,8 @@ fn parseExtPolicyConstraints(inner: []const u8) !?PolicyConstraints {
 /// SEQUENCE, TBS slice capture, outer signature algorithm/value extraction,
 /// and result construction.
 const TbsHeaderInfo = struct {
+    /// AlgorithmIdentifier content of the inner signature field.
+    sig_algo: []const u8,
     serial_bytes: []const u8,
 };
 
@@ -1253,10 +1255,9 @@ fn parseTbsHeader(ti: *asn1.Decoder) !TbsHeaderInfo {
     if (!(asn1.tagClass(serial_tlv.tag) == .universal and asn1.tagNumber(serial_tlv.tag) == 2))
         return error.UnexpectedTag;
 
-    // Skip signature algorithm (AlgorithmIdentifier) inside TBS.
-    _ = try ti.readSequence();
+    const sig_algo = try ti.readSequence();
 
-    return .{ .serial_bytes = serial_tlv.val };
+    return .{ .serial_bytes = serial_tlv.val, .sig_algo = sig_algo };
 }
 
 const IssuerValidityInfo = struct {
@@ -1598,7 +1599,8 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
 
     // PERF-017 / PERF-214: signatureAlgorithm OID and signatureValue. Both are
     // mandatory, so chain validation never has to parse the certificate again.
-    var sa_dec = asn1.Decoder.init(try ci.readSequence());
+    const outer_sig_algo = try ci.readSequence();
+    var sa_dec = asn1.Decoder.init(outer_sig_algo);
     const outer_sig_algo_oid = try sa_dec.readOID();
     const outer_sig_value = try ci.readBitString();
     if (outer_sig_value.len == 0) return error.Truncated;
@@ -1606,6 +1608,9 @@ pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
     var ti = asn1.Decoder.init(tbs_seq);
 
     const hdr_info = try parseTbsHeader(&ti);
+    // RFC 5280 §4.1.1.2: both MUST be the same, parameters included. Only the
+    // inner one is covered by the signature.
+    if (!std.mem.eql(u8, hdr_info.sig_algo, outer_sig_algo)) return error.SignatureAlgorithmMismatch;
     const iv_info = try parseIssuerValidity(&ti, tbs_seq);
     const subj_info = try parseSubjectAndCN(&ti, tbs_seq);
     const spki_bytes = try parseSpki(&ti, tbs_seq);
