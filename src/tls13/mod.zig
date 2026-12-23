@@ -267,6 +267,9 @@ const context = @import("context.zig");
 /// QUIC integration callback hooks.
 pub const Callbacks = context.Callbacks;
 
+/// What a server recorded about a ticket; returned by `Callbacks.on_ticket_info`.
+pub const TicketInfo = @import("context/early_data.zig").TicketInfo;
+
 /// Main TLS 1.3 driver for production use.
 pub const Context = context.Context;
 

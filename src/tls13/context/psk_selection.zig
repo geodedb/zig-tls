@@ -24,6 +24,7 @@ const types = @import("../types.zig");
 const key_derivation_mod = @import("../key_derivation.zig");
 const handshake_state_mod = @import("../handshake_state.zig");
 const messages_mod = @import("../messages.zig");
+const early_data = @import("early_data.zig");
 // fips-exempt: non-security — constant-time comparison primitives, not crypto algorithms.
 const timing_safe = std.crypto.timing_safe;
 
@@ -41,6 +42,10 @@ pub const TicketLookupFn = *const fn (ctx: *anyopaque, identity: []const u8) ?[]
 /// How many of the client's PSK identities the server looks at (SEC-100).
 /// Clients offer one or two.
 pub const max_considered_identities = 16;
+
+/// Callback that describes a ticket whose PSK was found, or null if nothing
+/// more is known about it.
+pub const TicketInfoFn = *const fn (ctx: *anyopaque, identity: []const u8) ?early_data.TicketInfo;
 
 /// Inputs to `selectPsk`. All slices are borrowed; caller guarantees
 /// lifetime covers the call.
@@ -66,6 +71,9 @@ pub const PskInput = struct {
     ticket_lookup: ?TicketLookupFn,
     /// Opaque context pointer forwarded to `ticket_lookup`.
     ticket_lookup_ctx: ?*anyopaque,
+    /// Describes a resumption ticket found by `ticket_lookup`; called with
+    /// `ticket_lookup_ctx`.
+    ticket_info: ?TicketInfoFn = null,
     /// RFC 8446 §4.2.11.2: CH2 binders cover message_hash(CH1) || HRR.
     hrr_prefix: ?HrrPrefix = null,
 };
@@ -77,6 +85,8 @@ pub const HrrPrefix = struct { ch1_hash: Secret, hrr_framed: []const u8 };
 pub const PskOutput = struct {
     early_secret: Secret,
     selected_index: u16,
+    /// Null for an external PSK and when `PskInput.ticket_info` knows nothing.
+    ticket: ?early_data.TicketInfo = null,
 };
 
 /// Compute the PSK binder transcript hash per RFC 8446 §4.2.11.2.
@@ -192,9 +202,19 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         else
             null;
         if (psk_bytes_opt) |psk_bytes| {
+            // RFC 8446 §4.2.11.1: the wire age only means something together
+            // with the ticket's age_add; §4.2.11: it is ignored for external PSKs.
+            const ticket: ?early_data.TicketInfo = if (is_external_psk)
+                null
+            else if (input.ticket_info) |info|
+                info(input.ticket_lookup_ctx.?, ident.identity)
+            else
+                null;
+            if (ticket) |info| if (info.expired(ident.obfuscated_ticket_age)) continue;
+
             // Found a matching PSK. Now verify the binder.
             // RFC 8446 §4.2.11: Binder validation
-            // NOTE: For resumption PSKs, the callback MUST have validated ticket age/lifetime before returning PSK
+            // NOTE: Without ticket_info, the lookup callback MUST have validated the ticket lifetime itself
 
             // 1. Derive early secret and binder key (RFC 8446 §7.1)
             // early_secret = HKDF-Extract(0, psk)
@@ -271,6 +291,7 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             return PskOutput{
                 .early_secret = early_secret,
                 .selected_index = @intCast(idx),
+                .ticket = ticket,
             };
         }
     }

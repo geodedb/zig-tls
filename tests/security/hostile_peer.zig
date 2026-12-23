@@ -200,6 +200,7 @@ pub const Client = struct {
         name: []const u8,
         /// Key for the binder. Unknown identities may use any key.
         key: []const u8,
+        obfuscated_age: u32 = 0,
     };
 
     pub const HelloOptions = struct {
@@ -262,7 +263,9 @@ pub const Client = struct {
             for (options.identities) |id| {
                 try appendU16(arena, &extra, id.name.len);
                 try extra.appendSlice(arena, id.name);
-                try extra.appendNTimes(arena, 0, 4); // obfuscated_ticket_age
+                var age: [4]u8 = undefined;
+                std.mem.writeInt(u32, &age, id.obfuscated_age, .big);
+                try extra.appendSlice(arena, &age);
             }
             try appendU16(arena, &extra, binders_len);
             for (options.identities) |_| {

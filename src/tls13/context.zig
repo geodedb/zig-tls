@@ -113,6 +113,7 @@ const server_flight_builders = @import("context/server_flight_builders.zig");
 const key_update_mod = @import("context/key_update.zig");
 // RFC 8446 App. A: legal order of the peer's handshake messages.
 const peer_flight_mod = @import("context/peer_flight.zig");
+const early_data_mod = @import("context/early_data.zig");
 
 // Note: ApiError and HandshakeError are now imported from types.zig (canonical source).
 // TrafficDirection, BidirSecrets, etc. remain defined here pending further extraction.
@@ -311,6 +312,16 @@ pub const Callbacks = struct {
     /// The application should look up the PSK associated with the ticket identity.
     /// Returns the PSK if found, or null if not found.
     on_ticket_lookup: ?*const fn (ctx: *Context, identity: []const u8) ?[]const u8 = null,
+
+    /// Called after `on_ticket_lookup` returned a PSK for `identity`, to learn
+    /// what else the server recorded when it issued the ticket.
+    ///
+    /// 0-RTT needs this: RFC 8446 §4.2.10 has the server compare the cipher
+    /// suite and ALPN protocol with the ticket's, and §8.3 the ticket age. If
+    /// the callback is not registered or returns null, 0-RTT is refused and the
+    /// handshake goes on as 1-RTT resumption; the lookup callback then has to
+    /// refuse expired tickets itself.
+    on_ticket_info: ?*const fn (ctx: *Context, identity: []const u8) ?early_data_mod.TicketInfo = null,
 
     /// Called to fetch certificate chain for local authentication (Server role).
     /// RFC 8446 §4.4.2: Certificate message contains certificate_list.
@@ -734,6 +745,14 @@ pub const Context = struct {
         for (config.supported_groups) |group| {
             const ok = group == .x25519 or (fips_cb.fips_enabled and group == .x25519_mlkem768);
             if (!ok) return HandshakeError.UnsupportedKeyShareGroup;
+        }
+
+        if (config.role == .Server and config.enable_early_data) {
+            if (config.persistent_anti_replay_store == null) {
+                logger.warn("[TLS] enable_early_data has no effect without persistent_anti_replay_store: 0-RTT will be refused", .{});
+            } else if (callbacks.on_ticket_info == null) {
+                logger.warn("[TLS] enable_early_data has no effect without on_ticket_info: 0-RTT will be refused", .{});
+            }
         }
 
         // PERF-002: Only allocate anti-replay window for servers with 0-RTT enabled.
@@ -2068,6 +2087,12 @@ pub const Context = struct {
                 if (self_ptr.phase == .terminated) return null; // closed by an earlier lookup
                 return cb(self_ptr, identity);
             }
+            fn info(opaque_ctx: *anyopaque, identity: []const u8) ?early_data_mod.TicketInfo {
+                const self_ptr: *Context = @ptrCast(@alignCast(opaque_ctx));
+                const cb = self_ptr.callbacks.on_ticket_info orelse return null;
+                if (self_ptr.phase == .terminated) return null;
+                return cb(self_ptr, identity);
+            }
         };
 
         // Preserve the original short-circuit: if the callback is not
@@ -2089,6 +2114,7 @@ pub const Context = struct {
             .external_psk_identity = self.config.external_psk_identity,
             .ticket_lookup = if (has_lookup_cb) Shim.lookup else null,
             .ticket_lookup_ctx = @ptrCast(self),
+            .ticket_info = Shim.info,
             .hrr_prefix = if (self.hrr_sent) .{
                 .ch1_hash = self.ch1_transcript_hash orelse return HandshakeError.InternalError,
                 .hrr_framed = self.hrr_message orelse return HandshakeError.InternalError,
@@ -2107,6 +2133,8 @@ pub const Context = struct {
         early_secret: Secret,
         selected_psk_index: ?u16,
         psk_selected: bool,
+        /// What is known about the ticket behind the selected PSK.
+        ticket: ?early_data_mod.TicketInfo,
         ch_view: ClientHelloView,
         session_id_opt: ?[]const u8,
     };
@@ -2290,6 +2318,7 @@ pub const Context = struct {
             .early_secret = early_secret,
             .selected_psk_index = selected_psk_index,
             .psk_selected = psk_selection != null,
+            .ticket = if (psk_selection) |sel| sel.ticket else null,
             .ch_view = ch_view,
             .session_id_opt = session_id_opt,
         };
@@ -2313,18 +2342,16 @@ pub const Context = struct {
 
     /// QUAL-095 step 3 / QUAL-317: thin adapter around
     /// `server_flight_builders.buildEncryptedExtensionsMsg`. Context performs the
-    /// stateful pre-work (ensureLocalTransportParameters, selectServerAlpn,
-    /// notifyMetadata), then delegates the byte encoding.
-    fn buildEncryptedExtensionsMsg(self: *Context, ch_view: ClientHelloView) ![]u8 {
+    /// stateful pre-work (ensureLocalTransportParameters, notifyMetadata), then delegates the byte encoding.
+    fn buildEncryptedExtensionsMsg(self: *Context) ![]u8 {
         // .tls mode: emit EE with no quic_transport_parameters extension.
         const server_tp: ?[]const u8 = if (self.config.transport_mode == .tls)
             null
         else
             try self.ensureLocalTransportParameters();
-        const selected_alpn = try self.selectServerAlpn(ch_view);
         try self.notifyMetadata();
         return server_flight_builders.buildEncryptedExtensionsMsg(self.scratch_arena.allocator(), .{
-            .alpn = selected_alpn,
+            .alpn = self.negotiated_alpn,
             .quic_transport_parameters = server_tp,
         });
     }
@@ -2383,10 +2410,47 @@ pub const Context = struct {
         return server_flight_builders.buildFinishedMsg(self.hash_kind, server_hs_secret, hash_before_finished);
     }
 
+    /// Whether to accept the 0-RTT data the client announced. Refusing it is
+    /// always safe: the handshake goes on as 1-RTT.
+    fn acceptsEarlyData(self: *Context, neg: *const ServerNegotiationResult) bool {
+        if (!neg.ch_view.early_data or !self.config.enable_early_data) return false;
+        // RFC 8446 §4.2.10: early data is protected with the first offered PSK
+        // and is never accepted after a HelloRetryRequest. Without a selected
+        // PSK the early secret is a public constant.
+        if (!neg.psk_selected or neg.selected_psk_index != 0 or self.hrr_sent) return false;
+        const offered = neg.ch_view.pre_shared_key orelse return false;
+        const cipher_suite = self.negotiated_cipher_suite orelse return false;
+        if (early_data_mod.refusal(neg.ticket, offered.identities[0].obfuscated_ticket_age, cipher_suite, self.negotiated_alpn)) |reason| {
+            logger.info("[TLS] 0-RTT refused ({s}); continuing with 1-RTT", .{@tagName(reason)});
+            return false;
+        }
+        return self.recordEarlyHello(neg.ch_view.random);
+    }
+
+    /// RFC 8446 §8: a server accepts 0-RTT for the same handshake at most once.
+    /// Remembers this ClientHello; false if it was seen before or cannot be
+    /// remembered beyond this connection.
+    fn recordEarlyHello(self: *Context, client_random: [32]u8) bool {
+        // SEC-065/085: without a store shared by all connections every replay
+        // would look new, because the window below lives as long as one Context.
+        const store = self.config.persistent_anti_replay_store orelse return false;
+        const window = self.anti_replay orelse return false;
+        const is_new = store.checkAndAdd(client_random) catch |err| {
+            logger.warn("[TLS] 0-RTT refused: anti-replay store error {s}", .{@errorName(err)});
+            return false;
+        };
+        if (!is_new) return false;
+        window.add(client_random) catch return false;
+        return true;
+    }
+
     /// QUAL-095 + PERF-013: Emit the complete server flight using zero-alloc
     /// framing via appendOutboundFramed.  Message bodies are built by the
     /// individual helpers; only the bodies allocate.
     fn emitServerFlight(self: *Context, neg: *ServerNegotiationResult) !void {
+        // The 0-RTT decision below depends on the protocol.
+        _ = try self.selectServerAlpn(neg.ch_view);
+
         // --- ServerHello (Initial level) ---
         const sh_body = try self.buildServerHelloMsg(neg);
 
@@ -2405,42 +2469,10 @@ pub const Context = struct {
         const transcript_after_sh = self.transcripts.handshake.finalize(self.hash_kind);
 
         // --- 0-RTT early data handling ---
-        // RFC 8446 §4.2.10: early data is protected with the first offered PSK
-        // and is never accepted after a HelloRetryRequest. Without a selected
-        // PSK the early secret is a public constant.
-        const early_psk_selected = neg.psk_selected and neg.selected_psk_index == 0 and !self.hrr_sent;
-        if (neg.ch_view.early_data and self.config.enable_early_data and early_psk_selected) {
-            const client_random = neg.ch_view.random;
-            var accept_early = true;
-
-            // SEC-065/085: Cross-connection anti-replay via configured persistent
-            // store. Must run BEFORE the per-Context in-memory window so that
-            // cross-server replay attempts are rejected even when the local
-            // window has not observed them. Backend errors are fail-closed —
-            // 0-RTT is rejected and the handshake falls back to 1-RTT.
-            if (self.config.persistent_anti_replay_store) |store| {
-                const added = store.checkAndAdd(client_random) catch |err| blk: {
-                    traceHandshake("Server: 0-RTT persistent anti-replay store error ({s}); falling back to 1-RTT\n", .{@errorName(err)});
-                    break :blk false;
-                };
-                if (!added) accept_early = false;
-            }
-
-            if (accept_early) {
-                if (self.anti_replay) |ar| {
-                    ar.add(client_random) catch |err| {
-                        traceHandshake("Server: 0-RTT anti-replay detected ({}), rejecting early data\\n", .{err});
-                        accept_early = false;
-                    };
-                } else {
-                    accept_early = false;
-                }
-            }
-            if (accept_early) {
-                const early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(self.hash_kind, &neg.early_secret, ch_only_hash.slice());
-                try self.installTrafficSecret(.Initial, .recv, early_traffic_secret);
-                traceHandshake("Server: Installed 0-RTT early traffic secret for receiving\\n", .{});
-            }
+        if (self.acceptsEarlyData(neg)) {
+            const early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(self.hash_kind, &neg.early_secret, ch_only_hash.slice());
+            try self.installTrafficSecret(.Initial, .recv, early_traffic_secret);
+            traceHandshake("Server: Installed 0-RTT early traffic secret for receiving\n", .{});
         }
 
         // --- Derive and install handshake traffic secrets ---
@@ -2453,7 +2485,7 @@ pub const Context = struct {
         if (neg.psk_selected) self.peer_authentication = .psk; // binder verified by selectPsk
 
         // --- EncryptedExtensions (Handshake level) ---
-        const ee_body = try self.buildEncryptedExtensionsMsg(neg.ch_view);
+        const ee_body = try self.buildEncryptedExtensionsMsg();
         try self.appendOutboundFramed(.Handshake, .encrypted_extensions, ee_body, true);
 
         // --- CertificateRequest (mTLS, optional) ---
@@ -2734,7 +2766,8 @@ pub const Context = struct {
             .include_early_data = !retry and has_resumption_psk and self.config.enable_early_data,
             .include_psk = has_any_psk,
             .psk_identity = psk_identity,
-            .psk_ticket_age = if (using_external_psk) 0 else self.config.resumption_ticket_age_add,
+            // RFC 8446 §4.2.11.1: age in milliseconds plus ticket_age_add, mod 2^32.
+            .psk_ticket_age = if (using_external_psk) 0 else self.config.resumption_ticket_age_ms +% self.config.resumption_ticket_age_add,
             .psk_binder_len = if (has_any_psk) @intCast(ks.digestLength(self.hash_kind)) else 0,
             .prepend_handshake_header = true,
         });
