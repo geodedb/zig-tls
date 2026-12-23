@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - "Revoked" in any entry of an OCSP response for the certificate counts, and a
   responder certificate must name the issuer.
 - CRL checks fail closed: malformed and partial CRLs are refused instead of
-  hiding revoked certificates.
+  hiding revoked certificates. A CRL of another issuer is skipped without
+  reading its entries, so an error in one of them does not matter.
 - A server whose `on_handshake_metadata` callback called
   `setTransportParameters` sent freed memory to the client.
 - A shared `AntiReplayWindowSized` as anti-replay store forgets by count: after
