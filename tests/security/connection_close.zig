@@ -16,6 +16,7 @@ const fixtures = @import("auth_fixtures.zig");
 test {
     _ = @import("protocol_rules.zig");
     _ = @import("early_data_rules.zig");
+    _ = @import("secret_wipe.zig");
 }
 
 const Context = tls13.Context;
