@@ -24,6 +24,7 @@ const types = @import("../types.zig");
 const key_derivation_mod = @import("../key_derivation.zig");
 const handshake_state_mod = @import("../handshake_state.zig");
 const messages_mod = @import("../messages.zig");
+const early_data = @import("early_data.zig");
 // fips-exempt: non-security — constant-time comparison primitives, not crypto algorithms.
 const timing_safe = std.crypto.timing_safe;
 
@@ -31,12 +32,21 @@ const HandshakeError = types.HandshakeError;
 const HsType = messages_mod.HsType;
 pub const Hash = ks.Hash;
 pub const Secret = ks.Secret;
+const secureZero = std.crypto.secureZero;
 pub const ClientHelloPskIdentityView = handshake_state_mod.ClientHelloPskIdentityView;
 
 /// Callback that resolves a PSK identity to its secret bytes. Returns null
 /// if no ticket matches the identity. The `ctx` pointer is opaque — callers
 /// cast it back to their concrete type inside the shim.
 pub const TicketLookupFn = *const fn (ctx: *anyopaque, identity: []const u8) ?[]const u8;
+
+/// How many of the client's PSK identities the server looks at (SEC-100).
+/// Clients offer one or two.
+pub const max_considered_identities = 16;
+
+/// Callback that describes a ticket whose PSK was found, or null if nothing
+/// more is known about it.
+pub const TicketInfoFn = *const fn (ctx: *anyopaque, identity: []const u8) ?early_data.TicketInfo;
 
 /// Inputs to `selectPsk`. All slices are borrowed; caller guarantees
 /// lifetime covers the call.
@@ -62,6 +72,9 @@ pub const PskInput = struct {
     ticket_lookup: ?TicketLookupFn,
     /// Opaque context pointer forwarded to `ticket_lookup`.
     ticket_lookup_ctx: ?*anyopaque,
+    /// Describes a resumption ticket found by `ticket_lookup`; called with
+    /// `ticket_lookup_ctx`.
+    ticket_info: ?TicketInfoFn = null,
     /// RFC 8446 §4.2.11.2: CH2 binders cover message_hash(CH1) || HRR.
     hrr_prefix: ?HrrPrefix = null,
 };
@@ -73,6 +86,8 @@ pub const HrrPrefix = struct { ch1_hash: Secret, hrr_framed: []const u8 };
 pub const PskOutput = struct {
     early_secret: Secret,
     selected_index: u16,
+    /// Null for an external PSK and when `PskInput.ticket_info` knows nothing.
+    ticket: ?early_data.TicketInfo = null,
 };
 
 /// Compute the PSK binder transcript hash per RFC 8446 §4.2.11.2.
@@ -86,10 +101,10 @@ pub const PskOutput = struct {
 /// Ported verbatim from src/tls13/context.zig (pre-QUAL-317): the original
 /// was already pure (no `self` references), so no renames were required.
 pub fn computeBinderTranscriptHash(hash: Hash, header: *const [4]u8, truncated_body: []const u8) Secret {
-    return computeBinderTranscriptHashWithPrefix(hash, header, truncated_body, null);
+    return computeBinderTranscriptHashWithPrefix(hash, header, truncated_body, null) catch @panic("TLS crypto backend failed");
 }
 
-fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, truncated_body: []const u8, prefix: ?HrrPrefix) Secret {
+fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, truncated_body: []const u8, prefix: ?HrrPrefix) !Secret {
     // Incremental Transcript-Hash(header || truncated_body) routed through the
     // seam's streaming Hash API (byte-identical to the prior std init/update/
     // final under -Dfips=false; validated provider under -Dfips=true).
@@ -97,18 +112,18 @@ fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, trunc
         .sha256 => .sha256,
         .sha384 => .sha384,
     };
-    var hasher = backend.HashStream.init(alg) catch unreachable;
+    var hasher = try backend.HashStream.init(alg);
     defer hasher.deinit();
     if (prefix) |hrr| {
         const message_hash_header = [_]u8{ 0xfe, 0, 0, @intCast(hrr.ch1_hash.len) };
-        hasher.update(&message_hash_header) catch unreachable;
-        hasher.update(hrr.ch1_hash.slice()) catch unreachable;
-        hasher.update(hrr.hrr_framed) catch unreachable;
+        try hasher.update(&message_hash_header);
+        try hasher.update(hrr.ch1_hash.slice());
+        try hasher.update(hrr.hrr_framed);
     }
-    hasher.update(header) catch unreachable;
-    hasher.update(truncated_body) catch unreachable;
+    try hasher.update(header);
+    try hasher.update(truncated_body);
     var digest: [ks.max_digest_length]u8 = undefined;
-    const n = hasher.final(digest[0..]) catch unreachable;
+    const n = try hasher.final(digest[0..]);
     return ks.Secret.fromSlice(hash, digest[0..n]);
 }
 
@@ -166,18 +181,10 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         return HandshakeError.PskDheKeModeRequired;
     }
 
-    // Iterate over identities
-    for (input.offered_identities, 0..) |ident, idx| {
-        // RFC 8446 §4.2.11.1: Validate obfuscated_ticket_age bounds
-        // The ticket age should not be unreasonably large (e.g., > 7 days in milliseconds)
-        // This is a basic sanity check; full validation must be done by the callback
-        const max_ticket_age_ms = 7 * 24 * 60 * 60 * 1000; // 7 days
-        if (ident.obfuscated_ticket_age > max_ticket_age_ms * 2) {
-            // Skip this PSK if the obfuscated age is unreasonably large
-            // Note: The factor of 2 accounts for obfuscation via ticket_age_add
-            continue;
-        }
-
+    // SEC-100: a ClientHello has room for thousands of identities, and each
+    // costs the embedder a lookup. Later ones are treated as unknown.
+    const considered = input.offered_identities[0..@min(input.offered_identities.len, max_considered_identities)];
+    for (considered, 0..) |ident, idx| {
         // RFC 8446 §4.2.11: Try external PSK config first, then fall back to ticket lookup callback.
         // External PSKs are provisioned out-of-band and use "ext binder" label.
         // Resumption PSKs come from NewSessionTicket and use "res binder" label.
@@ -196,16 +203,28 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         else
             null;
         if (psk_bytes_opt) |psk_bytes| {
+            // RFC 8446 §4.2.11.1: the wire age only means something together
+            // with the ticket's age_add; §4.2.11: it is ignored for external PSKs.
+            const ticket: ?early_data.TicketInfo = if (is_external_psk)
+                null
+            else if (input.ticket_info) |info|
+                info(input.ticket_lookup_ctx.?, ident.identity)
+            else
+                null;
+            if (ticket) |info| if (info.expired(ident.obfuscated_ticket_age)) continue;
+
             // Found a matching PSK. Now verify the binder.
             // RFC 8446 §4.2.11: Binder validation
-            // NOTE: For resumption PSKs, the callback MUST have validated ticket age/lifetime before returning PSK
+            // NOTE: Without ticket_info, the lookup callback MUST have validated the ticket lifetime itself
 
             // 1. Derive early secret and binder key (RFC 8446 §7.1)
             // early_secret = HKDF-Extract(0, psk)
-            const early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            defer secureZero(u8, &early_secret.bytes);
             // binder_key = Derive-Secret(early_secret, "ext binder" | "res binder", "")
             // RFC 8446 §7.1: Use "ext binder" for external PSKs, "res binder" for resumption PSKs.
-            const binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
+            var binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
+            defer secureZero(u8, &binder_key.bytes);
 
             // 2. Calculate truncated ClientHello for binder verification (RFC 8446 §4.2.11.2)
             // The transcript for binder computation is the ClientHello truncated before the binders list.
@@ -234,19 +253,22 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             header[2] = @intCast((input.ch_raw.len >> 8) & 0xFF);
             header[3] = @intCast(input.ch_raw.len & 0xFF);
 
-            const transcript_hash = computeBinderTranscriptHashWithPrefix(input.hash_kind, &header, truncated_ch, input.hrr_prefix);
+            const transcript_hash = computeBinderTranscriptHashWithPrefix(input.hash_kind, &header, truncated_ch, input.hrr_prefix) catch
+                return HandshakeError.CryptoError;
 
             // 4. Compute expected binder (RFC 8446 §4.2.11.2)
             // finished_key = HKDF-Expand-Label(binder_key, "finished", "", Hash.length)
             // binder = HMAC(finished_key, Transcript-Hash(Truncated ClientHello))
             const digest_len = ks.digestLength(input.hash_kind);
             var finished_key_buf: [ks.max_digest_length]u8 = undefined;
+            defer secureZero(u8, &finished_key_buf);
             const finished_key = finished_key_buf[0..digest_len];
             ks.expandLabelHash(input.hash_kind, &binder_key, "finished", &[_]u8{}, finished_key) catch {
                 return HandshakeError.CryptoError;
             };
 
-            const expected_binder = ks.hmacHash(input.hash_kind, finished_key, transcript_hash.slice());
+            var expected_binder = ks.hmacHash(input.hash_kind, finished_key, transcript_hash.slice());
+            defer secureZero(u8, &expected_binder.bytes);
 
             // 5. Verify binder using constant-time comparison (security critical!)
             // RFC 8446 §4.2.11.2: "Servers SHOULD check that it is valid"
@@ -275,6 +297,7 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             return PskOutput{
                 .early_secret = early_secret,
                 .selected_index = @intCast(idx),
+                .ticket = ticket,
             };
         }
     }
@@ -319,7 +342,7 @@ fn computeExpectedBinder(
     const digest_len = ks.digestLength(hash);
     var finished_key_buf: [ks.max_digest_length]u8 = undefined;
     const finished_key = finished_key_buf[0..digest_len];
-    ks.expandLabelHash(hash, &binder_key, "finished", &[_]u8{}, finished_key) catch unreachable;
+    ks.expandLabelHash(hash, &binder_key, "finished", &[_]u8{}, finished_key) catch @panic("TLS crypto backend failed");
 
     // Transcript = header || truncated_ch where truncated_ch = ch_raw[0 .. len - binders_len - 2]
     const truncated_len = ch_raw.len - (binders_len + 2);
@@ -388,19 +411,50 @@ test "psk_selection: psk_dhe_ke mode required" {
     try testing.expectError(HandshakeError.PskDheKeModeRequired, selectPsk(input));
 }
 
-test "psk_selection: excessive obfuscated ticket age skipped" {
-    var input = makeEmptyInput();
-    const idents = [_]ClientHelloPskIdentityView{
-        .{ .identity = "id", .obfuscated_ticket_age = std.math.maxInt(u32) },
+/// Offer one identity with a correct binder and the given wire age.
+fn selectWithObfuscatedAge(external: bool, obfuscated_ticket_age: u32) !?PskOutput {
+    const psk_bytes = "psk-for-ticket-age-tests";
+    const identity = "id";
+    const Tickets = struct {
+        fn lookup(_: *anyopaque, _: []const u8) ?[]const u8 {
+            return psk_bytes;
+        }
     };
-    const binders = [_][]const u8{&[_]u8{0} ** 32};
-    input.offered_identities = &idents;
-    input.offered_binders = &binders;
-    input.external_psk = "secret";
-    input.external_psk_identity = "id";
-    input.psk_key_exchange_modes = &[_]u8{0x01};
-    // Excessive age → identity skipped → no match → null
-    try testing.expect(try selectPsk(input) == null);
+    const binders_len: usize = 1 + ks.digestLength(.sha256);
+    var ch_raw_buf: [128]u8 = undefined;
+    const ch_raw = makeSyntheticChRaw(&[_]u8{ 0xAA, 0xBB }, binders_len, &ch_raw_buf);
+    var binder_buf: [ks.max_digest_length]u8 = undefined;
+    const binder = computeExpectedBinder(.sha256, psk_bytes, external, ch_raw, binders_len, &binder_buf);
+
+    var input = makeEmptyInput();
+    input.offered_identities = &.{.{ .identity = identity, .obfuscated_ticket_age = obfuscated_ticket_age }};
+    input.offered_binders = &.{binder};
+    input.psk_key_exchange_modes = &.{0x01};
+    input.ch_raw = ch_raw;
+    var dummy: u8 = 0;
+    if (external) {
+        input.external_psk = psk_bytes;
+        input.external_psk_identity = identity;
+    } else {
+        input.ticket_lookup = Tickets.lookup;
+        input.ticket_lookup_ctx = &dummy;
+    }
+    return selectPsk(input);
+}
+
+test "psk_selection: a ticket is usable whatever its obfuscated age is" {
+    // RFC 8446 §4.2.11.1: the value is the age plus a random 32-bit
+    // ticket_age_add, so every u32 is legitimate.
+    for ([_]u32{ 0, 1, 1_209_600_000, 1_209_600_001, 1 << 31, std.math.maxInt(u32) }) |age| {
+        try testing.expectEqual(@as(u16, 0), (try selectWithObfuscatedAge(false, age) orelse return error.TestPskRefused).selected_index);
+    }
+}
+
+test "psk_selection: the obfuscated age of an external PSK is ignored" {
+    // RFC 8446 §4.2.11: clients SHOULD send 0, servers MUST ignore the value.
+    for ([_]u32{ 0, 1_209_600_001, std.math.maxInt(u32) }) |age| {
+        try testing.expectEqual(@as(u16, 0), (try selectWithObfuscatedAge(true, age) orelse return error.TestPskRefused).selected_index);
+    }
 }
 
 test "psk_selection: valid external PSK match returns correct index + early secret" {

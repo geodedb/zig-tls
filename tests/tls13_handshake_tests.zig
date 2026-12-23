@@ -723,6 +723,16 @@ test "R6-01: mTLS loopback — server derives app secrets over CH..serverFinishe
     try testing.expectEqualSlices(u8, c_send.value.slice(), s_recv.value.slice());
 }
 
+const ReplayStore = @typeInfo(@FieldType(tls13.Config, "persistent_anti_replay_store")).optional.child;
+
+fn acceptOnce(_: *anyopaque, _: [32]u8) ReplayStore.PersistentStoreError!bool {
+    return true;
+}
+
+fn describeTestTicket(_: *tls13.Context, _: []const u8) ?tls13.TicketInfo {
+    return .{ .cipher_suite = .TLS_AES_128_GCM_SHA256, .age_add = 0, .age_ms = 0 };
+}
+
 test "R7-01: 0-RTT early traffic secret matches between client (send) and server (recv)" {
     // Standalone X25519 loopback handshake; not FIPS-approved, skip under fips.
     if (comptime tls13.fips_enabled) return error.SkipZigTest;
@@ -745,16 +755,18 @@ test "R7-01: 0-RTT early traffic secret matches between client (send) and server
     const ch_msg = try client.pollCrypto(alloc, .Initial);
     defer alloc.free(ch_msg);
 
-    // Server resolves the same PSK and accepts early data (anti-replay window
-    // is NOT preloaded, so this first ClientHello is accepted).
+    // Server resolves the same PSK and accepts early data: the ticket is known
+    // and the anti-replay store has not seen this ClientHello.
+    var store_state: u8 = 0;
     var server = try tls13.Context.init(.{
         .allocator = alloc,
         .role = .Server,
         .supported_groups = &.{.x25519},
         .supported_signature_schemes = &.{.ed25519},
         .enable_early_data = true,
+        .persistent_anti_replay_store = .{ .ptr = &store_state, .vtable = &.{ .checkAndAdd = acceptOnce, .reset = null } },
         .quic_transport_parameters = &[_]u8{},
-    }, .{ .on_ticket_lookup = lookupTestPsk });
+    }, .{ .on_ticket_lookup = lookupTestPsk, .on_ticket_info = describeTestTicket });
     defer server.deinit();
 
     try server.processCrypto(.Initial, ch_msg);

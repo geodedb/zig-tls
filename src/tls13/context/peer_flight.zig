@@ -102,6 +102,46 @@ pub const Facts = struct {
     certificate_empty: bool = false,
 };
 
+/// The level at which the peer sends its next message in `state`. It has left
+/// every lower level behind.
+pub fn receiveLevel(state: State) EncryptionLevel {
+    return switch (state) {
+        .client_wait_server_hello,
+        .client_wait_server_hello_after_retry,
+        .server_wait_client_hello,
+        .server_wait_client_hello_after_retry,
+        => .Initial,
+        .client_wait_encrypted_extensions,
+        .client_wait_encrypted_extensions_psk,
+        .client_wait_certificate_or_request,
+        .client_wait_certificate,
+        .client_wait_certificate_verify,
+        .client_wait_finished,
+        .server_wait_certificate,
+        .server_wait_certificate_verify,
+        .server_wait_finished,
+        => .Handshake,
+        .client_connected, .server_connected => .Application,
+    };
+}
+
+/// Whether the peer protects what follows `message` with other keys, so that
+/// `message` must be the last one under the old keys (RFC 8446 §5.1). After a
+/// ClientHello that is answered with a retry the keys stay, but the client has
+/// to wait for the answer and may not send anything either.
+pub fn changesKeys(message: Message) bool {
+    return switch (message) {
+        .client_hello, .server_hello, .finished, .key_update => true,
+        .hello_retry_request,
+        .encrypted_extensions,
+        .certificate_request,
+        .certificate,
+        .certificate_verify,
+        .new_session_ticket,
+        => false,
+    };
+}
+
 /// Whether `message` is legal now. `post_handshake_auth` is the client's
 /// Config.post_handshake_auth.
 pub fn permits(state: State, message: Message, level: EncryptionLevel, post_handshake_auth: bool) bool {

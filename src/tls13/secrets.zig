@@ -37,6 +37,15 @@ const EncryptionLevel = handshake_state.EncryptionLevel;
 /// Direction is role-dependent:
 /// - Client send = Server recv (client_traffic_secret)
 /// - Server send = Client recv (server_traffic_secret)
+/// Clear the stack below the caller. Secrets are passed and returned by value,
+/// so finished calls leave copies there that no `defer` can name (CWE-226).
+/// The depth covers what the key schedule reaches; in Debug builds a handshake
+/// step uses more than that itself.
+pub noinline fn clearUsedStack() void {
+    var area: [16 * 1024]u8 = undefined;
+    secureZero(u8, &area);
+}
+
 pub const TrafficDirection = enum {
     /// Outbound traffic protection (encryption, sending packets).
     send,

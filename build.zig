@@ -462,6 +462,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "build_options", .module = build_options_mod },
             },
         },
+        .{ .name = "link", .source = "src/link.zig", .imports = &.{} },
         .{ .name = "quic_logger", .source = "src/quic_logger.zig", .imports = &.{} },
         .{
             .name = "quic_transport_params",
@@ -470,7 +471,19 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "varint", .module = varint_mod },
             },
         },
-        .{ .name = "tls13_full", .source = "src/tls13_full.zig", .imports = &.{} },
+        .{
+            // Rooted here, not at src/tls13_full.zig: that file only
+            // re-exports the message modules and does not collect their tests.
+            .name = "tls13_messages",
+            .source = "src/tls13/messages/server_hello.zig",
+            .imports = &.{
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        // Also collects src/policy.zig. No binary that reaches std_shim as the
+        // named module runs its tests.
+        .{ .name = "std_shim", .source = "src/std_shim.zig", .imports = &.{} },
+        .{ .name = "test_utils", .source = "tests/test_utils.zig", .imports = &.{} },
         .{
             .name = "sig",
             .source = "src/sig.zig",
@@ -666,6 +679,29 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "sig", .module = sig_mod },
                 .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
+            // Peer-chosen lengths near the limit of their wire type must not
+            // overflow the arithmetic that checks or re-encodes them.
+            .name = "wire_length_overflow",
+            .source = "tests/security/wire_length_overflow.zig",
+            .imports = &.{
+                .{ .name = "record", .module = record_mod },
+                .{ .name = "tls13", .module = tls13_mod },
+                .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        .{
+            // An extension is matched by its complete identifier (RFC 5280 §4.2).
+            .name = "x509_extension_oid",
+            .source = "tests/security/x509_extension_oid.zig",
+            .imports = &.{
+                .{ .name = "x509", .module = x509_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
             },
         },
         .{
@@ -1864,6 +1900,13 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
                 .imports = &.{
                     .{ .name = "sig", .module = sig_mod },
+                    // For parser_replay.zig (SEC-083).
+                    .{ .name = "tls13", .module = tls13_mod },
+                    .{ .name = "tls13_full", .module = tls13_full_mod },
+                    .{ .name = "x509", .module = x509_mod },
+                    .{ .name = "ocsp", .module = ocsp_mod },
+                    .{ .name = "sct", .module = sct_mod },
+                    .{ .name = "test_certs", .module = test_certs_mod },
                 },
             }),
         });
@@ -2154,4 +2197,77 @@ pub fn build(b: *std.Build) void {
     }
     const run_observability_enabled_tests = b.addRunArtifact(observability_enabled_tests);
     test_step.dependOn(&run_observability_enabled_tests.step);
+
+    // Compile-only: the examples need neither the network nor OpenSSL, but
+    // running them would only print.
+    const examples_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/compile_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(examples_test).step);
+
+    // ========================================================================
+    // Test reachability
+    // ========================================================================
+    //
+    // Must stay last: it reads the finished graph, so a test target added
+    // above is covered without being listed here.
+    const reachability_step = b.step("check-test-reachability", "Fail if a test block is in no test binary");
+    const reachability = b.addExecutable(.{
+        .name = "check_test_reachability",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tools/check_test_reachability.zig"),
+            .target = b.graph.host,
+            // Scans every test binary; a Debug build takes minutes.
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run_reachability = b.addRunArtifact(reachability);
+    run_reachability.setCwd(b.path("."));
+    // The source tree is walked at run time and is not a declared input.
+    run_reachability.has_side_effects = true;
+
+    const default_tests = collectTestCompiles(b, test_step);
+    for (default_tests) |compile| {
+        run_reachability.addArg("--binary");
+        run_reachability.addArg(rootSourcePath(compile));
+        run_reachability.addArtifactArg(compile);
+    }
+    for (collectTestCompiles(b, conformance_step)) |compile| {
+        if (std.mem.indexOfScalar(*std.Build.Step.Compile, default_tests, compile) != null) continue;
+        run_reachability.addArgs(&.{ "--root", rootSourcePath(compile) });
+    }
+    reachability_step.dependOn(&run_reachability.step);
+    test_step.dependOn(reachability_step);
+}
+
+/// Every test binary that `step` runs, directly or through another step.
+fn collectTestCompiles(b: *std.Build, step: *std.Build.Step) []const *std.Build.Step.Compile {
+    var compiles: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    var seen: std.AutoArrayHashMapUnmanaged(*std.Build.Step, void) = .empty;
+    seen.put(b.allocator, step, {}) catch @panic("OOM");
+    var next: usize = 0;
+    while (next < seen.count()) : (next += 1) {
+        const current = seen.keys()[next];
+        if (current.cast(std.Build.Step.Run)) |run| {
+            if (run.producer) |compile| {
+                if (compile.kind == .@"test") compiles.append(b.allocator, compile) catch @panic("OOM");
+            }
+        }
+        for (current.dependencies.items) |dependency| {
+            seen.put(b.allocator, dependency, {}) catch @panic("OOM");
+        }
+    }
+    return compiles.items;
+}
+
+fn rootSourcePath(compile: *std.Build.Step.Compile) []const u8 {
+    return switch (compile.root_module.root_source_file.?) {
+        .src_path => |source| source.sub_path,
+        else => @panic("a test binary must have a root file in this source tree"),
+    };
 }

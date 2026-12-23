@@ -296,7 +296,7 @@ pub fn parseCertificateVerify(body: []const u8) !ParsedCertificateVerify {
     };
 
     // Parse signature length (2 bytes)
-    const sig_len = (@as(u16, body[2]) << 8) | body[3];
+    const sig_len: usize = (@as(usize, body[2]) << 8) | body[3];
 
     // Validate signature length
     if (body.len < 4 + sig_len) {

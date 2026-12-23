@@ -28,10 +28,6 @@ fn isTrustedSpki(spki_der: []const u8) bool {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
     std.debug.print("=== X.509 Certificate Validation Examples ===\n\n", .{});
 
     // =========================================================================
@@ -197,6 +193,5 @@ pub fn main() !void {
     std.debug.print("       return sendAlert(.certificate_unknown);\n", .{});
     std.debug.print("   }};\n\n", .{});
 
-    _ = allocator;
     std.debug.print("=== Certificate Validation Examples Complete ===\n", .{});
 }

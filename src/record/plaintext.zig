@@ -230,7 +230,7 @@ pub fn decodePlaintext(data: []const u8) RecordError!PlaintextView {
     // RFC 8446 §5.1 - TLSPlaintext header is 5 bytes minimum
     if (data.len < 5) return RecordError.RecordTooShort;
     // RFC 8446 §5.1 - Parse big-endian uint16 length field
-    const declared_len = (@as(u16, data[3]) << 8) | @as(u16, data[4]);
+    const declared_len: usize = (@as(usize, data[3]) << 8) | data[4];
     const total_len: usize = 5 + declared_len;
     // RFC 8446 §5.1 - Validate declared length matches actual data
     if (data.len != total_len) return RecordError.LengthMismatch;

@@ -189,7 +189,8 @@ test "QUAL-393: IllegalSessionIdEcho queues an illegal_parameter fatal alert" {
     try testing.expectError(tls13.HandshakeError.IllegalSessionIdEcho, ctx.processCrypto(.Initial, msg));
     // QUAL-393: previously this aborted WITHOUT an alert (dispatcher allowlist
     // drift). illegal_parameter = 47 (RFC 8446 §4.1.3 / §6.2).
-    try assertFatalAlert(&ctx, .Handshake, 47);
+    // No Handshake key exists yet, so it goes at Initial.
+    try assertFatalAlert(&ctx, .Initial, 47);
 }
 
 test "QUAL-393: TooManyExtensions queues a decode_error fatal alert" {
@@ -217,5 +218,5 @@ test "QUAL-393: TooManyExtensions queues a decode_error fatal alert" {
     defer alloc.free(msg);
 
     try testing.expectError(tls13.HandshakeError.TooManyExtensions, ctx.processCrypto(.Initial, msg));
-    try assertFatalAlert(&ctx, .Handshake, 50); // decode_error = 50
+    try assertFatalAlert(&ctx, .Initial, 50); // decode_error = 50
 }

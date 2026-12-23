@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Length checks on peer data no longer overflow. One malformed ClientHello from
+  an unauthenticated peer (`server_name`, `signature_algorithms`, ALPN or
+  `pre_shared_key` with a length near 2^16) panicked a server in Debug and
+  ReleaseSafe, and was undefined behavior in ReleaseFast and ReleaseSmall.
+  EncryptedExtensions, CertificateVerify, the SCT list of a Certificate and
+  `record.decodePlaintext` had the same mistake; ReleaseFast accepted a
+  CertificateVerify whose signature reached past the message.
+- `verifyCookie` checks the MAC before it uses the timestamp. A client that
+  answered a HelloRetryRequest with a forged timestamp panicked a server in
+  Debug and ReleaseSafe, before authentication.
+- A certificate extension is matched by its complete OID. 2.5.29.17.1, for
+  example, counted as subjectAltName: each such copy leaked the previous one
+  for the life of the allocator, before the peer was authenticated, and a
+  critical one was accepted although it is unknown.
+- A HelloRetryRequest cookie too large to echo fails the handshake with
+  `ClientHelloTooLarge`. It panicked the client, or produced a ClientHello with
+  a wrong length in ReleaseFast and ReleaseSmall.
 - Handshake messages are accepted only in the order of RFC 8446 App. A. A
   client accepted a server Finished without Certificate or CertificateVerify,
   and an mTLS server accepted a client Certificate without CertificateVerify
@@ -71,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from this release cannot resume with a server from an earlier release that
   has a certificate configured or sets `request_client_cert`: it sends those
   messages in PSK handshakes too. Upgrade servers first.
+- A caller must not pass the same handshake bytes to `processCrypto` twice. A
+  repeat was already an error, but it now also wipes the secrets of a completed
+  handshake. `quic` 0.1.60 and earlier can repeat bytes after a failed send:
+  move to this release together with a `quic` release that requires it.
 - A resumed mTLS session has no client certificate: on the server
   `peer_cert_chain` is null and `peer_authentication` is `.psk`. Keep the
   client's identity with the ticket if you need it.

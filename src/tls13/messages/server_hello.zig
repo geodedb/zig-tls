@@ -1046,13 +1046,13 @@ test "buildServerHello - extension order: PSK before key_share before supported_
     pos += 2;
     const exts_end = pos + ext_len;
 
-    var ext_types = std.ArrayList(u16).init(allocator);
-    defer ext_types.deinit();
+    var ext_types: std.ArrayList(u16) = .empty;
+    defer ext_types.deinit(allocator);
     while (pos + 4 <= exts_end) {
         const etype = (@as(u16, sh[pos]) << 8) | sh[pos + 1];
         const elen = (@as(usize, sh[pos + 2]) << 8) | @as(usize, sh[pos + 3]);
         pos += 4;
-        try ext_types.append(etype);
+        try ext_types.append(allocator, etype);
         pos += elen;
     }
 
@@ -1089,13 +1089,13 @@ test "buildServerHello - without PSK has only key_share and supported_versions" 
     pos += 2;
     const exts_end = pos + ext_len;
 
-    var ext_types = std.ArrayList(u16).init(allocator);
-    defer ext_types.deinit();
+    var ext_types: std.ArrayList(u16) = .empty;
+    defer ext_types.deinit(allocator);
     while (pos + 4 <= exts_end) {
         const etype = (@as(u16, sh[pos]) << 8) | sh[pos + 1];
         const elen = (@as(usize, sh[pos + 2]) << 8) | @as(usize, sh[pos + 3]);
         pos += 4;
-        try ext_types.append(etype);
+        try ext_types.append(allocator, etype);
         pos += elen;
     }
 
@@ -1103,4 +1103,10 @@ test "buildServerHello - without PSK has only key_share and supported_versions" 
     try testing.expectEqual(@as(usize, 2), ext_types.items.len);
     try testing.expectEqual(@as(u16, 0x0033), ext_types.items[0]); // key_share
     try testing.expectEqual(@as(u16, 0x002b), ext_types.items[1]); // supported_versions
+}
+
+test {
+    // This file is the root of the messages test binary (build.zig), and
+    // nothing here refers to its sibling.
+    _ = @import("certificate_request.zig");
 }

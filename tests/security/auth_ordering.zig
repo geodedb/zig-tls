@@ -269,10 +269,11 @@ test "auth f3: require_client_cert without request_client_cert is refused at ini
 // g: 0-RTT keys need the PSK they were derived from (RFC 8446 §4.2.10)
 // ---------------------------------------------------------------------------
 
+var replay_store: fixtures.ReplayStore = .{};
+
 fn earlyDataServer() !Context {
-    var config = serverConfig();
-    config.enable_early_data = true;
-    return Context.init(config, .{ .on_ticket_lookup = lookupTicket });
+    replay_store = .{};
+    return Context.init(fixtures.earlyDataServerConfig(&replay_store), fixtures.early_data_callbacks);
 }
 
 fn earlyRecvInstalled(options: hostile.Client.HelloOptions) !bool {
