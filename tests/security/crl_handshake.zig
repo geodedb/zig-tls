@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Config.crls_der in real handshakes (RFC 5280 §6.3): off by default, and
-//! fail-closed for both roles once set.
-//! Fixtures: tests/test_certs/gen_crl_handshake.sh.
+//! Revocation checks in real handshakes.
+//!
+//! Config.crls_der (RFC 5280 §6.3): off by default, and fail-closed for both
+//! roles once set. Fixtures: tests/test_certs/gen_crl_handshake.sh.
+//!
+//! Stapled OCSP (RFC 6960): checked against the issuer that chain validation
+//! chose, sent or not. Fixtures: tests/test_certs/gen_ocsp_delegated.sh.
 
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const tls13_full = @import("tls13_full");
 const certs = @import("test_certs");
 const fixtures = @import("auth_fixtures.zig");
+const hostile = @import("hostile_peer.zig");
 
 const Crls = ?[]const []const u8;
 
@@ -79,4 +85,48 @@ test "crls_der: no usable CRL ends the handshake" {
         try testing.expectError(error.CrlValidationFailed, check(&.{certs.crl_hs_delta}));
         try testing.expectError(error.CrlValidationFailed, check(&.{"junk"}));
     }
+}
+
+/// A client that requires OCSP and trusts `anchors`, against a server that
+/// sends its leaf with `staple`, then the certificates in `rest`.
+fn staple(ocsp_response: []const u8, rest: []const []const u8, anchors: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = fixtures.clientConfig();
+    config.server_name = "ocsp-dg.example.com";
+    config.trusted_ca_der = anchors;
+    config.require_ocsp = true;
+    var client = try tls13.Context.init(config, .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+
+    var entries: std.ArrayList(tls13_full.CertificateEntryData) = .empty;
+    try entries.append(arena, .{ .cert = certs.ocsp_dg_leaf, .ocsp_response = ocsp_response });
+    for (rest) |der| try entries.append(arena, .{ .cert = der });
+
+    var server = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
+    try server.encryptedExtensions();
+    try server.flight.send(.certificate, try tls13_full.buildCertificate(arena, &.{}, entries.items));
+    try server.certificateVerify(certs.ocsp_dg_leaf_key);
+    try server.flight.finished();
+    try client.processCrypto(.Handshake, try server.flight.take());
+    try testing.expect(client.handshakeComplete());
+}
+
+test "OCSP staple: the issuer is found when the server sends it" {
+    try staple(certs.ocsp_dg_direct, &.{certs.ocsp_dg_ca}, &.{certs.ocsp_dg_ca});
+}
+
+test "OCSP staple: the issuer is found among the configured anchors" {
+    try staple(certs.ocsp_dg_direct, &.{}, &.{certs.ocsp_dg_ca});
+    // Another anchor has the same name but did not issue the leaf.
+    try staple(certs.ocsp_dg_direct, &.{}, &.{ certs.ocsp_dg_ca, certs.ocsp_dg_imposter_ca });
+}
+
+test "OCSP staple: a CA that only shares the issuer's name cannot vouch" {
+    const anchors: []const []const u8 = &.{ certs.ocsp_dg_ca, certs.ocsp_dg_imposter_ca };
+    try testing.expectError(error.OcspValidationFailed, staple(certs.ocsp_dg_imposter, &.{}, anchors));
+    try testing.expectError(error.OcspValidationFailed, staple(certs.ocsp_dg_imposter, &.{certs.ocsp_dg_ca}, anchors));
 }
