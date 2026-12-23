@@ -5,6 +5,24 @@
 
 ---
 
+## Handshake review fixes (2026-12-23)
+
+| Finding | Category | Resolution | Tests |
+|---------|----------|------------|-------|
+| Transport parameters used after a callback freed them | Security, Medium | The slice is taken after `on_handshake_metadata` returns; every other callback was checked for borrowed memory | `tests/security/callback_lifetimes.zig` |
+| Shared anti-replay window forgets recorded hellos | Security, Medium | `AntiReplayStore` refuses 0-RTT when it would have to drop an entry younger than `replay_period_ms`, and for that long after it starts | `tests/security/early_data_rules.zig` |
+| Client transcript fixed to the hash of the first suite | Bug, Medium | The server's choice decides. The PSK hash follows from the ticket, and a PSK is dropped after a HelloRetryRequest for another hash or refused with such a suite | `tests/security/resumption_hash.zig` |
+| ALPN not enforced over QUIC | Security | `AlpnNegotiationFailed` on both sides if only one uses ALPN (RFC 9001 §8.1) | `tests/security/negotiation_rules.zig` |
+| Honest clients refused | Bug | No ALPN in `.tls` mode, a ticket of another hash and an empty key_share list are now handled | `tests/security/negotiation_rules.zig`, `resumption_hash.zig` |
+| Handshake secret kept after the handshake | Security, Low | Wiped at the end of `ensureApplicationSecrets`, its last reader | `tests/security/secret_wipe.zig` |
+| Repeated transport parameters and trailing bytes accepted | Security, Low | `TransportParameters.decode` returns `InvalidParameter`. Repeated unknown parameters are still ignored | `tests/security/sec068_tp_dup_cid.zig` |
+| KeyUpdate before our Finished | Bug, Low | `sendKeyUpdate` requires `handshakeComplete`; an answer the peer is owed waits for it | `tests/security/callback_lifetimes.zig` |
+| ClientHello logged as an error | Bug, Low | Debug level | `tests/security/quic_interop_hrr_diagnostics.zig` |
+| Unbounded number of ALPN names | Security, Low | At most 64 names are kept, later ones count as unknown | `tests/security/negotiation_rules.zig` |
+
+Still open: an external PSK is used with the hash of the first configured cipher
+suite, because `Config` has no field for its hash.
+
 ## Handshake protocol fixes (2026-12-22)
 
 SEC-050, SEC-054 and SEC-055 were checked again and are still fixed; their
