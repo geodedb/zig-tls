@@ -1954,12 +1954,16 @@ pub const Context = struct {
             self.negotiated_alpn_owned = false;
         }
 
-        const server_list = self.config.alpn_protocols orelse return null;
-        if (server_list.len == 0) return null;
-
-        // If the client sent ALPN at all, they MUST get a match or we abort.
-        const client_list = client.alpn_list orelse return HandshakeError.AlpnNegotiationFailed;
-        if (client_list.len == 0) return HandshakeError.AlpnNegotiationFailed;
+        const server_list = self.config.alpn_protocols orelse &.{};
+        const client_list = client.alpn_list orelse &.{};
+        if (server_list.len == 0 or client_list.len == 0) {
+            // Only one side uses ALPN: fatal over QUIC (RFC 9001 §8.1). RFC 7301
+            // §3.2 lets a server go on without it.
+            if (self.config.transport_mode == .quic and server_list.len != client_list.len) {
+                return HandshakeError.AlpnNegotiationFailed;
+            }
+            return null;
+        }
 
         // QUAL-317: pure match step delegated to alpn_selection module.
         const matched = alpn_selection.selectServerAlpn(client_list, server_list) orelse
@@ -3851,6 +3855,9 @@ pub const Context = struct {
             }
             self.negotiated_alpn = alpn_copy;
             self.negotiated_alpn_owned = true;
+        } else if (self.config.alpn_protocols) |offered| {
+            // RFC 9001 §8.1: no_application_protocol if none is negotiated.
+            if (self.config.transport_mode == .quic and offered.len != 0) return HandshakeError.AlpnNegotiationFailed;
         }
 
         // RFC 8446 §4.2: the server may only confirm early data we offered, and
