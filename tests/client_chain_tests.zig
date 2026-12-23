@@ -33,8 +33,8 @@ const client_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
 /// The key exchange that the build supports.
 const group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
 
-/// Process-global trust store holding only the server's self-signed
-/// certificate: used by the client unless it configures trusted_ca_der.
+/// Process-global trust store holding one key, normally that of the server's
+/// self-signed certificate: used by a side that configures no anchors.
 const Global = struct {
     var anchor_spki: []const u8 = &[_]u8{};
     fn isTrusted(spki: []const u8) bool {
@@ -84,12 +84,14 @@ const Setup = struct {
     server_allocator: ?std.mem.Allocator = null,
     /// Gets the error that ended the handshake.
     failure: ?*?anyerror = null,
+    /// The certificate whose key the global trust store trusts.
+    global_anchor: []const u8 = server_cert,
 };
 
 /// Runs one handshake; true when both sides completed it and, with mTLS,
 /// the server holds the client's CertificateVerify.
 fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
-    var anchor = try x509.parseCert(alloc, server_cert);
+    var anchor = try x509.parseCert(alloc, setup.global_anchor);
     defer anchor.deinit(alloc);
     Global.anchor_spki = anchor.spki;
     x509.setTrustStore(.{ .isTrustedSpki = Global.isTrusted });
@@ -276,6 +278,38 @@ test "client chain: a server that knows only the root accepts a leaf sent with i
     try testing.expect(try handshake(testing.allocator, setup));
     setup.client_intermediates = null;
     try testing.expect(!try handshake(testing.allocator, setup));
+}
+
+test "intermediates: a peer with a trust store callback needs the root as well" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pki = try Pki.init(a, "ed25519.example.com");
+    const with_root: []const []const u8 = &.{ pki.intermediates[0], pki.intermediates[1], pki.root };
+    // The callback decides about the last certificate that was sent.
+    for ([_]struct { []const []const u8, bool }{ .{ &pki.intermediates, false }, .{ with_root, true } }) |case| {
+        const list, const accepted = case;
+        const by_client: Setup = .{
+            .mtls = false,
+            .server_cert = pki.leaf,
+            .server_key = pki.leaf_key,
+            .server_intermediates = list,
+            .global_anchor = pki.root,
+        };
+        try testing.expectEqual(accepted, try handshake(testing.allocator, by_client));
+        const by_server: Setup = .{
+            .client_server_anchors = &.{server_cert},
+            .client_cert = pki.leaf,
+            .client_key = pki.leaf_key,
+            .client_intermediates = list,
+            .global_anchor = pki.root,
+        };
+        try testing.expectEqual(accepted, try handshake(testing.allocator, by_server));
+        // With a list of anchors, both are fine.
+        var by_list = by_client;
+        by_list.client_server_anchors = &.{pki.root};
+        try testing.expect(try handshake(testing.allocator, by_list));
+    }
 }
 
 test "out of memory while checking a chain is reported as such" {
