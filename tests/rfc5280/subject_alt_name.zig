@@ -43,3 +43,33 @@ test "RFC 5280 §4.2.1.5: every policy mapping is kept" {
     defer cert.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 20), cert.policy_mappings.?.mappings.len);
 }
+
+/// Leaf named "h.test" in its CN under a CA; `san` as given.
+fn checkLeaf(a: std.mem.Allocator, common_name: []const u8, san: []const []const u8, host: []const u8) !void {
+    const ca = try b.cn(a, "CA");
+    return b.validate(&.{
+        try b.cert(a, .{ .subject = try b.cn(a, common_name), .issuer = ca, .key = 1, .signer = 2, .san = san }),
+        try b.cert(a, .{ .subject = ca, .issuer = ca, .key = 2, .signer = 2, .ca = true }),
+    }, host);
+}
+
+test "RFC 6125 §6.4: an IP address matches only iPAddress names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mismatch = error.NameMismatch;
+    try std.testing.expectError(mismatch, checkLeaf(a, "leaf", &.{try b.dns(a, "*.0.2.1")}, "192.0.2.1"));
+    try std.testing.expectError(mismatch, checkLeaf(a, "leaf", &.{try b.dns(a, "192.0.2.1")}, "192.0.2.1"));
+    try std.testing.expectError(mismatch, checkLeaf(a, "192.0.2.1", &.{}, "192.0.2.1"));
+    try std.testing.expectError(mismatch, checkLeaf(a, "leaf", &.{try b.dns(a, "2001:db8::1")}, "2001:db8::1"));
+    try checkLeaf(a, "leaf", &.{try b.ip(a, &.{ 192, 0, 2, 1 })}, "192.0.2.1");
+}
+
+test "RFC 6125 §6.4.4: the CN is ignored when the certificate has a SAN" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = try b.tlv(a, 0x86, &.{"spiffe://h.test/x"});
+    try std.testing.expectError(error.NameMismatch, checkLeaf(a, "h.test", &.{uri}, "h.test"));
+    try checkLeaf(a, "h.test", &.{}, "h.test");
+}

@@ -100,6 +100,8 @@ pub const Spec = struct {
     basic: ?[]const u8 = null,
     /// Encoded Extension entries, placed before all others.
     extra: []const []const u8 = &.{},
+    /// signatureAlgorithm inside the TBSCertificate, when not the outer one.
+    inner_alg: ?[]const u8 = null,
 };
 
 fn keyPair(seed: u8) !Ecdsa.KeyPair {
@@ -123,7 +125,7 @@ pub fn cert(a: std.mem.Allocator, spec: Spec) ![]u8 {
     const tbs = try tlv(a, 0x30, &.{
         "\xA0\x03\x02\x01\x02", // v3
         "\x02\x01\x01", // serialNumber
-        alg,
+        spec.inner_alg orelse alg,
         spec.issuer,
         try tlv(a, 0x30, &.{ try tlv(a, 0x17, &.{"200101000000Z"}), try tlv(a, 0x17, &.{"491231235959Z"}) }),
         spec.subject,
@@ -142,5 +144,9 @@ fn trustAll(_: []const u8) bool {
 /// Validate `chain` (leaf first) with every root key trusted, so only the path
 /// checks decide. The testing allocator catches leaks in the validator.
 pub fn validate(chain: []const []const u8, server_name: []const u8) !void {
-    return x509.validateChainEx(std.testing.allocator, chain, now, server_name, .secure, .server_auth, .{ .isTrustedSpki = trustAll });
+    return validateFor(chain, server_name, .server_auth);
+}
+
+pub fn validateFor(chain: []const []const u8, server_name: []const u8, purpose: x509.EkuPurpose) !void {
+    return x509.validateChainEx(std.testing.allocator, chain, now, server_name, .secure, purpose, .{ .isTrustedSpki = trustAll });
 }
