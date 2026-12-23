@@ -452,7 +452,12 @@ fn validateWithAnchors(
 /// Behavior matrix:
 ///   - `ocsp_bytes == null` + `require_ocsp == true`  → MissingOcspResponse
 ///   - `ocsp_bytes == null` + `require_ocsp == false` → ok (no-op)
-///   - Validation failure (for non-null bytes)        → OcspValidationFailed
+///   - Only a SHA-1 CertID, staple optional           → ok, as if absent
+///   - Any other failure (for non-null bytes)         → OcspValidationFailed
+///
+/// A staple is optional without `require_ocsp`, unless the certificate itself
+/// demands one (must-staple). Accepting the SHA-1 case gives an attacker
+/// nothing: leaving the staple out has the same effect.
 ///
 /// RFC 6960 + RFC 8446 §4.4.2.1: OCSP stapling validation.
 pub fn validateOcspStaple(
@@ -482,7 +487,10 @@ pub fn validateOcspStaple(
         chain[0],
         issuer_info,
         now_unix,
-    ) catch return HandshakeError.OcspValidationFailed;
+    ) catch |err| {
+        if (err == error.Sha1CertId and !require_ocsp and !ocsp.mustStaple(leaf_parsed)) return;
+        return HandshakeError.OcspValidationFailed;
+    };
 }
 
 /// Check a validated leaf against Config.crls_der (RFC 5280 §6.3). Null means
@@ -540,7 +548,7 @@ pub const SctCheck = struct {
     leaf_der: []const u8,
     /// SCT list of the TLS extension, without the outer length.
     tls_list: ?[]const u8,
-    /// Stapled OCSP response, already validated.
+    /// Stapled OCSP response that passed `validateOcspStaple`.
     ocsp_response: ?[]const u8,
     trusted_logs: []const sct.LogKey,
     require_scts: bool,

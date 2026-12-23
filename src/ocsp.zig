@@ -8,7 +8,8 @@
 //! subset of RFC 6960 required for TLS 1.3 server authentication:
 //! - Parses OCSPResponse and BasicOCSPResponse structures (ASN.1 DER)
 //! - Validates response status (successful) and SingleResponse certStatus
-//! - Matches CertID against the leaf certificate (issuer name/key hash, serial)
+//! - Matches CertID against the leaf certificate (issuer name/key hash, serial).
+//!   A SHA-1 CertID is not checked and gives `Sha1CertId`
 //! - Enforces freshness via producedAt / thisUpdate / nextUpdate; a response
 //!   without nextUpdate expires 24 hours after thisUpdate
 //! - Verifies BasicOCSPResponse signature with issuer or delegated responder
@@ -73,6 +74,10 @@ pub const OcspError = error{
     ResponderSignatureInvalid,
     /// The crypto backend could not compute a CertID hash.
     DigestFailed,
+    /// The response is fine, but identifies the certificate only by a SHA-1
+    /// CertID, which this module does not check. It says nothing about the
+    /// certificate: treat it as if there were no response.
+    Sha1CertId,
 };
 
 pub const HashAlg = enum { sha1, sha256, sha384, sha512 };
@@ -205,8 +210,21 @@ pub fn validateStapledResponse(
 
     const decoded = try decodeResponseBytes(response);
     const parsed = try parseResponseData(decoded.response_data_der, now_unix);
-    try matchSingleResponse(parsed.responses_seq, leaf, issuer, now_unix);
+    matchSingleResponse(parsed.responses_seq, leaf, issuer, now_unix) catch |err| {
+        // A caller may let `Sha1CertId` pass, so nothing else may be wrong.
+        if (err == OcspError.Sha1CertId) try verifySignerChain(allocator, decoded, issuer, now_unix);
+        return err;
+    };
     try verifySignerChain(allocator, decoded, issuer, now_unix);
+}
+
+/// Whether the certificate demands a staple (RFC 7633, "must-staple").
+///
+/// Looks for the TLS feature extension without reading its contents, so any
+/// feature counts. That errs on the strict side.
+pub fn mustStaple(leaf: *const x509.Certificate) bool {
+    const id_pe_tlsfeature = [_]u8{ 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
+    return std.mem.indexOf(u8, leaf.tbs, &id_pe_tlsfeature) != null;
 }
 
 /// The SCT list (RFC 6962 §3.3) that `response` carries for `leaf`, without
@@ -404,13 +422,10 @@ fn parseResponseData(response_data_der: []const u8, now_unix: i64) OcspError!Par
 /// match them to the leaf certificate via CertID (issuerNameHash,
 /// issuerKeyHash, serialNumber), and enforce status / thisUpdate / nextUpdate.
 ///
-/// CRITICAL (CWE-328): `computeDigest` returns
-/// `error.UnsupportedHashAlgorithm` when the CertID hashAlgorithm is SHA-1
-/// (or any other rejected hash). We intentionally *skip* that SingleResponse
-/// with `continue` rather than aborting; other CertIDs in the responses
-/// SEQUENCE may still match with an approved hash (SHA-256/384/512). This
-/// behaviour is preserved verbatim from the pre-refactor body (formerly at
-/// L301-303 / L307-309 of the inlined function).
+/// CRITICAL (CWE-328): a CertID hashed with SHA-1 never makes the leaf good,
+/// because its issuer hashes are not checked. Such an entry is still read, and
+/// a bad status or time in it is an error like in any other. If it is all there
+/// is for the leaf, the result is `Sha1CertId`.
 fn matchSingleResponse(
     responses_seq: []const u8,
     leaf: *const x509.Certificate,
@@ -424,6 +439,7 @@ fn matchSingleResponse(
     // A response may cover several certificates, and list one of them twice.
     // Every entry is read: "revoked" anywhere wins, else the freshest counts.
     var expires_at: ?i64 = null;
+    var sha1_expires_at: ?i64 = null;
     var other_serial = false;
 
     while (responses_iter.off < responses_seq.len) {
@@ -449,21 +465,11 @@ fn matchSingleResponse(
         const serial_tlv = cert_id_dec.readTLV() catch return OcspError.MalformedResponse;
         if (asn1.tagClass(serial_tlv.tag) != .universal or asn1.tagNumber(serial_tlv.tag) != 2) return OcspError.MalformedResponse;
 
-        var name_digest_buf: [64]u8 = undefined;
-        const expected_name_hash = computeDigest(hash_alg, leaf.issuer_der, &name_digest_buf) catch |err| switch (err) {
-            // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
-            error.Sha1NotSupported => continue,
+        const hashes_match = certIdHashesMatch(hash_alg, leaf.issuer_der, issuer_spk, issuer_name_hash, issuer_key_hash) catch |err| switch (err) {
+            error.Sha1NotSupported => null,
             error.DigestFailed => return OcspError.DigestFailed,
         };
-        if (!compareSlices(expected_name_hash, issuer_name_hash)) continue;
-
-        var key_digest_buf: [64]u8 = undefined;
-        const expected_key_hash = computeDigest(hash_alg, issuer_spk, &key_digest_buf) catch |err| switch (err) {
-            // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
-            error.Sha1NotSupported => continue,
-            error.DigestFailed => return OcspError.DigestFailed,
-        };
-        if (!compareSlices(expected_key_hash, issuer_key_hash)) continue;
+        if (hashes_match == false) continue;
 
         if (!compareSlices(normalizeInteger(leaf.serial_number), normalizeInteger(serial_tlv.val))) {
             other_serial = true;
@@ -475,11 +481,27 @@ fn matchSingleResponse(
             nu + max_stale
         else
             times.this_update + max_age_without_next_update;
-        expires_at = @max(expires_at orelse entry_expires_at, entry_expires_at);
+        const latest = if (hashes_match == null) &sha1_expires_at else &expires_at;
+        latest.* = @max(latest.* orelse entry_expires_at, entry_expires_at);
     }
 
-    const limit = expires_at orelse return if (other_serial) OcspError.SerialMismatch else OcspError.MissingSingleResponse;
+    const limit = expires_at orelse sha1_expires_at orelse
+        return if (other_serial) OcspError.SerialMismatch else OcspError.MissingSingleResponse;
     if (now_unix > limit) return OcspError.StaleResponse;
+    if (expires_at == null) return OcspError.Sha1CertId;
+}
+
+/// Whether a CertID's issuerNameHash and issuerKeyHash are those of the issuer.
+fn certIdHashesMatch(
+    alg: HashAlg,
+    issuer_name: []const u8,
+    issuer_key: []const u8,
+    name_hash: []const u8,
+    key_hash: []const u8,
+) ComputeDigestError!bool {
+    var buf: [64]u8 = undefined;
+    if (!compareSlices(try computeDigest(alg, issuer_name, &buf), name_hash)) return false;
+    return compareSlices(try computeDigest(alg, issuer_key, &buf), key_hash);
 }
 
 /// QUAL-340 helper: parse the status / thisUpdate / optional nextUpdate tail
