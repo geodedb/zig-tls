@@ -157,7 +157,7 @@ OCSP responses for:
 | ECDSA P-384 / SHA-384 | [x] | [x] | Certificate signatures also with SHA-256/512. |
 | RSA-PSS (rsae) SHA-256 | [x] | [x] | Certificate signatures also with SHA-384/512, and with a salt shorter than the digest except in the FIPS build. |
 | RSA PKCS#1 v1.5 SHA-256/384/512 | [x] (NEWGAP-01) | [ ] by design | Cert sigs only; RFC 8446 §4.2.3 bans PKCS#1 v1.5 for the CertificateVerify handshake message, which is still rejected. |
-| ML-DSA-44/65/87 | FIPS build only | FIPS build only | See [FIPS.md](FIPS.md). |
+| ML-DSA-44/65/87 | FIPS build only | [ ] | The handshake does not negotiate ML-DSA. See [FIPS.md](FIPS.md). |
 | ECDSA P-521 / SHA-512 | [ ] out-of-scope | [ ] out-of-scope | NEWGAP-02: no constant-time P-521 primitive in the Zig 0.16 stdlib (`std.crypto` ships P-256/P-384 only). The enum value exists to parse legacy advertisements; it is not advertised by default (`Config.supported_signature_schemes` defaults to `[ed25519]`) and is rejected fail-closed (`error.UnsupportedSignatureScheme` in `sig.zig`; `verifyCertSig` returns `false`). |
 
 ## Out of scope: RFC 9001 §5.4 and §5.5

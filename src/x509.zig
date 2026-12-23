@@ -2187,13 +2187,8 @@ pub fn verifyCertSig(issuer_spki_der: []const u8, tbs: []const u8, algo_oid: []c
     // FIPS: under -Dfips=true the classical certificate-CHAIN signature
     // verification (ECDSA / RSA-PKCS#1 / RSA-PSS / Ed25519) MUST route through
     // the OpenSSL FIPS provider via the crypto_backend seam, NOT bare
-    // std.crypto. The ML-DSA arm below is also seam-routed. The seam's
-    // Sig.verify pins one digest per policy.SigAlg (P-256↔SHA-256,
-    // P-384↔SHA-384, P-521↔SHA-512, RSA-PSS↔SHA-256, RSA-PKCS#1↔SHA-256),
-    // so the standard Web-PKI (curve/hash) pairings route through the
-    // provider here; the residual non-canonical (curve,hash) combinations
-    // the foundation contract does not parameterize fall through to the
-    // annotated std arms below (see the `// fips-exempt` notes there).
+    // std.crypto. fipsVerifyCertSig covers every supported algorithm,
+    // including ML-DSA and the unusual (curve, hash) pairs.
     if (comptime fips_cb.fips_enabled) {
         if (fipsVerifyCertSig(issuer_spki_der, tbs, algo_oid, sig_der, alloc)) |routed| {
             return routed;

@@ -99,6 +99,13 @@
 
 ---
 
+## Own certificates that cannot sign (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-130 | With an ML-DSA certificate of its own, an endpoint chose the first shared signature scheme and failed when signing | Bug, Medium | No scheme for a key the build cannot sign with: a client sends an empty Certificate (RFC 8446 §4.4.2.3), a server fails with `NoSignatureScheme` | `tests/security/signature_choice.zig` |
+| SEC-131 | The same with P-384 and RSA certificates in the standard build | Bug, Medium | As SEC-130. `Context.init` accepts such a certificate, because a client may never be asked for it and a server can still resume | `tests/security/signature_choice.zig` |
+
 ## Second handshake review (2026-12-23)
 
 | ID | Finding | Category | Resolution | Tests |
