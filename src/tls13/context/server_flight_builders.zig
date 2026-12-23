@@ -43,6 +43,7 @@ const ks = @import("quic_tls");
 const sig = @import("sig");
 const types = @import("../types.zig");
 const finished_mod = @import("../finished.zig");
+const cert_handlers = @import("cert_handlers.zig");
 
 const HandshakeError = types.HandshakeError;
 const Secret = ks.Secret;
@@ -128,9 +129,8 @@ pub fn buildEncryptedExtensionsMsg(
 
 /// RFC 8446 §4.4.2: build server Certificate body (no handshake header).
 ///
-/// `cert_der` is the DER-encoded leaf certificate (single-entry chain on this
-/// code path; server-side does not currently emit intermediates nor stapled
-/// OCSP/SCT --- matches prior inline behavior verbatim).
+/// `cert_der` is the DER-encoded leaf certificate and `intermediates` what
+/// follows it. The server does not staple OCSP responses or SCTs.
 ///
 /// `psk_selected` is the nullability switch:
 /// - `psk_selected == true`  ⇒ returns `null` (PSK auth skips Cert/CV).
@@ -141,14 +141,14 @@ pub fn buildEncryptedExtensionsMsg(
 pub fn buildCertificateMsg(
     alloc: std.mem.Allocator,
     cert_der: ?[]const u8,
+    intermediates: []const []const u8,
     psk_selected: bool,
 ) !?[]u8 {
     // RFC 8446 §2.2: with a PSK selected the server sends no certificate
     // messages, even if a certificate is configured.
     if (psk_selected) return null;
     const leaf = cert_der orelse return HandshakeError.MissingCertificate;
-    const cert_entries = [_]tls13_full.CertificateEntryData{.{ .cert = leaf }};
-    return try tls13_full.buildCertificate(alloc, &[_]u8{}, &cert_entries);
+    return try cert_handlers.buildOwnCertificate(alloc, &.{}, leaf, intermediates);
 }
 
 /// RFC 8446 §4.4.3: build CertificateVerify body (no handshake header).
@@ -328,24 +328,24 @@ test "server_flight_builders: buildEncryptedExtensionsMsg QUIC transport params 
 
 test "server_flight_builders: buildCertificateMsg PSK path returns null" {
     const alloc = testing.allocator;
-    const result = try buildCertificateMsg(alloc, null, true);
+    const result = try buildCertificateMsg(alloc, null, &.{}, true);
     try testing.expectEqual(@as(?[]u8, null), result);
     // Also when a certificate is configured.
-    try testing.expectEqual(@as(?[]u8, null), try buildCertificateMsg(alloc, &.{0xDE}, true));
+    try testing.expectEqual(@as(?[]u8, null), try buildCertificateMsg(alloc, &.{0xDE}, &.{}, true));
 }
 
 test "server_flight_builders: buildCertificateMsg non-PSK without cert errors" {
     const alloc = testing.allocator;
     try testing.expectError(
         HandshakeError.MissingCertificate,
-        buildCertificateMsg(alloc, null, false),
+        buildCertificateMsg(alloc, null, &.{}, false),
     );
 }
 
 test "server_flight_builders: buildCertificateMsg emits empty context + single leaf" {
     const alloc = testing.allocator;
     const fake_cert = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
-    const body = try buildCertificateMsg(alloc, fake_cert[0..], false);
+    const body = try buildCertificateMsg(alloc, fake_cert[0..], &.{}, false);
     defer if (body) |b| alloc.free(b);
 
     try testing.expect(body != null);

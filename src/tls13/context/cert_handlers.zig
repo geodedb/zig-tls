@@ -46,6 +46,38 @@ const HandshakeError = types.HandshakeError;
 
 pub const Role = enum { client, server };
 
+/// Whether this side can send `leaf` and `intermediates` in one Certificate
+/// message: no entry is empty, and with the longest request context the body
+/// fits into the 24-bit length of a handshake message.
+pub fn canSendChain(leaf: []const u8, intermediates: []const []const u8) bool {
+    const max_context_and_list_length = 1 + 255 + 3;
+    // Of each entry: certificate length (3) and extensions length (2).
+    var room: usize = std.math.maxInt(u24) - max_context_and_list_length;
+    if (leaf.len + 5 > room) return false;
+    room -= leaf.len + 5;
+    for (intermediates) |der| {
+        if (der.len == 0 or der.len + 5 > room) return false;
+        room -= der.len + 5;
+    }
+    return true;
+}
+
+/// RFC 8446 §4.4.2: the body of the Certificate message this side sends, `leaf`
+/// first and then `intermediates` in the order given, without extensions. The
+/// caller owns the result.
+pub fn buildOwnCertificate(
+    alloc: std.mem.Allocator,
+    request_context: []const u8,
+    leaf: []const u8,
+    intermediates: []const []const u8,
+) ![]u8 {
+    const entries = try alloc.alloc(tls13_full.CertificateEntryData, 1 + intermediates.len);
+    defer alloc.free(entries);
+    entries[0] = .{ .cert = leaf };
+    for (entries[1..], intermediates) |*entry, der| entry.* = .{ .cert = der };
+    return tls13_full.buildCertificate(alloc, request_context, entries);
+}
+
 pub const OwnKey = union(enum) {
     /// The one scheme this build signs with for the key.
     scheme: tls13_full.SignatureScheme,

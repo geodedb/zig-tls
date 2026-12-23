@@ -52,6 +52,7 @@ TLS 1.3 configuration parameters.
 | `server_name` | `?[]const u8` | Client: hostname or IP address the server certificate must match. A hostname is also sent as SNI. Without it a server certificate is refused with `MissingServerName` |
 | `trusted_ca_der` | `?[]const []const u8` | Trust anchors for this connection, instead of the global [trust store](#trust-store) |
 | `server_cert_der` | `?[]const u8` | DER certificate (server) |
+| `server_intermediates_der` | `?[]const []const u8` | Server: DER intermediates to send after `server_cert_der`; see [Intermediate certificates](#intermediate-certificates) |
 | `server_key_der` | `?[]const u8` | PKCS#8 DER private key (server); see [Signing keys](#signing-keys) |
 | `allow_insecure` | `x509.InsecureValidation` | Default `.secure`. `.testing_only_i_know_what_i_am_doing` skips certificate validation and needs a `-Dtls-insecure-testing=true` build |
 | `enable_early_data` | `bool` | Allow 0-RTT, on both sides; see [0-RTT](#0-rtt) |
@@ -74,6 +75,7 @@ TLS 1.3 configuration parameters.
 | `request_client_cert` | `bool` | Server: request client cert (mTLS); a client may decline |
 | `require_client_cert` | `bool` | Server: refuse a client that declines |
 | `client_cert_der` | `?[]const u8` | Client: DER cert for mTLS |
+| `client_intermediates_der` | `?[]const []const u8` | Client: DER intermediates to send after `client_cert_der` |
 | `client_key_der` | `?[]const u8` | Client: PKCS#8 private key for mTLS |
 | `client_auth_ca_certs` | `?[]const []const u8` | Server: names of accepted CAs, a hint for the client. Trust is set with `trusted_ca_der` |
 | `post_handshake_auth` | `bool` | Incomplete, leave it `false`; see [mTLS](#mutual-tls-mtls) |
@@ -180,6 +182,28 @@ its policy.
 - Client-role contexts ignore `request_client_cert` /
   `client_auth_ca_certs`.
 
+#### Intermediate certificates
+
+A peer that knows only the root needs the certificates between the root and
+yours. Set them in `server_intermediates_der` or `client_intermediates_der`, the
+issuer of your certificate first and the one below the root last. The root may
+be left out. The default, `null`, sends only your certificate.
+
+```zig
+const cfg = ztls.Config{
+    .role = .Server,
+    .server_cert_der = cert_der,
+    .server_intermediates_der = &.{ issuing_ca_der, policy_ca_der },
+    .server_key_der = key_der,
+    // ...
+};
+```
+
+`Context.init` checks only that no entry is empty and that all of them fit into
+one Certificate message (2^24 - 1 bytes). Order, signatures and expiry are the
+peer's to check. Peers limit the size of the list too; this library verifies
+chains of up to 10 certificates, root included.
+
 ### Callbacks
 
 Transport integration hooks. All are optional.
@@ -203,7 +227,7 @@ const callbacks = ztls.Callbacks{
 | `on_ticket_info` | Server: describe that ticket (`tls13.TicketInfo`). Needed for 0-RTT only |
 | `on_session_ticket` | Client: a NewSessionTicket arrived |
 | `on_alert` | The peer sent an alert |
-| `fetch_certificate_chain` | Not implemented: the library never calls it. Set `Config.server_cert_der` |
+| `fetch_certificate_chain` | Not implemented: the library never calls it. Set `Config.server_cert_der` and `Config.server_intermediates_der` |
 
 `on_ticket_info` stays optional in later versions: a server that does not set it
 keeps 1-RTT resumption, and only 0-RTT is refused.
@@ -790,6 +814,7 @@ keep compiling.
 
 | Error | Returned by |
 |-------|-------------|
+| `InvalidIntermediates` | `Context.init`: `server_intermediates_der` or `client_intermediates_der` has an empty entry, or is too long for one Certificate message |
 | `ClientCertificateNotRequested` | `Context.init`: `require_client_cert` without `request_client_cert` |
 | `MismatchedCertificateAndKey` | `startClientHandshake`: only one of `client_cert_der` / `client_key_der` |
 
