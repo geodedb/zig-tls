@@ -9,7 +9,10 @@
 #   ocsp_dg_leaf.der           - Ed25519 server leaf (DNS:ocsp-dg.example.com)
 #   ocsp_dg_leaf_key.der       - its PKCS#8 key
 #   ocsp_dg_direct.der         - signed by the CA
+#   ocsp_dg_direct_cert.der    - signed by the CA, CA certificate included
 #   ocsp_dg_imposter.der       - signed by the imposter CA
+#   ocsp_dg_imposter_cert.der  - signed by the imposter CA, its certificate
+#                                included
 #   ocsp_dg_ok.der             - responder issued by the CA, with OCSPSigning
 #   ocsp_dg_no_eku.der         - responder issued by the CA, serverAuth only
 #   ocsp_dg_foreign.der        - responder issued by the imposter CA
@@ -66,6 +69,9 @@ respond() { # <signer> <out.der> [option]
 }
 respond ca ocsp_dg_direct.der -resp_no_certs
 respond imposter_ca ocsp_dg_imposter.der -resp_no_certs
+# By default openssl includes the signer's certificate.
+respond ca ocsp_dg_direct_cert.der
+respond imposter_ca ocsp_dg_imposter_cert.der
 for name in ok no_eku foreign expired; do respond "$name" "ocsp_dg_$name.der"; done
 
 openssl x509 -in "$WORK/leaf.pem" -outform DER -out ocsp_dg_leaf.der
