@@ -160,3 +160,140 @@ test "early data: a client sends the real age of its ticket" {
     const at = std.mem.indexOf(u8, hello, fixtures.ticket).? + fixtures.ticket.len;
     try testing.expectEqual(@as(u32, 0x1224), std.mem.readInt(u32, hello[at..][0..4], .big));
 }
+
+// ---------------------------------------------------------------------------
+// Telling the client (EncryptedExtensions) and ending 0-RTT over TLS records
+// (RFC 8446 §4.2.10, §4.5; RFC 9001 §8.3)
+// ---------------------------------------------------------------------------
+
+const end_of_early_data = [_]u8{ 5, 0, 0, 0 };
+
+fn earlyClientConfig(mode: tls13.TransportMode) tls13.Config {
+    var config = fixtures.clientConfig();
+    config.transport_mode = mode;
+    config.enable_early_data = true;
+    config.resumption_psk = &fixtures.psk;
+    config.resumption_ticket = fixtures.ticket;
+    return config;
+}
+
+fn earlyServerConfig(mode: tls13.TransportMode, store: *fixtures.ReplayStore) tls13.Config {
+    var config = fixtures.earlyDataServerConfig(store);
+    config.transport_mode = mode;
+    return config;
+}
+
+test "early data: the server confirms it in EncryptedExtensions" {
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var store = fixtures.ReplayStore{};
+        var server = try Context.init(earlyServerConfig(mode, &store), fixtures.early_data_callbacks);
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        try server.processCrypto(.Initial, try client.clientHello(early_hello));
+        try testing.expect(server.secrets.slot(.Initial, .recv).valid);
+        try testing.expect(try hostile.offersEarlyData(try poll(arena, &server, .Handshake)));
+    }
+}
+
+/// A client that offered early data (or not) receives an EncryptedExtensions
+/// with the early_data extension `body`.
+fn clientAfterConfirmation(offered: bool, psk_selected: bool, body: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var config = earlyClientConfig(.quic);
+    config.enable_early_data = offered;
+    var client = try Context.init(config, .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try server.serverHello(try poll(arena, &client, .Initial), if (psk_selected) &fixtures.psk else null));
+    const extensions = try std.mem.concat(arena, u8, &.{ &.{ 0, 0x39, 0, 0, 0, 0x2a, 0, @intCast(body.len) }, body });
+    try server.flight.send(.encrypted_extensions, try std.mem.concat(arena, u8, &.{ &.{ 0, @intCast(extensions.len) }, extensions }));
+    return client.processCrypto(.Handshake, try server.flight.take());
+}
+
+test "early data: a client refuses a confirmation it cannot have earned" {
+    try testing.expectError(error.ForbiddenExtension, clientAfterConfirmation(false, true, &.{}));
+    try testing.expectError(error.ForbiddenExtension, clientAfterConfirmation(true, false, &.{}));
+    try testing.expectError(error.MalformedExtensions, clientAfterConfirmation(true, true, &.{0}));
+    try clientAfterConfirmation(true, true, &.{});
+}
+
+test "early data: over TLS records the client ends it with EndOfEarlyData" {
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var store = fixtures.ReplayStore{};
+        var server = try Context.init(earlyServerConfig(mode, &store), fixtures.early_data_callbacks);
+        defer server.deinit();
+        var client = try Context.init(earlyClientConfig(mode), .{});
+        defer client.deinit();
+        try client.startClientHandshake();
+        try server.processCrypto(.Initial, try poll(arena, &client, .Initial));
+        try client.processCrypto(.Initial, try poll(arena, &server, .Initial));
+        try client.processCrypto(.Handshake, try poll(arena, &server, .Handshake));
+        const ending = try poll(arena, &client, .Initial);
+        try testing.expectEqualSlices(u8, if (mode == .tls) &end_of_early_data else &.{}, ending);
+        // One byte at a time: it may be split across records.
+        for (ending) |byte| try server.processCrypto(.Initial, &.{byte});
+        try server.processCrypto(.Handshake, try poll(arena, &client, .Handshake));
+        try testing.expect(server.handshakeComplete());
+        // Its key is of no more use over records; QUIC decides for itself.
+        try testing.expectEqual(mode == .quic, server.secrets.slot(.Initial, .recv).valid);
+    }
+}
+
+/// A server that accepted early data over TLS records, and its scripted client.
+const Accepted = struct {
+    arena_state: std.heap.ArenaAllocator,
+    store: fixtures.ReplayStore = .{},
+    server: Context = undefined,
+    client: hostile.Client = undefined,
+
+    fn start(self: *Accepted) !void {
+        const arena = self.arena_state.allocator();
+        self.server = try Context.init(earlyServerConfig(.tls, &self.store), fixtures.early_data_callbacks);
+        errdefer self.server.deinit();
+        self.client = try hostile.Client.init(arena);
+        errdefer self.client.deinit();
+        self.client.psk = &fixtures.psk;
+        try self.server.processCrypto(.Initial, try self.client.clientHello(early_hello));
+        try self.client.absorbServerFlight(try poll(arena, &self.server, .Initial), try poll(arena, &self.server, .Handshake));
+    }
+    fn deinit(self: *Accepted) void {
+        self.client.deinit();
+        self.server.deinit();
+        self.arena_state.deinit();
+    }
+};
+
+test "early data: the server insists on EndOfEarlyData, once and alone" {
+    const Case = enum { finished_without_it, other_message, bytes_after, twice };
+    for (std.enums.values(Case)) |case| {
+        var peer: Accepted = .{ .arena_state = .init(testing.allocator) };
+        try peer.start();
+        defer peer.deinit();
+        const server = &peer.server;
+        const result = switch (case) {
+            .finished_without_it => blk: {
+                try peer.client.flight.finished();
+                break :blk server.processCrypto(.Handshake, try peer.client.flight.take());
+            },
+            .other_message => server.processCrypto(.Initial, &.{ 5, 0, 1 }),
+            .bytes_after => server.processCrypto(.Initial, &(end_of_early_data ++ [_]u8{5})),
+            .twice => blk: {
+                try server.processCrypto(.Initial, &end_of_early_data);
+                break :blk server.processCrypto(.Initial, &end_of_early_data);
+            },
+        };
+        try testing.expectError(error.UnexpectedMessage, result);
+        try testing.expect(!server.handshakeComplete());
+        try testing.expect(!server.secrets.slot(.Handshake, .recv).valid);
+    }
+}
