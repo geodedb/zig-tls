@@ -1329,10 +1329,10 @@ pub const Context = struct {
     /// `allocator` must be `Config.allocator`: the buffer that holds the payload
     /// is handed over without a copy.
     ///
-    /// After `sendCloseNotify`, `sendFatalAlert` or an error of `processCrypto`
-    /// the payload ends with a 2-byte alert. In `.tls` mode send that as an
-    /// alert record. In `.quic` mode do not send it: QUIC carries no alerts in
-    /// CRYPTO frames, see `sendFatalAlert`.
+    /// In `.tls` mode, after `sendCloseNotify`, `sendFatalAlert` or an error of
+    /// `processCrypto`, the last 2 bytes queued at one level are an alert: send
+    /// them as an alert record. In `.quic` mode there are none, because QUIC
+    /// carries no alerts in CRYPTO frames; see `sentAlert`.
     pub fn pollCrypto(self: *Context, allocator: std.mem.Allocator, level: EncryptionLevel) ![]u8 {
         var stream = self.streams.buffer(level);
         if (stream.outbound.items.len == 0) return ApiError.NothingToRead;
