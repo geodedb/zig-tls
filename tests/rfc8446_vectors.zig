@@ -48,7 +48,7 @@ fn expectEqualHex(comptime hex: []const u8, actual: []const u8) !void {
 test "RFC 8448 §3: Early Secret (HKDF-Extract with zero PSK)" {
     // Early Secret = HKDF-Extract(salt=zeros(32), IKM=zeros(32))
     const zero32 = [_]u8{0} ** 32;
-    const early_secret = key_schedule.HkdfSha256.extract(&zero32, &zero32);
+    const early_secret = key_schedule.extract(&zero32, &zero32);
 
     try expectEqualHex(
         "33ad0a1c607ec03b09e6cd9893680ce2" ++
@@ -84,7 +84,7 @@ test "RFC 8448 §3: Handshake Secret" {
         "8bd4054fb55b9d63fdfbacf9f04b9f0d" ++
             "35e6d63f537563efd46272900f89492d",
     );
-    const handshake_secret = key_schedule.HkdfSha256.extract(&derived, &dhe);
+    const handshake_secret = key_schedule.extract(&derived, &dhe);
 
     try expectEqualHex(
         "1dc826e93606aa6fdc0aadc12f741b01" ++
@@ -154,7 +154,7 @@ test "RFC 8448 §3: Master Secret" {
             "3190a65b3ee2e4f12dd7a0bb7ce254b4",
     );
     const zero32 = [_]u8{0} ** 32;
-    const master_secret = key_schedule.HkdfSha256.extract(&derived, &zero32);
+    const master_secret = key_schedule.extract(&derived, &zero32);
 
     try expectEqualHex(
         "18df06843d13a08bf2a449844c5f8a47" ++
@@ -250,7 +250,7 @@ test "RFC 8448 §3: Resumption Master Secret" {
 
 test "RFC 9001 §A.1: QUIC Initial Secret Derivation" {
     const dcid = hexLiteral("8394c8f03e515708");
-    const initial_secret = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
+    const initial_secret = key_schedule.extract(&key_schedule.initial_salt_v1, &dcid);
 
     try expectEqualHex(
         "7db5df06e7a69e432496adedb0085192" ++

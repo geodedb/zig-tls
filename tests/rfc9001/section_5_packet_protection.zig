@@ -1,261 +1,64 @@
-//! RFC 9001 §5: Packet Protection Tests
-//!
-//! Tests for QUIC packet protection using TLS traffic secrets.
-//!
-//! ## RFC 9001 §5: Packet Protection
-//!
-//! QUIC packet protection uses AEAD functions negotiated by TLS, but the
-//! packet protection keys are derived from QUIC packet protection secrets
-//! rather than TLS traffic secrets directly.
-//!
-//! The process:
-//! 1. Derive packet protection secret from TLS traffic secret
-//! 2. Expand secret into packet protection key and IV
-//! 3. Derive header protection key from packet protection secret
-//! 4. Protect packet payload with AEAD
-//! 5. Apply header protection to packet header
-//!
-//! ## RFC 9001 §5.1: Packet Protection Keys
-//!
-//! Packet protection keys are derived from TLS traffic secrets:
-//!
-//! ```
-//! packet_protection_key = HKDF-Expand-Label(Secret, "quic key", "", key_length)
-//! packet_protection_iv  = HKDF-Expand-Label(Secret, "quic iv", "", iv_length)
-//! ```
-//!
-//! ## Test Coverage
-//!
-//! - §5.1: Packet protection key derivation
-//! - §5.2: Initial secret usage
-//! - §5.4: Header protection key derivation
+//! RFC 9001 §5: Packet Protection. Known answers for the keys of a short
+//! header packet (Appendix A.5) and of a QUIC v2 Initial packet (RFC 9369
+//! Appendix A). Those for QUIC v1 Initial packets: appendix_a_initial_secrets.zig.
 
 const std = @import("std");
 const testing = std.testing;
 const key_schedule = @import("quic_tls");
+const record = @import("record");
+const fips = @import("tls13").fips_enabled;
+const hexToBytes = @import("test_utils").hexToBytes;
 
-// Helper to convert hex string to bytes
-// QUAL-205: hexToBytes moved to tests/test_utils.zig.
-const test_utils = @import("test_utils");
-const hexToBytes = test_utils.hexToBytes;
-
-// Helper to compare hex string with bytes
-fn expectEqualHex(comptime hex: []const u8, actual: []const u8) !void {
-    var expected: [hex.len / 2]u8 = undefined;
-    hexToBytes(hex, &expected);
-    try testing.expectEqualSlices(u8, &expected, actual);
+fn fromHex(comptime hex: []const u8) [hex.len / 2]u8 {
+    @setEvalBranchQuota(10_000);
+    var out: [hex.len / 2]u8 = undefined;
+    hexToBytes(hex, &out);
+    return out;
 }
 
-// RFC 9001 §5.1: Packet Protection Key Derivation
-//
-// Tests derivation of packet protection keys from traffic secrets.
-//
-// ```
-// packet_protection_key = HKDF-Expand-Label(Secret, "quic key", "", key_length)
-// ```
-test "RFC 9001 §5.1: Packet protection key derivation" {
-    // Client application traffic secret
-    const traffic_secret_hex =
-        "9ac312a7f877468ebe69422748ad00a1" ++
-        "5443f18203a07d6060f688f30f21632b";
-    var traffic_secret: [32]u8 = undefined;
-    hexToBytes(traffic_secret_hex, &traffic_secret);
+/// Appendix A.5: the traffic secret, and the key and IV derived from it.
+const secret = fromHex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
+const key = fromHex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8");
+const iv = fromHex("e0459b3474bdd0e44a41c144");
 
-    // Derive packet protection key (16 bytes for AES-128-GCM)
-    var packet_key: [16]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic key", "", &packet_key);
-
-    // Should produce 16-byte key
-    try testing.expectEqual(@as(usize, 16), packet_key.len);
-
-    // Should be deterministic
-    var packet_key2: [16]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic key", "", &packet_key2);
-    try testing.expectEqualSlices(u8, &packet_key, &packet_key2);
+fn expectLabel(comptime label: []const u8, expected: []const u8) !void {
+    var out: [32]u8 = undefined;
+    try key_schedule.expandLabel(&secret, label, "", out[0..expected.len]);
+    try testing.expectEqualSlices(u8, expected, out[0..expected.len]);
 }
 
-// RFC 9001 §5.1: Packet Protection IV Derivation
-//
-// Tests derivation of packet protection IV from traffic secrets.
-//
-// ```
-// packet_protection_iv = HKDF-Expand-Label(Secret, "quic iv", "", iv_length)
-// ```
-test "RFC 9001 §5.1: Packet protection IV derivation" {
-    const traffic_secret_hex =
-        "9ac312a7f877468ebe69422748ad00a1" ++
-        "5443f18203a07d6060f688f30f21632b";
-    var traffic_secret: [32]u8 = undefined;
-    hexToBytes(traffic_secret_hex, &traffic_secret);
-
-    // Derive packet protection IV (12 bytes for AES-GCM)
-    var packet_iv: [12]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic iv", "", &packet_iv);
-
-    // Should produce 12-byte IV
-    try testing.expectEqual(@as(usize, 12), packet_iv.len);
+test "RFC 9001 §A.5: key, IV and header protection key" {
+    try expectLabel("quic key", &key);
+    try expectLabel("quic iv", &iv);
+    try expectLabel("quic hp", &fromHex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"));
 }
 
-// RFC 9001 §5.4: Header Protection Key Derivation
-//
-// Tests derivation of header protection keys.
-//
-// ```
-// header_protection_key = HKDF-Expand-Label(Secret, "quic hp", "", hp_key_length)
-// ```
-test "RFC 9001 §5.4: Header protection key derivation" {
-    const traffic_secret_hex =
-        "9ac312a7f877468ebe69422748ad00a1" ++
-        "5443f18203a07d6060f688f30f21632b";
-    var traffic_secret: [32]u8 = undefined;
-    hexToBytes(traffic_secret_hex, &traffic_secret);
-
-    // Derive header protection key (16 bytes for AES-128)
-    var hp_key: [16]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic hp", "", &hp_key);
-
-    // Should produce 16-byte header protection key
-    try testing.expectEqual(@as(usize, 16), hp_key.len);
+test "RFC 9001 §5.3, §A.5: the packet number goes into the nonce, the header into the AAD" {
+    const header = fromHex("4200bff4");
+    const packet_number = 654360564;
+    const protected = fromHex("655e5cd55c41f69080575d7999c25a5bfb");
+    if (fips) {
+        // No ChaCha20 there.
+        try testing.expect(std.meta.isError(record.AeadCipher.init(.TLS_CHACHA20_POLY1305_SHA256, &key, &iv, null)));
+        return;
+    }
+    var cipher = try record.AeadCipher.init(.TLS_CHACHA20_POLY1305_SHA256, &key, &iv, null);
+    defer cipher.wipe();
+    const sealed = try cipher.seal(testing.allocator, packet_number, &header, "\x01");
+    defer testing.allocator.free(sealed);
+    try testing.expectEqualSlices(u8, &protected, sealed);
+    const opened = try cipher.open(testing.allocator, packet_number, &header, &protected);
+    defer testing.allocator.free(opened);
+    try testing.expectEqualSlices(u8, "\x01", opened);
+    try testing.expectError(error.AuthenticationFailed, cipher.open(testing.allocator, packet_number + 1, &header, &protected));
 }
 
-// RFC 9001 §5.1: Key and IV Derivation from Same Secret
-//
-// Tests that key and IV derived from same secret are independent.
-test "RFC 9001 §5.1: Key and IV independence" {
-    const traffic_secret_hex =
-        "00112233445566778899aabbccddeeff" ++
-        "00112233445566778899aabbccddeeff";
-    var traffic_secret: [32]u8 = undefined;
-    hexToBytes(traffic_secret_hex, &traffic_secret);
-
-    // Derive key
-    var key: [16]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic key", "", &key);
-
-    // Derive IV
-    var iv: [12]u8 = undefined;
-    try key_schedule.expandLabel(traffic_secret[0..], "quic iv", "", &iv);
-
-    // Key and IV should not share bytes (no accidental correlation)
-    // They are independently derived through HKDF-Expand-Label
-    try testing.expect(key.len == 16);
-    try testing.expect(iv.len == 12);
-}
-
-// RFC 9001 §5.2: Initial Packet Protection
-//
-// Tests that Initial packets use special derivation.
-//
-// Initial packets are protected using secrets derived from the
-// connection ID rather than TLS handshake secrets.
-test "RFC 9001 §5.2: Initial packet protection uses DCID" {
-    // Destination Connection ID
-    const dcid_hex = "8394c8f03e515708";
-    var dcid: [8]u8 = undefined;
-    hexToBytes(dcid_hex, &dcid);
-
-    // Derive initial secret from DCID (not from TLS handshake)
-    const initial_secret = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
-
-    // Derive client initial secret
-    var client_initial_secret: [32]u8 = undefined;
-    try key_schedule.expandLabel(initial_secret[0..], "client in", "", &client_initial_secret);
-
-    // Derive packet protection key from initial secret
-    var client_key: [16]u8 = undefined;
-    try key_schedule.expandLabel(client_initial_secret[0..], "quic key", "", &client_key);
-
-    // Key should be derived independently of TLS handshake
-    try testing.expect(client_key.len == 16);
-}
-
-// RFC 9001 §6.1: Key Update
-//
-// Tests that QUIC can update keys without full handshake.
-//
-// Application traffic secrets can be updated using TLS KeyUpdate:
-// ```
-// application_traffic_secret_N+1 =
-//     HKDF-Expand-Label(application_traffic_secret_N,
-//                      "quic ku", "", Hash.length)
-// ```
-test "RFC 9001 §6.1: QUIC key update" {
-    // Current application traffic secret
-    const current_secret_hex =
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "a" ++
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "a";
-    var current_secret: [32]u8 = undefined;
-    hexToBytes(current_secret_hex, &current_secret);
-
-    // Update to next generation (using "quic ku" label)
-    var next_secret: [32]u8 = undefined;
-    try key_schedule.expandLabel(current_secret[0..], "quic ku", "", &next_secret);
-
-    // Updated secret should differ from current
-    try testing.expect(!std.mem.eql(u8, &current_secret, &next_secret));
-
-    // Derive new packet protection key from updated secret
-    var new_key: [16]u8 = undefined;
-    try key_schedule.expandLabel(next_secret[0..], "quic key", "", &new_key);
-
-    try testing.expect(new_key.len == 16);
-}
-
-// RFC 9001 §5.1: Different Encryption Levels Use Different Secrets
-//
-// Tests that Initial, Handshake, and Application data use different secrets.
-test "RFC 9001 §5.1: Encryption level independence" {
-    // Initial secret (from DCID)
-    const dcid_hex = "0001020304050607";
-    var dcid: [8]u8 = undefined;
-    hexToBytes(dcid_hex, &dcid);
-    const initial_secret = key_schedule.HkdfSha256.extract(&key_schedule.initial_salt_v1, &dcid);
-
-    // Handshake secret (from ECDHE, placeholder)
-    const handshake_secret_hex =
-        "11111111111111111111111111111111" ++
-        "11111111111111111111111111111111";
-    var handshake_secret: [32]u8 = undefined;
-    hexToBytes(handshake_secret_hex, &handshake_secret);
-
-    // Application secret (from master secret, placeholder)
-    const app_secret_hex =
-        "22222222222222222222222222222222" ++
-        "22222222222222222222222222222222";
-    var app_secret: [32]u8 = undefined;
-    hexToBytes(app_secret_hex, &app_secret);
-
-    // All three should be independent
-    try testing.expect(!std.mem.eql(u8, &initial_secret, &handshake_secret));
-    try testing.expect(!std.mem.eql(u8, &handshake_secret, &app_secret));
-    try testing.expect(!std.mem.eql(u8, &initial_secret, &app_secret));
-}
-
-// RFC 9001 §5: Packet Protection Labels
-//
-// Tests that QUIC uses "quic" prefix for labels instead of "tls13".
-test "RFC 9001 §5: QUIC label prefix" {
-    const secret_hex =
-        "fedcba9876543210fedcba9876543210" ++
-        "fedcba9876543210fedcba9876543210";
-    var secret: [32]u8 = undefined;
-    hexToBytes(secret_hex, &secret);
-
-    // QUIC uses "quic key", "quic iv", "quic hp" labels
-    var quic_key: [16]u8 = undefined;
-    try key_schedule.expandLabel(secret[0..], "quic key", "", &quic_key);
-
-    var quic_iv: [12]u8 = undefined;
-    try key_schedule.expandLabel(secret[0..], "quic iv", "", &quic_iv);
-
-    var quic_hp: [16]u8 = undefined;
-    try key_schedule.expandLabel(secret[0..], "quic hp", "", &quic_hp);
-
-    // All should produce output
-    try testing.expect(quic_key.len == 16);
-    try testing.expect(quic_iv.len == 12);
-    try testing.expect(quic_hp.len == 16);
-
-    // Different labels should produce different outputs
-    try testing.expect(!std.mem.eql(u8, &quic_key, quic_hp[0..16]));
+test "RFC 9369 §A.1: the keys of a client's QUIC v2 Initial packets" {
+    const initial = key_schedule.deriveInitialSecretV2(&fromHex("8394c8f03e515708"));
+    const client = key_schedule.deriveClientServerInitial(initial).client;
+    try testing.expectEqualSlices(u8, &fromHex("14ec9d6eb9fd7af83bf5a668bc17a7e283766aade7ecd0891f70f9ff7f4bf47b"), &client);
+    const keys = key_schedule.deriveKeyIvHpV2(client);
+    try testing.expectEqualSlices(u8, &fromHex("8b1a0bc121284290a29e0971b5cd045d"), &keys.key);
+    try testing.expectEqualSlices(u8, &fromHex("91f73e2351d8fa91660e909f"), &keys.iv);
+    try testing.expectEqualSlices(u8, &fromHex("45b95e15235d6f45a6b19cbcb0294ba9"), &keys.hp);
 }

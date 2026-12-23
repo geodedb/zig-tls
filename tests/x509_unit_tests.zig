@@ -367,27 +367,6 @@ test "matchDnsName - no CN or SAN" {
 }
 
 // ============================================================================
-// Certificate Extension Parsing Tests
-// ============================================================================
-
-test "parseCert - extract BasicConstraints" {
-    // This test requires a real DER certificate with BasicConstraints
-    // For demonstration, we test the parsing logic with minimal structures
-}
-
-test "parseCert - extract SubjectAltName" {
-    // Test SAN extraction from certificate extensions
-}
-
-test "parseCert - extract KeyUsage" {
-    // Test KeyUsage bit extraction
-}
-
-test "parseCert - extract ExtendedKeyUsage" {
-    // Test EKU OID extraction
-}
-
-// ============================================================================
 // Signature Algorithm Inference Tests
 // ============================================================================
 

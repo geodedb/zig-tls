@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024-2025 CodePros
 
-//! SEC-077: Regression test for insecure-validation sentinel.
+//! SEC-077: certificate validation is on unless the caller turns it off.
+//! That a library built without the option refuses to turn it off:
+//! sec077_init_gate.zig.
 
 const std = @import("std");
-const x509 = @import("x509");
+const tls13 = @import("tls13");
 
-test "SEC-077: InsecureValidation.secure is the default variant" {
-    const mode: x509.InsecureValidation = .secure;
-    try std.testing.expectEqual(x509.InsecureValidation.secure, mode);
-}
-
-test "SEC-077: InsecureValidation has two distinct variants" {
-    const secure: x509.InsecureValidation = .secure;
-    const insecure: x509.InsecureValidation = .testing_only_i_know_what_i_am_doing;
-    try std.testing.expect(secure != insecure);
+test "SEC-077: a Config that does not mention validation has it on" {
+    const config = tls13.Config{ .allocator = std.testing.allocator, .role = .Client };
+    try std.testing.expectEqual(.secure, config.allow_insecure);
 }

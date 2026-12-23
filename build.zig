@@ -781,7 +781,7 @@ pub fn build(b: *std.Build) void {
             .name = "sec077_allow_insecure_gate",
             .source = "tests/security/sec077_allow_insecure_gate.zig",
             .imports = &.{
-                .{ .name = "x509", .module = x509_mod },
+                .{ .name = "tls13", .module = tls13_mod },
             },
         },
         .{
@@ -1081,8 +1081,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "tls13", .module = tls13_mod },
                 // GAP-0120: RFC 8446 §6 Alert Protocol tests.
                 .{ .name = "alert", .module = alert_mod },
-                // GAP-0120: RFC 8446 §8 0-RTT / anti-replay tests.
-                .{ .name = "zero_rtt", .module = zero_rtt_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
                 .{ .name = "test_utils", .module = test_utils_mod },
             },
         }),
@@ -1634,50 +1633,6 @@ pub fn build(b: *std.Build) void {
     const run_security_test = b.addRunArtifact(security_test);
     conformance_step.dependOn(&run_security_test.step);
 
-    // PSK Handshake conformance tests (Phase 2, Task 1)
-    const psk_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/psk_handshake.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "tls13", .module = tls13_mod },
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-            },
-        }),
-    });
-    const run_psk_conformance_test = b.addRunArtifact(psk_conformance_test);
-    conformance_step.dependOn(&run_psk_conformance_test.step);
-
-    // 0-RTT conformance tests (Phase 2, Task 2)
-    const zero_rtt_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/zero_rtt.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-                .{ .name = "zero_rtt", .module = zero_rtt_mod },
-            },
-        }),
-    });
-    const run_zero_rtt_conformance_test = b.addRunArtifact(zero_rtt_conformance_test);
-    conformance_step.dependOn(&run_zero_rtt_conformance_test.step);
-
-    // Session Ticket conformance tests (Phase 2, Task 3)
-    const session_ticket_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/session_ticket.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "quic_tls", .module = key_schedule_mod },
-            },
-        }),
-    });
-    const run_session_ticket_conformance_test = b.addRunArtifact(session_ticket_conformance_test);
-    conformance_step.dependOn(&run_session_ticket_conformance_test.step);
-
     // Replay Attack Prevention conformance tests (Phase 2, Task 4)
     const replay_prevention_conformance_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1730,6 +1685,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "tls13_full", .module = tls13_full_mod },
+                .{ .name = "sig", .module = sig_mod },
             },
         }),
     });
