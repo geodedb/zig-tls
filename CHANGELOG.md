@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Over QUIC, a TLS KeyUpdate from the peer ends the connection, and
+  `sendKeyUpdate` fails with `UnexpectedMessage` (RFC 9001 section 6).
+- Handshake data left over when the peer changes keys is an error.
+- A client refuses an ALPN protocol it did not offer. A server refuses
+  malformed `server_name`, `signature_algorithms` and ALPN lists in a
+  ClientHello instead of ignoring them.
+- Every error alert from the peer is fatal, whatever its level.
+- A server looks up at most 16 of the PSK identities a client offers.
+- Key schedule and handshake secrets, including `finished_key`, no longer stay
+  behind on the stack.
+
+### Changed
+
+- A server accepts 0-RTT only with a persistent anti-replay store and an
+  `on_ticket_info` callback. Without them it uses 1-RTT.
+- Alerts sent before the Handshake keys exist go out at Initial.
+- An answer to an extension the client did not send gets the alert
+  `unsupported_extension` instead of `illegal_parameter`. For ALPN and early
+  data the error is the new `HandshakeError.UnsolicitedExtension`.
+
+### Fixed
+
+- Valid tickets were refused because their obfuscated age was read as an age.
+- Accepted early data was never confirmed, limited or ended.
+- The signature scheme now fits the key type of the configured certificate.
+- Calling `sendKeyUpdate` from `on_secret_available` corrupted the outer call.
+- The phase becomes `post_handshake` when the peer sends a message after the
+  handshake.
+- `expandLabelHash` returns an error for more than 65535 bytes of output. It
+  panicked, or used a wrong length in ReleaseFast.
+
+### Added
+
+- `on_ticket_info`, `TicketInfo`, `resumption_ticket_age_ms`,
+  `recordEarlyData`, `Context.early_data` and `EarlyDataStatus`.
+
 ## [0.1.32] - 2026-12-22
 
 ### Security
