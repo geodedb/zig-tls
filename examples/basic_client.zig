@@ -32,13 +32,13 @@ const QuicConnection = struct {
 
     pub fn init(allocator: std.mem.Allocator) QuicConnection {
         return .{
-            .outgoing_crypto = std.ArrayList(u8).init(allocator),
+            .outgoing_crypto = .empty,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *QuicConnection) void {
-        self.outgoing_crypto.deinit();
+        self.outgoing_crypto.deinit(self.allocator);
     }
 
     /// Install traffic secrets at the specified encryption level.
@@ -88,10 +88,8 @@ fn onHandshakeMetadata(ctx: *ztls.Context, meta: ztls.HandshakeMetadata) anyerro
     }
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     // Simulated QUIC connection
     var quic_conn = QuicConnection.init(allocator);

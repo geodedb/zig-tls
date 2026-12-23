@@ -101,6 +101,11 @@ fn smokeVerify(input: []const u8) !void {
 }
 
 // Seed corpus enumerated as an ordinary test (see NOTE at top of file).
+test {
+    // Shares this test target.
+    _ = @import("parser_replay.zig");
+}
+
 test "rsa_pss verify (seed corpus)" {
     const seeds = [_][]const u8{
         @embedFile("corpus/rsa_pss/sha256_valid_2048.bin"),
