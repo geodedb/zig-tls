@@ -148,6 +148,11 @@ Each of these can refuse a peer that was accepted before:
   code that builds one of these structs itself must set it.
 - A ClientHello with bytes after the binders inside `pre_shared_key` is refused
   with `TooShort` (alert `decode_error`). It failed later, at the binder.
+- An ECDSA private key must be a complete PKCS#8 or SEC1 structure and name the
+  curve of the scheme (SEC1 may leave it out). Until now, the default build
+  signed with the 32 bytes after the first `04 20` it found when it could not
+  parse a P-256 key, for example with the seed of an Ed25519 key. The peer
+  refused that signature.
 - `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
