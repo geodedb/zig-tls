@@ -355,6 +355,9 @@ try ztls.x509.validateChain(
 const matches = ztls.x509.matchDnsName(&cert, "www.example.com");
 ```
 
+An IP address matches only iPAddress entries of the SAN. The Common Name is used
+only if the certificate has no SAN extension.
+
 ### Trust Store
 
 ```zig

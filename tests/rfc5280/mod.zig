@@ -54,6 +54,7 @@ pub const name_constraints = @import("name_constraints.zig");
 pub const anchor_choice = @import("anchor_choice.zig");
 pub const issuer_key_type = @import("issuer_key_type.zig");
 pub const path_restrictions = @import("path_restrictions.zig");
+pub const revocation_signatures = @import("revocation_signatures.zig");
 pub const subject_alt_name = @import("subject_alt_name.zig");
 
 test {

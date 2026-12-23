@@ -161,7 +161,7 @@ The seam's `Sig.verify` pins exactly one digest per `policy.SigAlg`:
 |-------------------------|-----------------------------|-------|
 | ECDSA P-256 + SHA-256 | ✅ FIPS provider | `policy.ecdsa_p256` |
 | ECDSA P-384 + SHA-384 | ✅ FIPS provider | `policy.ecdsa_p384` |
-| RSA-PSS (SHA-256) | ✅ FIPS provider | `policy.rsa_pss` |
+| RSA-PSS (SHA-256/384/512) | ✅ FIPS provider | `Sig.verifyRsa`; only with a salt as long as the digest |
 | RSA-PKCS#1 + SHA-256 | ✅ FIPS provider | `policy.rsa_pkcs1` |
 | Ed25519 | ✅ FIPS provider | `policy.ed25519` (pure) |
 | ML-DSA-44/65/87 | ✅ FIPS provider | `fromPublicBytes` raw SPKI key |

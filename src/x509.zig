@@ -1983,7 +1983,7 @@ pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
 /// with the X.509 Certificate / CRL CertificateList outer shape:
 /// `SEQUENCE { tbs, signatureAlgorithm AlgorithmIdentifier, signatureValue BIT STRING }`.
 /// `readBitString()` strips the BIT STRING unused-bits byte, so `sig_der` is the
-/// raw signature ready to pass to `verifyCertSig`.
+/// raw signature. Pass `algo` and `sig_der` to `verifySignedData`.
 pub fn parseCertSignature(der: []const u8) !struct { algo_oid: []const u8, algo: []const u8, sig_der: []const u8 } {
     var d = asn1.Decoder.init(der);
     const cert_seq = try d.readSequence();
@@ -2290,7 +2290,8 @@ pub fn verifyCertificateSignedBy(cert: *const Certificate, cert_der: []const u8,
     return verifySignedData(issuer.spki, cert.tbs, parsed.algo, parsed.sig_der, alloc);
 }
 
-/// Verify a DER signature over the provided TBSCertificate-compatible bytes using an SPKI.
+/// Verify a signature given only the algorithm's OID, as SCTs do. See
+/// `verifySignedData` for certificates, CRLs and OCSP responses.
 pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) bool {
     return verifyCertSig(spki_der, signed, algo_oid, sig_der, alloc);
 }
@@ -2305,7 +2306,7 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// 1. Parse all certificates in the chain
 /// 2. **Leaf Certificate Checks**:
 ///    - Validity period (notBefore <= now <= notAfter)
-///    - Server name matches SubjectAltName or CN
+///    - Server name matches the SubjectAltName, or the CN if there is none
 ///    - ExtendedKeyUsage contains id-kp-serverAuth
 ///    - KeyUsage contains digitalSignature bit (if present)
 /// 3. **Intermediate Certificate Checks** (for each cert in positions 1..N-1):
@@ -2343,6 +2344,8 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// - `UnsupportedNameConstraint`: A name's form is constrained but not evaluated here
 /// - `NameConstraintsTooComplex`: Too many names times subtrees to check
 /// - `IssuerNameMismatch`: A certificate's issuer is not the subject of the next one
+/// - `ExplicitPolicyUnsupported`: A CA requires an explicit policy
+/// - `InvalidPolicyMapping`: A policy is mapped to or from anyPolicy
 /// - `UntrustedRoot`: Root SPKI rejected by trust store callback
 ///
 /// ## RFC References

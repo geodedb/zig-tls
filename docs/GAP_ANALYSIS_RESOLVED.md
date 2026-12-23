@@ -29,6 +29,16 @@ entries are under "Phase 10 Closures".
   `tests/security/protocol_rules.zig`
 - **Resolved date:** 2026-12-22
 
+### SEC-101: Subject alternative names dropped after the 32nd [CLOSED]
+
+- **Issue:** [#347](https://gitlab.com/devnw/zig/tls/-/issues/347)
+- **Category:** Security / Input Validation
+- **Resolution:** `parseExtSan` keeps every name and address, and policy mappings are no longer
+  capped either. The proposed error at a cap would refuse valid certificates.
+- **Evidence:** `src/x509.zig` (`parseExtSan`, `parseExtPolicyMappings`); tests in
+  `tests/rfc5280/subject_alt_name.zig`
+- **Resolved date:** 2026-12-22
+
 ### SEC-102: MAX_COOKIE_SIZE of 65535 [WON'T DO]
 
 - **Issue:** [#349](https://gitlab.com/devnw/zig/tls/-/issues/349)
