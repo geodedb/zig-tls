@@ -1317,6 +1317,34 @@ test "SEC-080: PreferredAddress.decode rejects all-zero address+port pair" {
     try testing.expectError(error.InvalidParameter, PreferredAddress.decode(buf.items, testing.allocator));
 }
 
+// RFC 9000 §4.6, §18.2: a stream ID above 2^62 - 1 cannot be encoded.
+test "SEC-171: at most 2^60 streams of a type can be allowed" {
+    const limit: u64 = 1 << 60;
+    inline for (.{ "initial_max_streams_bidi", "initial_max_streams_uni" }) |field| {
+        const id = @intFromEnum(@field(ParameterId, field));
+        for ([_]struct { value: u64, ok: bool }{
+            .{ .value = limit, .ok = true },
+            .{ .value = limit + 1, .ok = false },
+            .{ .value = (1 << 62) - 1, .ok = false },
+        }) |case| {
+            var params: TransportParameters = .{};
+            @field(params, field) = case.value;
+            var encoded: [10]u8 = .{ id, 8 } ++ [_]u8{0} ** 8;
+            std.mem.writeInt(u64, encoded[2..], case.value | 0b11 << 62, .big);
+            if (case.ok) {
+                const sent = try params.encode(testing.allocator);
+                defer testing.allocator.free(sent);
+                try testing.expectEqualSlices(u8, &encoded, sent);
+                const decoded = try TransportParameters.decode(&encoded, testing.allocator);
+                try testing.expectEqual(case.value, @field(decoded, field).?);
+            } else {
+                try testing.expectError(error.InvalidParameter, params.encode(testing.allocator));
+                try testing.expectError(error.InvalidParameter, TransportParameters.decode(&encoded, testing.allocator));
+            }
+        }
+    }
+}
+
 // SEC-080 / SEC-NEW-B: validateClientRole already rejects each server-only
 // parameter; this test pins the contract for `stateless_reset_token` so the
 // dup-gate does not introduce a parsing-vs-validation skew (i.e. a client

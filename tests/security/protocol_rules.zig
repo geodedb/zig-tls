@@ -548,6 +548,33 @@ test "bounds: a server looks up only the first 16 offered PSK identities" {
     }
 }
 
+test "PERF-265: PSK identities after the 16th cost a server no memory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var allocations: [2]usize = undefined;
+    for ([_]usize{ 16, 1000 }, &allocations) |offered, *count| {
+        const identities = try arena.alloc(hostile.Client.Identity, offered);
+        @memset(identities, .{ .name = "nobody-issued-this", .key = &fixtures.psk });
+        identities[15].name = fixtures.ticket;
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        const hello = try client.clientHello(.{ .identities = identities });
+
+        var counter = testing.FailingAllocator.init(testing.allocator, .{});
+        var config = serverConfig();
+        config.allocator = counter.allocator();
+        var server = try Context.init(config, .{ .on_ticket_lookup = fixtures.lookupTicket });
+        defer server.deinit();
+        const before = counter.allocations;
+        try server.processCrypto(.Initial, hello);
+        count.* = counter.allocations - before;
+        // The binder covers everything before the list of all binders.
+        try testing.expectEqual(.psk, server.peer_authentication);
+    }
+    try testing.expectEqual(allocations[0], allocations[1]);
+}
+
 test "bounds: a retry cookie too long to echo ends the handshake with an error" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

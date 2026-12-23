@@ -157,6 +157,8 @@ test "extensions: QUIC transport parameters are refused over TLS records" {
 }
 
 const invalid_from_anyone = [_][]const u8{
+    &.{ 0x08, 8, 0xD0, 0, 0, 0, 0, 0, 0, 1 }, // initial_max_streams_bidi of 2^60 + 1
+    &.{ 0x09, 8, 0xD0, 0, 0, 0, 0, 0, 0, 1 }, // initial_max_streams_uni of 2^60 + 1
     &.{ 0x01, 0x01, 0x05, 0x01, 0x01, 0x05 }, // max_idle_timeout twice
     &.{ 0x0a, 0x01, 0x15 }, // ack_delay_exponent 21
     &.{ 0x01, 0x04, 0x05 }, // cut short
@@ -194,6 +196,23 @@ fn takeParameters(arena: std.mem.Allocator, parameters: []const u8) !void {
     try server.encryptedExtensionsWith(parameters);
     try client.processCrypto(.Handshake, try server.flight.take());
     try testing.expectEqualSlices(u8, parameters, client.peer_quic_transport_parameters.?);
+}
+
+test "extensions: both roles accept a stream limit of 2^60" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]u8{ 0x08, 0x09 }) |id| {
+        const parameters = &[_]u8{ id, 8, 0xD0, 0, 0, 0, 0, 0, 0, 0 };
+        try takeParameters(arena, parameters);
+        var server = try Context.init(fixtures.serverConfig(), .{});
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        client.quic_transport_parameters = parameters;
+        try server.processCrypto(.Initial, try client.clientHello(.{}));
+        try testing.expectEqualSlices(u8, parameters, server.peer_quic_transport_parameters.?);
+    }
 }
 
 test "extensions: a client refuses invalid transport parameters" {

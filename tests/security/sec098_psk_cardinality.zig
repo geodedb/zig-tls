@@ -52,7 +52,7 @@ fn pskExtension(alloc: std.mem.Allocator, n_identities: usize, n_binders: usize)
     var i: usize = 0;
     while (i < n_identities) : (i += 1) {
         try writeU16(&ext, alloc, 4);
-        try ext.appendSlice(alloc, &.{ 'i', 'd', '0', @intCast('0' + i) });
+        try ext.appendSlice(alloc, &.{ 'i', 'd', '0', @truncate('0' + i) });
         try ext.appendSlice(alloc, &.{ 0, 0, 0, 0 }); // obfuscated_ticket_age
     }
 
@@ -60,7 +60,7 @@ fn pskExtension(alloc: std.mem.Allocator, n_identities: usize, n_binders: usize)
     var j: usize = 0;
     while (j < n_binders) : (j += 1) {
         try ext.append(alloc, 32);
-        try ext.appendNTimes(alloc, @intCast(0xB0 + j), 32);
+        try ext.appendNTimes(alloc, @truncate(0xB0 + j), 32);
     }
 
     return try ext.toOwnedSlice(alloc);
@@ -82,6 +82,51 @@ test "SEC-098: PSK with 1 identity + 2 binders is rejected" {
     const body = try buildClientHelloWithExtensions(alloc, psk);
     defer alloc.free(body);
     try std.testing.expectError(error.PskBinderMismatch, tls13_full.parseClientHello(alloc, body));
+}
+
+test "SEC-098: a list is checked to its end, however long it is" {
+    const alloc = std.testing.allocator;
+    for ([_][2]usize{ .{ 41, 40 }, .{ 40, 41 }, .{ 17, 16 }, .{ 16, 17 } }) |counts| {
+        const psk = try pskExtension(alloc, counts[0], counts[1]);
+        defer alloc.free(psk);
+        const body = try buildClientHelloWithExtensions(alloc, psk);
+        defer alloc.free(body);
+        try std.testing.expectError(error.PskBinderMismatch, tls13_full.parseClientHello(alloc, body));
+    }
+    // The last identity or the last binder reaches past its list.
+    const last_identity = 4 + 2 + 39 * 10;
+    const last_binder = 4 + 2 + 40 * 10 + 2 + 39 * 33;
+    for ([_]usize{ last_identity + 1, last_binder }) |length_at| {
+        const psk = try pskExtension(alloc, 40, 40);
+        defer alloc.free(psk);
+        psk[length_at] += 1;
+        const body = try buildClientHelloWithExtensions(alloc, psk);
+        defer alloc.free(body);
+        try std.testing.expectError(error.TooShort, tls13_full.parseClientHello(alloc, body));
+    }
+}
+
+test "PERF-265: the parser keeps 16 identities and the length of all binders" {
+    const alloc = std.testing.allocator;
+    var used: [2]usize = undefined;
+    for ([_]usize{ 16, 1000 }, &used) |offered, *bytes| {
+        const psk = try pskExtension(alloc, offered, offered);
+        defer alloc.free(psk);
+        const body = try buildClientHelloWithExtensions(alloc, psk);
+        defer alloc.free(body);
+        var counter = std.testing.FailingAllocator.init(alloc, .{});
+        const ch = try tls13_full.parseClientHello(counter.allocator(), body);
+        defer {
+            counter.allocator().free(ch.cipher_suites);
+            counter.allocator().free(ch.pre_shared_key.?.identities);
+            counter.allocator().free(ch.pre_shared_key.?.binders);
+        }
+        bytes.* = counter.allocated_bytes;
+        try std.testing.expectEqual(16, ch.pre_shared_key.?.identities.len);
+        try std.testing.expectEqual(16, ch.pre_shared_key.?.binders.len);
+        try std.testing.expectEqual(offered * 33, ch.pre_shared_key.?.binders_len);
+    }
+    try std.testing.expectEqual(used[0], used[1]);
 }
 
 test "SEC-098: PSK with matched 2/2 cardinality still parses" {

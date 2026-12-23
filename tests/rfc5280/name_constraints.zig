@@ -237,6 +237,22 @@ test "RFC 5280 §4.2.1.10: the work of checking many names is bounded" {
     );
 }
 
+test "PERF-266: a name costs work even if no constraint has its form" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const nc = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    const too_complex = error.NameConstraintsTooComplex;
+    // 16 for each: 4,000,000 allows a quarter of a million in one chain.
+    for ([_][]const u8{ "\x82\x01a", "\x86\x01a", "\x88\x01\x01" }) |name| {
+        const many = try a.alloc([]const u8, 250_001);
+        @memset(many, name);
+        try std.testing.expectError(too_complex, f.check(nc, leaf, many, ""));
+        try f.check(nc, leaf, many[0..200_000], "");
+    }
+}
+
 // SEC-160. All of these stay far below the number of comparisons that used to
 // be the only limit, so they fail only if the length of the names counts too.
 test "SEC-160: the work of checking names is bounded by their length" {
