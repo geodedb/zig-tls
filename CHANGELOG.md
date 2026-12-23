@@ -212,6 +212,11 @@ These valid peers were refused:
 
 ### Added
 
+- `Config.server_intermediates_der` and `Config.client_intermediates_der`: the
+  intermediates to send after the own certificate. Until now only that one was
+  sent, and peers that know only the root refused a certificate issued by an
+  intermediate. An unusable list makes `Context.init` return the new
+  `ConfigError.InvalidIntermediates`.
 - `x509.verifySignedData`, `Certificate.sig_algo` and `crl.CertificateList.algo`.
   Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
   which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a

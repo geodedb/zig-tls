@@ -358,7 +358,7 @@ pub const Callbacks = struct {
     on_ticket_info: ?*const fn (ctx: *Context, identity: []const u8) ?early_data_mod.TicketInfo = null,
 
     /// **Not implemented: this callback is never called.** The server always
-    /// sends `Config.server_cert_der`, and only that certificate.
+    /// sends `Config.server_cert_der` and `Config.server_intermediates_der`.
     fetch_certificate_chain: ?*const fn (ctx: *Context) anyerror![]const u8 = null,
 
     /// GAP-0133: Invoked when `Context.deliverAlert` decodes an alert of the
@@ -786,6 +786,14 @@ pub const Context = struct {
         if (config.require_client_cert and !config.request_client_cert) {
             return types.ConfigError.ClientCertificateNotRequested;
         }
+
+        const own_leaf, const own_intermediates = switch (config.role) {
+            .Server => .{ config.server_cert_der, config.server_intermediates_der },
+            .Client => .{ config.client_cert_der, config.client_intermediates_der },
+        };
+        if (own_intermediates) |list| if (own_leaf) |leaf| {
+            if (!cert_handlers.canSendChain(leaf, list)) return types.ConfigError.InvalidIntermediates;
+        };
 
         // GAP-0080: Validate that config.supported_groups only contains
         // implemented groups. x25519 is the classical ECDHE group; under
@@ -2581,6 +2589,7 @@ pub const Context = struct {
         return server_flight_builders.buildCertificateMsg(
             self.scratch_arena.allocator(),
             self.config.server_cert_der,
+            self.config.server_intermediates_der orelse &.{},
             psk_selected,
         );
     }
@@ -3348,9 +3357,13 @@ pub const Context = struct {
             // includes one whose key fits no scheme the server accepts.
             const suitable = if (self.negotiated_signature != null) self.config.client_cert_der else null;
             if (suitable) |cert_der| {
-                // Client has a certificate: send Certificate with the cert
-                const cert_entries = [_]tls13_full.CertificateEntryData{.{ .cert = cert_der }};
-                const cert_body = try tls13_full.buildCertificate(self.scratch_arena.allocator(), request_context, &cert_entries);
+                // Client has a certificate: send it with its intermediates
+                const cert_body = try cert_handlers.buildOwnCertificate(
+                    self.scratch_arena.allocator(),
+                    request_context,
+                    cert_der,
+                    self.config.client_intermediates_der orelse &.{},
+                );
 
                 // PERF-038: Use appendOutboundFramed to write handshake header + body
                 // directly into the outbound buffer, avoiding encodeHandshake allocation.

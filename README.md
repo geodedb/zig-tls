@@ -194,6 +194,7 @@ session resumption and 0-RTT.
 - **Certificate Validation** - X.509 parsing with SNI matching and validity checks
 - **Key Exchange** - X25519; X25519MLKEM768 under `-Dfips=true`. P-256 and P-384 key exchange is not implemented
 - **Signature Verification** - ECDSA (P-256, P-384), RSA-PSS, Ed25519
+- **Certificate Chains** - Servers and clients send their certificate with the intermediates from `Config.server_intermediates_der` / `client_intermediates_der`
 - **Signing (server and client certificates)** - Ed25519 and ECDSA P-256. ECDSA P-384 and RSA-PSS keys can sign only under `-Dfips=true`
 
 ## Conformance Testing
