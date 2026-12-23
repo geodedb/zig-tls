@@ -1,6 +1,6 @@
 # API Reference
 
-This document provides an overview of the ztls API. For full documentation, generate the autodocs using `zig build docs`.
+This document provides an overview of the ztls API. The doc comments in the source hold the full details.
 
 ## Quick Reference
 
@@ -23,11 +23,17 @@ defer ctx.deinit();
 // Process incoming CRYPTO frame
 try ctx.processCrypto(.Handshake, crypto_data);
 
-// Get outgoing CRYPTO data
-while (ctx.getOutgoingCrypto()) |frame| {
-    try quic.sendCryptoFrame(frame.level, frame.data);
-}
+// Take outgoing CRYPTO data, one encryption level at a time
+const out = ctx.pollCrypto(allocator, .Handshake) catch |err| switch (err) {
+    error.NothingToRead => return, // nothing queued at this level
+    else => return err,
+};
+defer allocator.free(out);
+try quic.sendCryptoFrame(.Handshake, out);
 ```
+
+A client first calls `ctx.startClientHandshake()`, which queues the ClientHello
+at the Initial level.
 
 ### Config
 
@@ -38,14 +44,14 @@ TLS 1.3 configuration parameters.
 | `allocator` | `std.mem.Allocator` | Memory allocator for buffers |
 | `role` | `Role` | `.Client` or `.Server` |
 | `supported_cipher_suites` | `[]const CipherSuite` | Cipher suite preferences |
-| `supported_groups` | `[]const NamedGroup` | ECDHE groups (x25519, etc.) |
-| `supported_signature_schemes` | `[]const SignatureScheme` | Signature algorithms |
+| `supported_groups` | `[]const NamedGroup` | Default `x25519`, the only group the default build accepts. `-Dfips=true`: `x25519_mlkem768`. `Context.init` rejects any other group with `UnsupportedKeyShareGroup` |
+| `supported_signature_schemes` | `[]const SignatureScheme` | Accepted from the peer and used for signing; default `ed25519` only. See [Signing keys](#signing-keys) |
 | `alpn_protocols` | `?[]const []const u8` | ALPN protocol list |
 | `quic_transport_parameters` | `?[]const u8` | QUIC transport params |
 | `server_name` | `?[]const u8` | SNI hostname (client) |
 | `server_cert_der` | `?[]const u8` | DER certificate (server) |
-| `server_key_der` | `?[]const u8` | DER private key (server) |
-| `allow_insecure` | `bool` | Skip cert validation (testing) |
+| `server_key_der` | `?[]const u8` | PKCS#8 DER private key (server); see [Signing keys](#signing-keys) |
+| `allow_insecure` | `x509.InsecureValidation` | Default `.secure`. `.testing_only_i_know_what_i_am_doing` skips certificate validation and needs a `-Dtls-insecure-testing=true` build |
 | `enable_early_data` | `bool` | Enable 0-RTT |
 | `request_client_cert` | `bool` | Server: request client cert (mTLS); a client may decline |
 | `require_client_cert` | `bool` | Server: refuse a client that declines |
@@ -53,11 +59,27 @@ TLS 1.3 configuration parameters.
 | `client_key_der` | `?[]const u8` | Client: PKCS#8 private key for mTLS |
 | `client_auth_ca_certs` | `?[]const []const u8` | Server: trusted CA DNs for mTLS |
 
+### Signing keys
+
+`server_key_der` and `client_key_der` accept these key types:
+
+| Key | Default build | `-Dfips=true` |
+|-----|---------------|---------------|
+| Ed25519 | yes | yes |
+| ECDSA P-256 | yes | yes |
+| ECDSA P-384 | no | yes |
+| RSA-PSS | no | yes |
+
+In the default build, signing with a P-384 or RSA key fails with
+`error.Unsupported`, so the handshake fails. Verifying a peer's P-384 and
+RSA-PSS signatures works in both builds.
+
 ### Mutual TLS (mTLS)
 
 The library supports RFC 8446 §4.3.2 client authentication during the
-initial handshake. Post-handshake client auth is intentionally not
-supported (forbidden by RFC 9001 §4.4 for QUIC).
+initial handshake. Post-handshake client auth is off by default and must stay
+off for QUIC (RFC 9001 §4.4). A plain-TLS client can opt in with
+`Config.post_handshake_auth`.
 
 **Server-side (request a client certificate):**
 
@@ -141,7 +163,6 @@ const callbacks = ztls.Callbacks{
     .on_handshake_complete = onHandshakeComplete,
     .on_peer_finished = onPeerFinished,
     .on_handshake_metadata = onHandshakeMetadata,
-    .fetch_certificate_chain = fetchCertChain,
 };
 ```
 
@@ -151,7 +172,10 @@ const callbacks = ztls.Callbacks{
 | `on_handshake_complete` | Handshake finished successfully |
 | `on_peer_finished` | Peer Finished message verified |
 | `on_handshake_metadata` | ALPN and transport params available |
-| `fetch_certificate_chain` | Dynamic certificate retrieval (server) |
+| `on_ticket_lookup` | Server: return the PSK for a ticket identity |
+| `on_session_ticket` | Client: a NewSessionTicket arrived |
+| `on_alert` | The peer sent an alert |
+| `fetch_certificate_chain` | Not implemented: the library never calls it. Set `Config.server_cert_der` |
 
 Every error is terminal, at the Initial level too. Initial packets are not
 authenticated (RFC 9001 §7), so whoever can forge one for a connection can end
@@ -221,9 +245,6 @@ const keys_v2 = ztls.key_schedule.deriveKeyIvHpV2(traffic_secret);
 ```zig
 // TLS 1.3 key update (RFC 8446 Section 7.2)
 const next_secret = ztls.key_schedule.updateTrafficSecret(current_secret);
-
-// QUIC-specific key update (RFC 9001 Section 6)
-const next_quic = ztls.key_schedule.updateQuicSecret(current_secret);
 ```
 
 ### HKDF Operations
@@ -247,10 +268,11 @@ AEAD encryption and TLS record primitives.
 ### Cipher Suites
 
 ```zig
-pub const CipherSuite = enum(u16) {
-    TLS_AES_128_GCM_SHA256 = 0x1301,
-    TLS_AES_256_GCM_SHA384 = 0x1302,
-    TLS_CHACHA20_POLY1305_SHA256 = 0x1303,
+// ztls.record.CipherSuite. The wire-format enum is ztls.CipherSuite.
+pub const CipherSuite = enum {
+    TLS_AES_128_GCM_SHA256,       // 0x1301
+    TLS_AES_256_GCM_SHA384,       // 0x1302
+    TLS_CHACHA20_POLY1305_SHA256, // 0x1303
 };
 ```
 
@@ -283,7 +305,9 @@ try ztls.record.xorNonce(&nonce, &base_iv, sequence_number);
 
 ### AEAD Usage Limits
 
-RFC 8446 Section 5.5 limits to prevent key exhaustion.
+RFC 8446 Section 5.5 limits to prevent key exhaustion. With `null`, `init`
+allows 2^24 encryptions for AES-GCM and 2^32 for ChaCha20-Poly1305, and 2^36
+authentication failures for both. To set your own:
 
 ```zig
 const limits = ztls.record.AeadUsageLimits{
@@ -300,6 +324,7 @@ Certificate parsing and validation (RFC 5280).
 
 ```zig
 const cert = try ztls.x509.parseCert(allocator, der_bytes);
+defer cert.deinit(allocator);
 // cert.subject.cn - Common Name
 // cert.san - Subject Alternative Names
 // cert.spki - SubjectPublicKeyInfo
@@ -317,9 +342,10 @@ const chain = [_][]const u8{ leaf_der, intermediate_der, root_der };
 try ztls.x509.validateChain(
     allocator,
     &chain,
-    std.time.timestamp(), // current time
-    "example.com",        // expected server name
-    false,                // allow_insecure
+    now_unix,      // current time, Unix seconds (i64)
+    "example.com", // expected server name
+    .secure,       // InsecureValidation
+    .server_auth,  // EkuPurpose
 );
 ```
 
@@ -500,12 +526,17 @@ defer rsa_spki.deinit();
 ### Anti-Replay Window
 
 ```zig
-var window = try ztls.zero_rtt.AntiReplayWindow.init(allocator, 1000);
+var window = ztls.zero_rtt.AntiReplayWindow.init(allocator); // 64 entries
 defer window.deinit();
 
-// Check if ticket is replay
-const is_replay = window.checkAndAdd(ticket_nonce);
+// Record a ClientHello random; error.ReplayDetected means refuse 0-RTT
+try window.add(client_random);
 ```
+
+For another size use `ztls.zero_rtt.AntiReplayWindowSized(N)`. The window lives
+in memory and belongs to one Context. To detect replays across connections or
+servers, set `Config.persistent_anti_replay_store` (see
+[RUNBOOK.md](RUNBOOK.md)).
 
 ## Constants
 
@@ -529,7 +560,7 @@ pub const initial_salt_v2: [20]u8 = .{
 
 ```zig
 pub const max_plaintext_fragment = 16384;  // RFC 8446 Section 5.1
-pub const max_inner_padding = 255;         // RFC 8446 Section 5.4
+pub const max_inner_padding = 16384;       // RFC 8446 Section 5.4
 ```
 
 ## Error Types
@@ -575,28 +606,20 @@ pub const HandshakeError = error{
 
 ```zig
 pub const RecordError = error{
+    FragmentTooLarge,
     RecordTooShort,
     LengthMismatch,
-    FragmentTooLarge,
     InvalidContentType,
     MissingContentType,
+    PaddingTooLarge,
     UnsupportedLegacyVersion,
     InvalidKeyLength,
     InvalidIvLength,
+    CiphertextTooShort,
     AuthenticationFailed,
     AeadLimitExceeded,
-    CiphertextTooShort,
+    BufferTooSmall,
+    OutOfMemory,
+    UnsupportedCipherSuite,
 };
 ```
-
-## Generating Full Documentation
-
-```bash
-# Generate HTML documentation
-zig build docs
-
-# View documentation
-open zig-out/docs/index.html
-```
-
-The generated documentation includes full API details from doc comments in the source code.

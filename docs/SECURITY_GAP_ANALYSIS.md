@@ -1,9 +1,8 @@
 # Security Gap Analysis
 
-> **Last updated:** 2026-04-27 (Cycle 8 / Phase 22 — security-issue-tracker follow-up sweep, then Phase 22 closure pass closing SEC-099. New findings filed: SEC-098 PSK identities/binders cardinality (Medium), **SEC-099 cipher_suites parity — PoC-PANIC-CONFIRMED, Confidential** (Medium, **CLOSED in same cycle**), SEC-100 PSK unbounded count (Low), SEC-101 parseExtSan stack truncation drift (Low), SEC-102 cookie cap 65535 vs ~40 (Info). SEC-079 + SEC-NEW-E and SEC-080 + SEC-NEW-B rolled in as bundled MRs. Cross-ref rows added for GAP-0143 (Cert-entry dup-ext, Low) and GAP-0144 (HRR dup-ext, Medium) — canonical = GAP-* per the SEC-082/GAP-0135 precedent.)
-> **Update 2026-12-22:** SEC-100 closed, SEC-102 closed as Won't Do. SEC-050, SEC-054 and SEC-055 were closed on 2026-03-25, but their headings below still said OPEN. Details are in `docs/GAP_ANALYSIS_RESOLVED.md`.
+> **Last updated:** 2026-12-22 (status check of the open entries in this ledger at c4ccc20; not a new review). Previously: 2026-04-27 (Cycle 8 / Phase 22 — security-issue-tracker follow-up sweep, then Phase 22 closure pass closing SEC-099. New findings filed: SEC-098 PSK identities/binders cardinality (Medium), **SEC-099 cipher_suites parity — PoC-PANIC-CONFIRMED, Confidential** (Medium, **CLOSED in same cycle**), SEC-100 PSK unbounded count (Low), SEC-101 parseExtSan stack truncation drift (Low), SEC-102 cookie cap 65535 vs ~40 (Info). SEC-079 + SEC-NEW-E and SEC-080 + SEC-NEW-B rolled in as bundled MRs. Cross-ref rows added for GAP-0143 (Cert-entry dup-ext, Low) and GAP-0144 (HRR dup-ext, Medium) — canonical = GAP-* per the SEC-082/GAP-0135 precedent.)
 > **Scope:** TLS 1.3/QUIC Implementation in Zig
-> **Review phase:** Cycle 8 / Phase 22 (post-sweep). **Posture: 0 Critical / 0 High open / 0 Medium open / 3 Low open (SEC-083 fuzz corpora, SEC-101 SAN truncation drift, GAP-0143 Cert-entry dup-ext cross-ref) + 0 Medium cross-ref / 0 Info open.** Phase 22 closures (this cycle): **SEC-099 (#340) cipher_suites parity** — `IllegalCipherSuites` typed error + alert mapping; regression at `tests/security/sec099_cipher_suites_parity.zig` (4 cases, formerly the `sec094_*_poc.zig` PoC). **SEC-079 (#295, confidential) + SEC-NEW-E** — bundled X.509 dup-extension gate in `parseExtensionsBlock` (`src/x509.zig:1090-1230`) with seen-OID rejection; the dup-pre-allocation rejection moots the errdefer-overwrite leak. Three in-file regressions cover dup-SAN, dup-NameConstraints (errdefer guard), and a distinct-extension positive control. **SEC-080 (#297) + SEC-NEW-B** — bundled QUIC preferred_address / stateless_reset_token dup gates and PreferredAddress.decode port-zero validation; the pre-decode dup gate eliminates the inner `connection_id` over-allocation (SEC-NEW-B CWE-401 corollary). Four in-file regressions: dup-token, dup-preferred-address with leak guard, all-zero address+port reject, and a `validateClientRole` invariant pin. **SEC-098 (#334) PSK identities/binders cardinality** — `parsePreSharedKey` now rejects mismatched cardinality with the new typed `error.PskBinderMismatch` (RFC 8446 §4.2.11), routed through the GAP-0138 alert path. Regression at `tests/security/sec098_psk_cardinality.zig` (3 cases). Phase 22 closures (prior): SEC-088 (#323) legacy_compression_methods enforcement, SEC-092 (subsumes SEC-078 #296) EE/SH duplicate-extension rejection, SEC-084 (#301) subsumed by QUAL-374 with disabled tests rewritten. Cycle 7 / Phase 20 prior: 11 new findings filed (SEC-074..SEC-084); SEC-065 / SEC-085 closed 2026-04-21 (Config.persistent_anti_replay_store wired with fail-closed semantics). Phase 14 / Phase 19 history retained below. SEC-077 closed 2026-04-21 (InsecureValidation sentinel + -Dtls-insecure-testing gate). SEC-076 closed 2026-04-21 (asn1.oidEqual helper + 11 sites migrated in ocsp.zig and sig.zig). SEC-075 closed 2026-04-21 (BOOLEAN parsing + RFC 5280 §4.2 reject of unknown critical extensions).
+> **Review phase:** Cycle 8 / Phase 22 (post-sweep). **Posture: 0 Critical / 0 High open / 0 Medium open / 2 Low open (SEC-083 fuzz corpora, SEC-101 SAN truncation drift) + 0 Medium cross-ref / 0 Info open.** Phase 22 closures (this cycle): **SEC-099 (#340) cipher_suites parity** — `IllegalCipherSuites` typed error + alert mapping; regression at `tests/security/sec099_cipher_suites_parity.zig` (4 cases, formerly the `sec094_*_poc.zig` PoC). **SEC-079 (#295, confidential) + SEC-NEW-E** — bundled X.509 dup-extension gate in `parseExtensionsBlock` (`src/x509.zig:1090-1230`) with seen-OID rejection; the dup-pre-allocation rejection moots the errdefer-overwrite leak. Three in-file regressions cover dup-SAN, dup-NameConstraints (errdefer guard), and a distinct-extension positive control. **SEC-080 (#297) + SEC-NEW-B** — bundled QUIC preferred_address / stateless_reset_token dup gates and PreferredAddress.decode port-zero validation; the pre-decode dup gate eliminates the inner `connection_id` over-allocation (SEC-NEW-B CWE-401 corollary). Four in-file regressions: dup-token, dup-preferred-address with leak guard, all-zero address+port reject, and a `validateClientRole` invariant pin. **SEC-098 (#334) PSK identities/binders cardinality** — `parsePreSharedKey` now rejects mismatched cardinality with the new typed `error.PskBinderMismatch` (RFC 8446 §4.2.11), routed through the GAP-0138 alert path. Regression at `tests/security/sec098_psk_cardinality.zig` (3 cases). Phase 22 closures (prior): SEC-088 (#323) legacy_compression_methods enforcement, SEC-092 (subsumes SEC-078 #296) EE/SH duplicate-extension rejection, SEC-084 (#301) subsumed by QUAL-374 with disabled tests rewritten. Cycle 7 / Phase 20 prior: 11 new findings filed (SEC-074..SEC-084); SEC-065 / SEC-085 closed 2026-04-21 (Config.persistent_anti_replay_store wired with fail-closed semantics). Phase 14 / Phase 19 history retained below. SEC-077 closed 2026-04-21 (InsecureValidation sentinel + -Dtls-insecure-testing gate). SEC-076 closed 2026-04-21 (asn1.oidEqual helper + 11 sites migrated in ocsp.zig and sig.zig). SEC-075 closed 2026-04-21 (BOOLEAN parsing + RFC 5280 §4.2 reject of unknown critical extensions).
 >
 > **Phase 20 banner:** Phase 3 re-audit surfaced a cluster of cert-chain and RNG integrity gaps. Highest risk: **SEC-074** (RNG return value discarded -> potential uninitialized key material under seccomp / EINTR; 9 sites in `src/tls13/context.zig`). Three cert-parser gaps (SEC-075 unknown critical ext silently accepted, SEC-076 OID suffix-match bypass — SEC-069 regression class in ocsp.zig + sig.zig, SEC-077 `allow_insecure` trust-bypass flag on public API). Medium tier extends SEC-066/068 duplicate-extension defenses to ServerHello/EncryptedExtensions (SEC-078), QUIC preferred_address TP (SEC-080), and X.509 extensions (SEC-079, confidential due to dual-SAN impersonation class). All new confidential issues filed under `confidentiality` + `confidence::confirmed`; public issues are regressions of already-disclosed classes (SEC-066, 068, 069). No RCE. No leaked secrets. No Critical-severity finding.
 
@@ -52,7 +51,7 @@ SEC-093/094/095/096/097 → **SEC-098/099/100/101/102**. The cross-ref rows use
 | SEC-100 | **24** | Low | [#345](https://gitlab.com/devnw/zig/tls/-/issues/345) | no | confirmed | `src/tls13/handshake_state.zig:337,352,369` | PSK identities/binders unbounded count (u16 wire field, no cap). 65535 × allocations per ClientHello = 5-10 MB heap pressure. Cap at 16. CWE-770. | **Closed** 2026-12-22 — a server looks up at most 16 identities (`max_considered_identities` in `src/tls13/context/psk_selection.zig`) and treats later ones as unknown. The parsed list has no count limit, but at 7 bytes or more per entry one extension holds at most about 9,400. Tests in `tests/security/protocol_rules.zig`. |
 | SEC-101 | **12** | Low | [#347](https://gitlab.com/devnw/zig/tls/-/issues/347) | no | confirmed | `src/x509.zig:666` (32 truncate) + `:943` (8 doc) | parseExtSan dNSName cap doc/code drift; silent truncation is a soft authentication-bypass surface. Harden to 8 + `error.TooManyDnsNames` OR fix the doc. CWE-1284. | **Open** |
 | SEC-102 | **8** | Info | [#349](https://gitlab.com/devnw/zig/tls/-/issues/349) | no | suspected | `src/tls13/messages/extensions/cookie.zig:152` | MAX_COOKIE_SIZE = 65535 vs realistic 40 bytes (built at `:256`). Tighten to MAX_COOKIE_ACCEPT_SIZE = 256. CWE-1284. | **Won't Do** 2026-12-22 — RFC 8446 §4.2.2 allows cookies up to 2^16-1 bytes, so a client must not refuse a long one, and a server accepts only its own 40-byte cookie. A cookie too long to echo is an error since 0.1.32. |
-| SEC-103 | **6** | Low | — (cross-ref only; canonical [GAP-0143](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/x509.zig` Certificate-entry parser | **Cross-ref pointer row.** Certificate-entry duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0143** per the SEC-082/GAP-0135 precedent (see GAP_ANALYSIS.md Phase 22 follow-up). Owned by gap-sync. | **Open** |
+| SEC-103 | **6** | Low | — (cross-ref only; canonical [GAP-0143](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/x509.zig` Certificate-entry parser | **Cross-ref pointer row.** Certificate-entry duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0143** per the SEC-082/GAP-0135 precedent (see GAP_ANALYSIS.md Phase 22 follow-up). Owned by gap-sync. | **Closed** (GAP-0143, 2026-05-02, commit `b2e58ac`; `src/tls13/messages/certificate.zig:217-234`) |
 | SEC-104 | **12** | Medium | — (cross-ref only; canonical [GAP-0144](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/tls13/context/hello_retry.zig` HRR parser | **Cross-ref pointer row.** HelloRetryRequest duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0144** per the SEC-082/GAP-0135 precedent. Owned by gap-sync. | **Closed** 2026-04-27 — canonical GAP-0144 closed (see `docs/GAP_ANALYSIS.md`). HRR parser at `src/tls13/context/hello_retry.zig:106-117` now rejects duplicates with `HandshakeError.DuplicateExtension`; regression at `tests/security/gap0144_hrr_dup_ext.zig` (3 cases). |
 
 ### SEC-079 / SEC-080 bundled rollups
@@ -280,17 +279,22 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 |-----------|------|--------|----------|-----------------|-------|
 | Critical  | 0    | 0      | 0        | 0               | 0     |
 | High      | 0    | 12     | 0        | 0               | 12    |
-| Medium    | 4    | 23     | 0        | 0               | 27    |
-| Low       | 3    | 29     | 4        | 0               | 36    |
+| Medium    | 0    | 27     | 0        | 0               | 27    |
+| Low       | 2    | 30     | 4        | 0               | 36    |
 | Info      | 0    | 5      | 2        | 3               | 10    |
-| **Total** | **7** | **69** | **6**   | **3**           | **85** |
+| **Total** | **2** | **74** | **6**   | **3**           | **85** |
 
 *Counts reflect Cycle 8 / Phase 22 follow-up sweep (2026-04-27):* **+5 SEC issues filed** (SEC-098 Medium, SEC-099 Medium [confidential, PoC-confirmed], SEC-100 Low, SEC-101 Low, SEC-102 Info → GitLab #334, #340, #345, #347, #349); **+2 cross-ref pointer rows** (SEC-103 → GAP-0143 Low, SEC-104 → GAP-0144 Medium; canonical = GAP-* per SEC-082/GAP-0135 precedent — counted as Open but no separate GitLab issue). Phase 22 prior: +2 Closed in same cycle (SEC-088, SEC-092). Cycle 7 / Phase 20 prior: +1 Closed (SEC-065 / SEC-085 — Config.persistent_anti_replay_store wired into 0-RTT accept path with fail-closed semantics). Cycle 6 / Phase 19 prior: +8 Closed (SEC-066, SEC-067, SEC-068, SEC-069, SEC-070, SEC-071, SEC-072, SEC-073).
 
-**Open breakdown (post-sweep):**
+*Corrected 2026-12-22:* SEC-079, SEC-080, SEC-098, SEC-099 and SEC-104 were
+already closed in their rows but still counted as open here, and SEC-103 closed
+with GAP-0143. The headings of SEC-049, SEC-050, SEC-052, SEC-054 and SEC-055
+said OPEN although the tables closed them on 2026-03-25. The counts cover only
+the entries in this ledger.
 
-- **Medium (4):** SEC-079 (#295, confidential, X.509 dup-ext + NEW-E rollup), SEC-080 (#297, QUIC preferred_address TP + NEW-B rollup), SEC-098 (#334, PSK cardinality), **SEC-099 (#340, confidential, cipher_suites parity — PoC-confirmed pre-auth panic)**, SEC-104 (cross-ref → GAP-0144 HRR dup-ext).
-- **Low (3):** SEC-083 (#300, fuzz corpora; comment with seed-replay 11-file plan added), SEC-101 (#347, SAN truncation drift), SEC-103 (cross-ref → GAP-0143 Cert-entry dup-ext).
+**Open breakdown (2026-12-22):**
+
+- **Low (2):** SEC-083 (#300, fuzz corpora), SEC-101 (#347, SAN truncation drift).
 - **Info (0).**
 
 **Note on cross-ref rows:** SEC-103 / SEC-104 are ledger-only pointer rows
@@ -298,7 +302,7 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 "Same as GAP-0135"). Canonical issues are GAP-0143 / GAP-0144 in the
 gap-sync ledger.
 
-**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Current posture: 0 Critical / 0 High / 4 Medium / 4 Low / 0 Info / 2 Cross-ref open.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
+**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Open in this ledger on 2026-12-22: 3 Low, 1 Info.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
 
 **Phase 11** added 5 new findings (SEC-057 through SEC-061) plus 3 info-only notes (NEW-SEC-04, NEW-SEC-05, NEW-SEC-08). As of 2026-04-18, 4 of the 5 new findings (SEC-057, SEC-058, SEC-059, SEC-060) are closed by in-branch remediation; SEC-061 remains open under its 180-day SLA.
 
@@ -1217,7 +1221,7 @@ pub fn x25519KeypairAndShared(peer_pub_opt: ?[32]u8) ... {
 
 ---
 
-#### SEC-050: Private key not zeroed on error in `startClientHandshake` (Medium, Risk 4.5) -- CLOSED 2026-03-25
+#### SEC-050: Private key not zeroed on error in `startClientHandshake` (Medium, Risk 4.5) -- CLOSED (2026-03-25)
 
 **Summary:** In `startClientHandshake`, the stack-local X25519 private key `priv` is not zeroed on early return at line 2143. Additionally, `self.client_priv` is not cleaned by errdefer on subsequent `try` failures at lines 2165-2226. The same pattern exists in `sendClientHello2` at line 1561.
 
@@ -1275,7 +1279,7 @@ Same pattern in `sendClientHello2` at `context.zig:1561`.
 
 ---
 
-#### SEC-055: `client_priv` retained after DH computation (Low, Risk 2.0) -- CLOSED 2026-03-25
+#### SEC-055: `client_priv` retained after DH computation (Low, Risk 2.0) -- CLOSED (2026-03-25)
 
 **Summary:** After `scalarmult` succeeds at `context.zig:2317-2343`, the X25519 private key remains stored in `self.client_priv` within the Context struct until `deinit()` is called. The private key is no longer needed after the shared secret is computed but continues to occupy memory for the remaining connection lifetime.
 
@@ -1427,7 +1431,7 @@ pub fn validateChain(alloc: std.mem.Allocator, chain_der: []const []const u8, ..
 
 ---
 
-#### SEC-054: Memory leak in `parseClientHello` on error paths (Low, Risk 2.0) -- CLOSED 2026-03-25
+#### SEC-054: Memory leak in `parseClientHello` on error paths (Low, Risk 2.0) -- CLOSED (2026-03-25)
 
 **Summary:** In `parseClientHello` at `client_hello.zig:295-497`, several slices are allocated during parsing (extensions, cipher suites, etc.) but there are no `errdefer` statements to free them if a subsequent allocation or parse step fails. On repeated malformed ClientHello messages, this creates a memory leak.
 
@@ -1819,7 +1823,7 @@ comptime {
 
 ---
 
-#### SEC-049: Missing `@compileError` guards on 4 trace flags (Low, Risk 2.0) -- OPEN
+#### SEC-049: Missing `@compileError` guards on 4 trace flags (Low, Risk 2.0) -- CLOSED (2026-03-25)
 
 **Summary:** Four trace flags lack the `@compileError` guard that `secret_trace_enabled` and `handshake_trace_enabled` in `context.zig` already have: `engine_trace_enabled` at `engine.zig:114`, `transcript_trace_enabled` at `transcript.zig:78`, `messages_trace_enabled` at `messages.zig:17`, and `ocsp_trace_enabled` at `ocsp.zig:22`. Currently mitigated because `debugPrint` is a no-op in release builds, but this is a defense-in-depth gap if the logger implementation is ever replaced.
 
@@ -1967,7 +1971,7 @@ if (seq_len + 2 >= 128) return error.Encode;
 
 ---
 
-#### SEC-052: ASN.1 `readInteger` silent truncation >8 bytes (Low, Risk 1.5) -- OPEN
+#### SEC-052: ASN.1 `readInteger` silent truncation >8 bytes (Low, Risk 1.5) -- CLOSED (2026-03-25)
 
 **Summary:** The `readInteger` function in `asn1.zig:465-474` reads ASN.1 INTEGER values into a `u64` (8 bytes). If the encoded integer exceeds 8 bytes, the function silently truncates by only reading the last 8 bytes. Current callers only use this for small integer fields (version numbers, serial number components), so this is not exploitable today.
 

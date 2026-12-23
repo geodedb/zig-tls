@@ -7,6 +7,16 @@ Originally proposed 2026-04-21; adopted in Phase 22 gap-close after the
 README + RUNBOOK guidance landed and the perf-bench regression guard
 was confirmed in `tests/bench.zig`.
 
+> **Correction (2026-12-22).** The decision stands, but the numbers below are
+> unmeasured. The repository has no full-handshake benchmark (PERF-232), so
+> neither "<2 ms on Ed25519 and RSA-2048" nor "2-3 ms on P-256" was ever shown.
+> The 400-1000 µs and BoringSSL 30-80 µs figures, and the ratios derived from
+> them, have no recorded measurement either. `tests/bench.zig` times the verify
+> operations alone. No CI job runs it, so nothing alerts on a regression
+> (PERF-236); `zig build bench-check-baseline` is a manual check. RSA-2048 is
+> also no option for a server in the default build, which cannot sign with RSA
+> keys (`docs/FIPS.md` §4). README and RUNBOOK have been corrected accordingly.
+
 ## Context
 
 The 2026-04-21 audit (Cycle 7 / Phase 20) re-confirmed PERF-229: Zig
@@ -79,11 +89,11 @@ this ADR if/when a volunteer proposes a nistz256 port.
   `status::wont-fix-yet` and link to this ADR.
 - Add `docs/RUNBOOK.md` §Performance guidance block.
 - Add `README.md` §Performance note under the existing Status table.
-- If a nistz256 port ever lands, update to ADR-0003 (supersede this one).
+- If a nistz256 port ever lands, write a new ADR that supersedes this one.
 
 ## References
 
-- `src/sig.zig:648-654, 731-739` — ECDSA-P256 verify sites
+- `src/sig.zig` `verifyEcdsaP256Sha256` — ECDSA-P256 verify
 - `tests/bench.zig` — `benchEcdsaP256Verify`
 - `docs/PERF_GAP_ANALYSIS.md` — PERF-229 entry
 - GitLab issue #243
