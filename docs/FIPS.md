@@ -73,7 +73,7 @@ module.
 | HKDF-Expand-Label | std `HkdfShaXXX.expand` | OpenSSL EVP_KDF "HKDF" `MODE=EXPAND_ONLY` via `Kdf.hkdfExpand` |
 | HKDF-Extract / HMAC | std | OpenSSL HMAC / HKDF |
 | CSPRNG (`entropy.fillRandom`) | platform `randomSecure` | SP 800-90A DRBG via `Csprng.bytes` (fail-closed) |
-| CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`. **ML-DSA** is not negotiated: only the `sig` functions support it (see §4) |
+| CertificateVerify sigs (handshake) | std table | classical (Ed25519/ECDSA/RSA-PSS) routed through `cb.Sig` via `fromPublicBytes`/`fromPrivateBytes`, and `fromEcPrivateScalar` for our own ECDSA key. **ML-DSA** is not negotiated: only the `sig` functions support it (see §4) |
 | Signatures on certificates, CRLs and OCSP responses (`verifySignedData`) | std.crypto (Ed25519/ECDSA/RSA-PKCS#1/RSA-PSS) | all through the FIPS provider, none through std.crypto (see §8); **ML-DSA** too |
 | RSA keys that verify signatures | 2048, 3072 or 4096 bits (more exactly, a modulus of 256, 384 or 512 bytes); odd exponents from 3 | any length from 2048 to 4096 bits; odd exponents from 65537 (FIPS 186-5) |
 | Compressed EC points | refused everywhere | the leaf key that verifies CertificateVerify may be compressed, because the provider decodes the whole SPKI. Issuer keys may not, as in the default build. RFC 5480 §2.2 allows both forms in certificates. Key shares are not affected: neither build negotiates a NIST curve |
