@@ -3630,7 +3630,7 @@ pub const Context = struct {
             server_name,
             self.config.allow_insecure,
             self.cached_trust_store,
-            self.config.trusted_ca_der orelse &.{},
+            self.config.trusted_ca_der,
         );
         defer chain_parsed.deinit(self.allocator);
         const leaf_parsed = &chain_parsed.leaf;
@@ -3783,8 +3783,7 @@ pub const Context = struct {
             // SONNY-6457: with configured anchors (trusted_ca_der), trust only
             // them and complete a leaf-only client chain from them, as the
             // server-certificate path does.
-            const client_anchors = self.config.trusted_ca_der orelse &.{};
-            var client_parsed = (if (client_anchors.len > 0)
+            var client_parsed = (if (self.config.trusted_ca_der) |client_anchors|
                 cert_handlers.validateClientChainLeafAndIssuer(self.allocator, chain, now_unix, client_anchors)
             else
                 x509.validateChainReturnLeafAndIssuer(
