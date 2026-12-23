@@ -468,8 +468,10 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     // the slices so the temporary ArrayList `defer deinit` path runs cleanly.
     if (identities.items.len != binders.items.len) return error.PskBinderMismatch;
 
+    const owned_identities = try identities.toOwnedSlice(ctx.alloc);
+    errdefer ctx.alloc.free(owned_identities);
     ctx.ch.pre_shared_key = PreSharedKey{
-        .identities = try identities.toOwnedSlice(ctx.alloc),
+        .identities = owned_identities,
         .binders = try binders.toOwnedSlice(ctx.alloc),
     };
     // NOTE: the outer parse loop sets `psk_seen = true` immediately after

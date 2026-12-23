@@ -334,29 +334,11 @@ pub const ClientHelloInfo = struct {
         const key_bytes_ref = reslice.into(raw_copy, body, key_share.key_exchange);
         const tp_ref = reslice.intoOpt(raw_copy, body, parsed.quic_transport_parameters);
 
-        // Take ownership of the owned inner lists — move, don't copy.
-        const cipher_suites_owned = parsed.cipher_suites;
-        parsed.cipher_suites = &.{};
-
-        var sigalgs_owned: ?[]tls13_full.SignatureScheme = null;
-        if (parsed.signature_algorithms) |algs| {
-            sigalgs_owned = algs;
-            parsed.signature_algorithms = null;
-        }
-
         // ALPN: outer array is owned; inner slices are views into body → reslice to raw.
-        var alpn_owned: ?[][]u8 = null;
-        if (parsed.alpn_list) |list| {
-            const dest = try allocator.alloc([]u8, list.len);
-            errdefer allocator.free(dest);
-            var i: usize = 0;
-            while (i < list.len) : (i += 1) {
-                dest[i] = reslice.into(raw_copy, body, list[i]);
-            }
-            // Free parsed's outer array; inner slices are views we just resliced.
-            allocator.free(list);
-            parsed.alpn_list = null;
-            alpn_owned = dest;
+        const alpn_owned: ?[][]u8 = if (parsed.alpn_list) |list| try allocator.alloc([]u8, list.len) else null;
+        errdefer if (alpn_owned) |dest| allocator.free(dest);
+        if (alpn_owned) |dest| {
+            for (dest, parsed.alpn_list.?) |*to, from| to.* = reslice.into(raw_copy, body, from);
         }
 
         // PSK identities + binders: keep duped for security isolation.
@@ -412,8 +394,8 @@ pub const ClientHelloInfo = struct {
         const info = ClientHelloInfo{
             .random = parsed.random,
             .session_id = session_id_ref,
-            .cipher_suites = cipher_suites_owned,
-            .signature_algorithms = sigalgs_owned,
+            .cipher_suites = parsed.cipher_suites,
+            .signature_algorithms = parsed.signature_algorithms,
             .supported_versions = versions_ref,
             .key_share = .{ .group = key_share.group, .key = key_bytes_ref, .raw_group_code = key_share.raw_group_code },
             .quic_transport_parameters = tp_ref,
@@ -425,7 +407,10 @@ pub const ClientHelloInfo = struct {
             .raw = raw_copy,
         };
 
-        // `parsed` now has moved-out fields nulled; this call cleans up anything else.
+        // `info` owns these two lists now. Nothing can fail from here on, so
+        // no error path frees them twice or not at all.
+        parsed.cipher_suites = &.{};
+        parsed.signature_algorithms = null;
         freeParsedClientHello(allocator, &parsed);
         return info;
     }
