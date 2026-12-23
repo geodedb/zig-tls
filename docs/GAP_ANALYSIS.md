@@ -1,6 +1,6 @@
 # GAP Analysis
 
-> **Last updated:** 2026-12-22 (code check at c4ccc20, see below). Previously: 2026-04-27 (Cycle 9 / Phase 4 gap-issue-tracker sync — moved GAP-0106 (Low, bench 0.16 API drift) and GAP-0110 (Medium, EE 10-level nesting) to RESOLVED; refreshed evidence on GAP-0132/0135/0136; scope-reduced GAP-0137 with sub-of pointer to GAP-0141; filed 5 new opens: GAP-0140 (#304), GAP-0141 (#305), GAP-0142 (#342), GAP-0143 (#339), GAP-0144 (#336). Per-domain conflict resolution: dup-ext family canonical = GAP-*with SEC-* cross-ref pointers. Previous: 2026-04-27 (Cycle 8 / Phase 22 gap-close — 3 GAP closures: GAP-0131 (#267) via `src/parallel.zig` deletion + 0.2.0 bump, GAP-0138 (#302) RFC 8446 §6.2 fatal-alert-on-handshake-error wired, GAP-0139 (#303) CertificateRequest level + post-handshake-auth gate. See `GAP_ANALYSIS_RESOLVED.md` "Cycle 8 / Phase 22" for evidence. Previous: 2026-04-21 (Cycle 7 / Phase 20 gap-detector sync — 5 substantive GAPs filed (GAP-0131..GAP-0135), 1 wishlist GAP-0136, 1 ledger-only GAP-0137; two stale Open ledger rows (Row 63 GAP-0097, Row 65 GAP-0098) superseded by GAP-0131 / GAP-0137 after evidence drift audit. GitLab issues: [#267](https://gitlab.com/devnw/zig/tls/-/work_items/267) GAP-0131, [#268](https://gitlab.com/devnw/zig/tls/-/work_items/268) GAP-0132, [#269](https://gitlab.com/devnw/zig/tls/-/work_items/269) GAP-0133, [#270](https://gitlab.com/devnw/zig/tls/-/work_items/270) GAP-0134, [#273](https://gitlab.com/devnw/zig/tls/-/work_items/273) GAP-0135, [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274) GAP-0136.) Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — 17 QUAL/SEC/PERF items closed + 1 QUAL Won't-Do across other ledgers; NO GAP-* items touched that cycle. See `docs/QUALITY_GAP_ANALYSIS.md`, `docs/SECURITY_GAP_ANALYSIS.md`, and `docs/PERF_GAP_ANALYSIS.md` Cycle 6 / Phase 19 sections for detail. Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion + QUAL-317 decomposition; QUAL-116 filed as [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open.)
+> **Last updated:** 2026-12-23 (open rows checked at d00361b, see below). Previously: 2026-04-27 (Cycle 9 / Phase 4 gap-issue-tracker sync — moved GAP-0106 (Low, bench 0.16 API drift) and GAP-0110 (Medium, EE 10-level nesting) to RESOLVED; refreshed evidence on GAP-0132/0135/0136; scope-reduced GAP-0137 with sub-of pointer to GAP-0141; filed 5 new opens: GAP-0140 (#304), GAP-0141 (#305), GAP-0142 (#342), GAP-0143 (#339), GAP-0144 (#336). Per-domain conflict resolution: dup-ext family canonical = GAP-*with SEC-* cross-ref pointers. Previous: 2026-04-27 (Cycle 8 / Phase 22 gap-close — 3 GAP closures: GAP-0131 (#267) via `src/parallel.zig` deletion + 0.2.0 bump, GAP-0138 (#302) RFC 8446 §6.2 fatal-alert-on-handshake-error wired, GAP-0139 (#303) CertificateRequest level + post-handshake-auth gate. See `GAP_ANALYSIS_RESOLVED.md` "Cycle 8 / Phase 22" for evidence. Previous: 2026-04-21 (Cycle 7 / Phase 20 gap-detector sync — 5 substantive GAPs filed (GAP-0131..GAP-0135), 1 wishlist GAP-0136, 1 ledger-only GAP-0137; two stale Open ledger rows (Row 63 GAP-0097, Row 65 GAP-0098) superseded by GAP-0131 / GAP-0137 after evidence drift audit. GitLab issues: [#267](https://gitlab.com/devnw/zig/tls/-/work_items/267) GAP-0131, [#268](https://gitlab.com/devnw/zig/tls/-/work_items/268) GAP-0132, [#269](https://gitlab.com/devnw/zig/tls/-/work_items/269) GAP-0133, [#270](https://gitlab.com/devnw/zig/tls/-/work_items/270) GAP-0134, [#273](https://gitlab.com/devnw/zig/tls/-/work_items/273) GAP-0135, [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274) GAP-0136.) Previous: 2026-04-20 (Cycle 6 / Phase 19 gap-closure — 17 QUAL/SEC/PERF items closed + 1 QUAL Won't-Do across other ledgers; NO GAP-* items touched that cycle. See `docs/QUALITY_GAP_ANALYSIS.md`, `docs/SECURITY_GAP_ANALYSIS.md`, and `docs/PERF_GAP_ANALYSIS.md` Cycle 6 / Phase 19 sections for detail. Cycle 6 / Phase 18 sync preceded: QUAL-069/QUAL-073/QUAL-091 closed as subsumed by engine.zig deletion + QUAL-317 decomposition; QUAL-116 filed as [#242](https://gitlab.com/devnw/zig/tls/-/work_items/242); QUAL-315 promoted Deferred → Open.)
 > **Reviewer:** Codex (Adversarial Security Review) + Claude Code (Audit + Implementation)
 > **Scope:** TLS 1.3/QUIC Implementation in Zig
 >
@@ -20,13 +20,13 @@
 | Critical | 8        | 8      | 0        | 0          | 0    |
 | High     | 24       | 24     | 0        | 0          | 0    |
 | Medium   | 52       | 50     | 1        | 1          | 0    |
-| Low      | 58       | 51     | 6        | 1          | 2    |
-| **Total**| **142**  | **134**| **7**    | **2**      | **2** |
+| Low      | 59       | 51     | 6        | 1          | 3    |
+| **Total**| **143**  | **134**| **7**    | **2**      | **3** |
 
-The Open column was recounted on 2026-12-22. The other columns date from
+The Open column was recounted on 2026-12-23. The other columns date from
 2026-04-27 and were not recounted; they do not add up with it.
 
-### Code check at c4ccc20 (2026-12-22)
+### Code check at c4ccc20 (2026-12-22), open rows again at d00361b (2026-12-23)
 
 This covers the entries listed as open in this ledger.
 
@@ -37,6 +37,7 @@ This covers the entries listed as open in this ledger.
 | GAP-0140 | Fixed after this check | Moved to `docs/GAP_ANALYSIS_RESOLVED.md` |
 | GAP-0141 | Open | `src/quic_transport_params.zig:111-112`; no caller |
 | GAP-0137 | Open only through GAP-0141 | |
+| GAP-0146 | Open; new on 2026-12-23 | `hash_kind` in `src/tls13/context.zig`; no hash field beside `Config.external_psk` |
 | HIGH-006 (#37) | Closed, but not by the 2026-01-30 change | See the correction in that section |
 
 ### Cycle 9 / Phase 4 Net Delta (2026-04-27 gap-issue-tracker sync)
@@ -129,11 +130,11 @@ Phase 10 gap-detector identified 5 new findings. 2 closed, 1 won't-do, 2 remain 
    - Files: `tests/conformance/boringssl/psk_handshake.zig:87`
 2. GAP-0096 (Low, Docs): **CLOSED** -- Updated README test counts (853->1000), Zig version (0.14.0+->0.15.1).
    - Files: `README.md:81,85-88,97`
-3. GAP-0097 (Medium, Code Quality): **OPEN** -- parallel module (`src/parallel.zig`, 1,016 lines) built but never
+3. GAP-0097 (Medium, Code Quality): **OPEN** then, since superseded by GAP-0131 (closed) -- parallel module (`src/parallel.zig`, 1,016 lines) built but never
    imported by any runtime code path. Only available to test targets via `build.zig:227`. Either wire
    into `lib.zig` public API, mark as experimental, or remove.
    - Files: `src/parallel.zig`, `build.zig:227`
-4. GAP-0098 (Low, Code Quality): **OPEN** -- 7 unused public symbols -- `updateQuicSecret`/`updateQuicSecretHash`
+4. GAP-0098 (Low, Code Quality): **OPEN** then, since closed by GAP-0122 except for GAP-0141 -- 7 unused public symbols -- `updateQuicSecret`/`updateQuicSecretHash`
    (`key_schedule.zig:619/197`), `deinitPool` (`parallel.zig:96`), `EncryptedExtensionsView`
    (`tls13_full.zig:138`), `encodeWithLen` (`varint.zig:207`), `RECOMMENDED_COOKIE_SIZE`
    (`cookie.zig:84`), 3 varint re-exports (`quic_transport_params.zig:111-113`).
@@ -1216,6 +1217,18 @@ All 11 remaining open issues from the third review have been implemented:
 - **Labels:** `gap`, `rfc::8446`, `severity::medium`, `priority::medium`, `type::security`, `cwe::345`
 - **Created:** 2026-05-02
 - **Resolved:** 2026-05-02
+
+### GAP-0146: An external PSK follows the hash of the first cipher suite [OPEN]
+
+- **Category:** Bug / Interoperability
+- **Severity:** Low
+- **Status:** Open (2026-12-23)
+- **Requirement source:** RFC 8446 §4.2.11: an external PSK is tied to one hash, SHA-256 if none was agreed.
+- **Current state (evidence):** `src/tls13/config.zig` has `external_psk` but no field for its hash. A client computes the binder with the hash of its first configured cipher suite (`src/tls13/context.zig`, `offeredPskHash`).
+- **Impact/Risk:** A client whose first suite uses SHA-384 cannot use a PSK that was agreed for SHA-256. The handshake then needs a certificate or fails.
+- **Workaround:** List a suite with the hash of the PSK first.
+- **Acceptance criteria:** The application can state the hash, SHA-256 is the default, and the PSK is not used with a suite of another hash.
+- **Created:** 2026-12-23
 
 ### GAP-0141: Dead `encodeVarint`/`decodeVarint` re-exports in src/quic_transport_params.zig [OPEN]
 

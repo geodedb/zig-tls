@@ -5,6 +5,47 @@
 
 ---
 
+## Ledger check (2026-12-23)
+
+### PERF-214: parseCertSignature fallback re-walks full DER [CLOSED]
+
+- **Issue:** [#169](https://gitlab.com/devnw/zig/tls/-/issues/169)
+- **Category:** Performance
+- **Resolution:** `parseCert` fails if it cannot read the signature, so the fields are always
+  set and the fallback is gone.
+- **Evidence:** 62d5e9f; `src/x509.zig` (`parseCert`, `validateSignatureChain`)
+- **Resolved date:** 2026-12-22
+
+### PERF-242: Extra copy of the key in AeadCipher.init [CLOSED]
+
+- **Issue:** [#287](https://gitlab.com/devnw/zig/tls/-/issues/287)
+- **Category:** Performance
+- **Resolution:** `AeadCipher.initInPlace` writes the key straight into its destination. `init`
+  builds on it and still returns the cipher by copy. The time saved was not measured.
+- **Evidence:** 480dfec; `src/record/aead.zig`, test "initInPlace leaves no copy of the key on
+  the stack"
+- **Resolved date:** 2026-12-22
+
+### QUAL-333: CHANGELOG without the removal of Engine [CLOSED]
+
+- **Issue:** [#204](https://gitlab.com/devnw/zig/tls/-/work_items/204)
+- **Category:** Docs
+- **Resolution:** `CHANGELOG.md` names the removal under 0.1.2, the first tag without `Engine`.
+  The parallel and anti-replay changes were already there.
+- **Evidence:** 4ae8ac7; `CHANGELOG.md`
+- **Resolved date:** 2026-12-23
+
+### QUAL-378: Deep nesting in parseExtNameConstraints [CLOSED]
+
+- **Issue:** [#344](https://gitlab.com/devnw/zig/tls/-/work_items/344)
+- **Category:** Readability
+- **Resolution:** The function now only maps errors. `parseNameConstraints` does the work with
+  early returns, at most four levels deep instead of six.
+- **Evidence:** `src/x509.zig`
+- **Resolved date:** 2026-12-23
+
+---
+
 ## Certificate review (2026-12-23)
 
 ### SEC-105: Trust anchors recognised by their key alone [CLOSED]

@@ -1,6 +1,6 @@
 # Performance Gap Analysis
 
-> **Last updated:** 2026-12-22 (code check at c4ccc20, see below). Previously: 2026-04-27 (Cycle 9 / Phase 23 perf-issue-tracker — filed PERF-256..PERF-261 (6 new findings: P1 baseline JSON, P2 AEAD throughput SLO obs, P3 finalize repetition, P3 bench-allocs gaps, Info doc hygiene x2). Closed PERF-233 + PERF-235 as Won't-Do/subsumed (parallel.zig deleted). Closed PERF-239 as not-a-bug (lockHash already at earliest possible scheduling point). Refreshed evidence-path columns for PERF-005 / PERF-209 / PERF-230 to `n/a (parallel.zig deleted commit 14b73a6, GAP-0131)`. Reconciled PERF-023 (Open → Closed) + PERF-040 (Open → Won't Do) status across 4 doc surfaces. ARCHITECTURE.md:42 directory-tree entry deleted. Cycle 8 / Phase 22 previously closed PERF-229 (P0, ADR-0002 Accepted, commit 25c3690), PERF-237 (P2, parallel.zig deletion + 0.2.0 bump, commit 14b73a6, cross-closes GAP-0131 + cascaded #180/#190/#195/#200/#248/#263/#267/#278), PERF-249 (P1, outbound CryptoBuffer pre-size, commit 2502b80), PERF-255 (P1, PSK-binder transcript clone, commit 6298477). Previous: 2026-04-21 (Cycle 7 / Phase 20 — filed PERF-237..PERF-246 (10 new findings) against Phase 3 deep-review. Parallel.zig deletion verdict (PERF-237) cross-references GAP-0131 (#267). getrandom batching (PERF-238) cross-references SEC-074. PERF-229 (P0, ECDSA-P256 stdlib) confirmed Open pending ADR. PERF-210 demoted to Info (already filed `severity::info`; auto-vectorizes under ReleaseFast). Cycle 6 / Phase 19 previously closed PERF-230, PERF-231, PERF-234.)
+> **Last updated:** 2026-12-23 (open rows checked at d00361b, see below). Previously: 2026-04-27 (Cycle 9 / Phase 23 perf-issue-tracker — filed PERF-256..PERF-261 (6 new findings: P1 baseline JSON, P2 AEAD throughput SLO obs, P3 finalize repetition, P3 bench-allocs gaps, Info doc hygiene x2). Closed PERF-233 + PERF-235 as Won't-Do/subsumed (parallel.zig deleted). Closed PERF-239 as not-a-bug (lockHash already at earliest possible scheduling point). Refreshed evidence-path columns for PERF-005 / PERF-209 / PERF-230 to `n/a (parallel.zig deleted commit 14b73a6, GAP-0131)`. Reconciled PERF-023 (Open → Closed) + PERF-040 (Open → Won't Do) status across 4 doc surfaces. ARCHITECTURE.md:42 directory-tree entry deleted. Cycle 8 / Phase 22 previously closed PERF-229 (P0, ADR-0002 Accepted, commit 25c3690), PERF-237 (P2, parallel.zig deletion + 0.2.0 bump, commit 14b73a6, cross-closes GAP-0131 + cascaded #180/#190/#195/#200/#248/#263/#267/#278), PERF-249 (P1, outbound CryptoBuffer pre-size, commit 2502b80), PERF-255 (P1, PSK-binder transcript clone, commit 6298477). Previous: 2026-04-21 (Cycle 7 / Phase 20 — filed PERF-237..PERF-246 (10 new findings) against Phase 3 deep-review. Parallel.zig deletion verdict (PERF-237) cross-references GAP-0131 (#267). getrandom batching (PERF-238) cross-references SEC-074. PERF-229 (P0, ECDSA-P256 stdlib) confirmed Open pending ADR. PERF-210 demoted to Info (already filed `severity::info`; auto-vectorizes under ReleaseFast). Cycle 6 / Phase 19 previously closed PERF-230, PERF-231, PERF-234.)
 > **Scope:** TLS 1.3/QUIC Implementation in Zig
 > **Target:** <2ms handshake, <100KB memory per connection (goals; neither has been measured, see PERF-232 and PERF-245)
 > **Methodology:** Static code analysis, allocation pattern review, hot-path tracing
@@ -15,12 +15,12 @@
 | P0          | 7     | 5      | 0    | 2         | 0        | 0        | 0       |
 | P1          | 17    | 15     | 1    | 0         | 1        | 0        | 0       |
 | P2          | 42    | 33     | 2    | 2         | 5        | 0        | 0       |
-| P3          | 31    | 22     | 8    | 0         | 1        | 0        | 0       |
+| P3          | 31    | 24     | 6    | 0         | 1        | 0        | 0       |
 | Info        | 5     | 3      | 1    | 0         | 1        | 0        | 0       |
 | Blocker     | 1     | 1      | 0    | 0         | 0        | 0        | 0       |
-| **Total**   |**103**| **79** | **12**| **4**   | **8**    | **0**    | **0**   |
+| **Total**   |**103**| **81** | **10**| **4**   | **8**    | **0**    | **0**   |
 
-### Code check at c4ccc20 (2026-12-22)
+### Code check at c4ccc20 (2026-12-22), open rows again at d00361b (2026-12-23)
 
 This covers every row that was still marked open or deferred. Open was
 recounted; Closed is what remains of each row's total. Time savings quoted for
@@ -30,20 +30,20 @@ measurement.
 **Rows corrected to closed:** PERF-026, PERF-208, PERF-213, PERF-215, PERF-218,
 PERF-239, PERF-240. **Reopened:** PERF-217.
 
+**Fixed since, moved to `docs/GAP_ANALYSIS_RESOLVED.md`:** PERF-214, PERF-242.
+
 | ID | Sev | Still open because |
 |----|-----|--------------------|
 | PERF-232 | P1 | No full-handshake benchmark; `tests/bench.zig` times single operations |
-| PERF-236 | P2 | `zig build bench-check-baseline` exists (`build.zig:1976`), but no CI job runs it |
+| PERF-236 | P2 | `zig build bench-check-baseline` exists (`build.zig`), but no CI job runs it |
 | PERF-245 | P2 | No size assertion on `Context` and no per-connection memory benchmark |
-| PERF-214 | P3 | Fallback walk still in `parseCertSignature`, `src/x509.zig:1962` |
-| PERF-217 | P3 | Handshake outbound buffer starts empty, `src/tls13/context.zig:1802`, `:1815` |
-| PERF-242 | P3 | `src/record/aead.zig:216-242`; whether the copy is elided was never checked |
-| PERF-243 | P3 | `copyForwards` in `src/tls13/context.zig:547` and `src/tls13/handshake_state.zig:167` |
+| PERF-217 | P3 | `CryptoBuffer.init` allocates nothing; the outbound buffer grows by exactly what each message needs (`src/tls13/context.zig`, PERF-249 comments) |
+| PERF-243 | P3 | `copyForwards` when a `CryptoBuffer` is compacted, in `src/tls13/context.zig` and `src/tls13/handshake_state.zig` |
 | PERF-244 | P3 | No `@branchHint` in `src/` |
-| PERF-246 | P3 | Heap list for `supported_groups`, `src/tls13/messages/client_hello_handlers.zig:148`. `std.BoundedArray` is gone in Zig 0.16; use a fixed array |
-| PERF-257 | P3 | 13 `finalize` calls in `src/tls13/context.zig` |
+| PERF-246 | P3 | Heap list in `parseSupportedGroups`, `src/tls13/messages/client_hello_handlers.zig`. `std.BoundedArray` is gone in Zig 0.16; use a fixed array |
+| PERF-257 | P3 | 15 `finalize` calls in `src/tls13/context.zig`, without its tests |
 | PERF-259 | P3 | `tests/bench_allocs.zig` covers only `ClientHelloInfo.parse` |
-| PERF-210 | Info | Per-byte loop, `src/record/aead.zig:865-877`; vectorization never checked |
+| PERF-210 | Info | Per-byte loop in `xorNonce`, `src/record/aead.zig`; vectorization never checked |
 
 *Counts reflect Cycle 7 / Phase 20 perf-issue-tracker (2026-04-21):* +10 newly filed (PERF-237 P2 parallel.zig deletion, PERF-238 P1 getrandom batching, PERF-239 P2 lockHash pre-CH, PERF-240 P2 scratch arena, PERF-241 P3 buildFinished dupe, PERF-242 P3 AeadCipher.init memcpy, PERF-243 P3 compact @memcpy, PERF-244 P3 @branchHint, PERF-245 P2 Context sizeOf guard, PERF-246 P3 BoundedArray supported_groups). PERF-210 ledger state confirmed Info (auto-vectorized). Cycle 6 / Phase 19 previously closed PERF-230, PERF-231, PERF-234. Cycle 5 / Phase 17 previously filed PERF-229..PERF-236 (8 items). Cycle 4 / Phase 16 closed PERF-218. Cycle 2 / Phase 14 closed 7 items. Phase 13 previously added +12 Closed and +1 Won't-Do.
 
@@ -270,7 +270,7 @@ Context driver (production) is well-optimized with zero-alloc appendOutboundFram
 | PERF-211 | Info | 0.5 | [!183](https://gitlab.com/devnw/zig/tls/-/issues/183) | **Won't Do** -- Zig/LLVM NRVO already elides the `[12]u8` return copy at `src/record/aead.zig:286,579` into the caller stack slot. No remediation needed; closing as false positive with measured rationale. |
 | PERF-212 | Resolved | -- | [!163](https://gitlab.com/devnw/zig/tls/-/issues/163) | **Resolved** -- `tests/bench.zig` already ported to Zig 0.16 clock API (commit 17b508c). Phase 12 baseline confirms `zig build bench` runs green end-to-end. |
 | PERF-213 | P3 | 3.5 | [!165](https://gitlab.com/devnw/zig/tls/-/issues/165) | O(N^2) name-constraint accumulation in validateChain; 2 fresh ArrayLists per iter. Fix: top-down single-pass. `confidence::confirmed`. |
-| PERF-214 | P3 | 3.0 | [!169](https://gitlab.com/devnw/zig/tls/-/issues/169) | parseCertSignature fallback re-walks full DER when parseCert's best-effort extraction left fields empty. Fix: fail-loud. |
+| PERF-214 | P3 | 3.0 | [!169](https://gitlab.com/devnw/zig/tls/-/issues/169) | parseCertSignature fallback re-walks full DER when parseCert's best-effort extraction left fields empty. Fix: fail-loud. **Closed 2026-12-22 (62d5e9f).** |
 | PERF-215 | P3 | 2.5 | [!172](https://gitlab.com/devnw/zig/tls/-/issues/172) | HRR second-CH path re-runs full 14-alloc parse. Folds into PERF-201 fix. |
 | PERF-216 | P3 | 4.0 | [!177](https://gitlab.com/devnw/zig/tls/-/issues/177) | SHA-384 transcript updates wasted on pre-lockHash ClientHellos. Fix: speculative SHA-256 lock. `confidence::suspected`. |
 | PERF-217 | P3 | 3.0 | [!179](https://gitlab.com/devnw/zig/tls/-/issues/179) | CryptoBuffer.outbound starts empty -> 3-6 reallocs during server flight. Fix: ensureTotalCapacity(4096) for .Handshake. `confidence::suspected`. |
@@ -357,7 +357,7 @@ Remaining PERF-208..211, PERF-213..218 are out of this plan's scope and remain O
 | 58 | PERF-211 | Info | 0.5 | deriveNonce NRVO confirmed (close) | app | `src/record/aead.zig:286,579` | None -- NRVO elides the copy | [#183](https://gitlab.com/devnw/zig/tls/-/issues/183) | Close as false positive | Claude | Backlog | Close candidate |
 | 59 | PERF-212 | Blocker | -- | `zig build bench` broken (std.time.Timer / graph.environ_map drift) | ci | `build.zig` + `tests/bench.zig` | N/A -- blocks empirical validation | [#163](https://gitlab.com/devnw/zig/tls/-/issues/163) | `tests/bench.zig` ported to Zig 0.16 clock API via `std.posix.system.clock_gettime` wrapper. `zig build bench -Doptimize=ReleaseFast` runs end-to-end. `graph.environ_map` drift was a false alarm. Commit: 17b508c | Claude | 2026-04-18 | Closed |
 | 60 | PERF-213 | P3 | 3.5 | O(N^2) name-constraint accumulation in validateChain | app | `src/x509.zig:1693-1743` | ~50-200ns/chain (2 fresh ArrayLists per iter) | [#165](https://gitlab.com/devnw/zig/tls/-/issues/165) | Top-down single-pass accumulation | git blame owner | Backlog | Closed (commits 080b01e, a878287) |
-| 61 | PERF-214 | P3 | 3.0 | parseCertSignature fallback re-walks full DER | app | `src/x509.zig:1756-1767`, `:948-964` | ~5-15us/cert when parseCert's best-effort left fields empty | [#169](https://gitlab.com/devnw/zig/tls/-/issues/169) | Fail loud in parseCert | git blame owner | Backlog | Open |
+| 61 | PERF-214 | P3 | 3.0 | parseCertSignature fallback re-walks full DER | app | `src/x509.zig:1756-1767`, `:948-964` | ~5-15us/cert when parseCert's best-effort left fields empty | [#169](https://gitlab.com/devnw/zig/tls/-/issues/169) | Fail loud in parseCert | git blame owner | Done | Closed 2026-12-22 (62d5e9f) |
 | 62 | PERF-215 | P3 | 2.5 | HRR second-CH path re-runs full 14-alloc parse | app | `src/tls13/handshake_state.zig:469-474`; `src/tls13/context.zig:1117-1124` | Doubles PERF-201 cost on HRR handshakes | [#172](https://gitlab.com/devnw/zig/tls/-/issues/172) | Folds into PERF-201 fix | git blame owner | Backlog | Closed (2026-12-22: subsumed by PERF-201) |
 | 63 | PERF-216 | P3 | 4.0 | SHA-384 transcript updates wasted on pre-lockHash CHs | app | `src/tls13/transcript.zig:149-158` | ~3-7us/handshake (SHA-384 discarded >95% of traffic) | [#177](https://gitlab.com/devnw/zig/tls/-/issues/177) | `lockHash` hoisted to cipher-selection sites in context.zig (server:1953, client:2342). Commit 9146aa80. | Claude | 2026-04-19 | Closed |
 | 64 | PERF-217 | P3 | 3.0 | CryptoBuffer.outbound empty -> 3-6 reallocs | app | `src/tls13/context.zig:581`, `:1427-1437` | ~200-600ns/handshake (3-6 realloc+memcpy) | [#179](https://gitlab.com/devnw/zig/tls/-/issues/179) | ensureTotalCapacity(4096) for .Handshake at init | git blame owner | Backlog | Open (partial) |
@@ -2704,15 +2704,9 @@ zig build bench -Doptimize=ReleaseFast
 
 ---
 
-### PERF-214: parseCertSignature fallback re-walks full DER (P3)
+### PERF-214: parseCertSignature fallback re-walks full DER (P3) [CLOSED]
 
-**PerfScore:** 3.0
-
-**Summary:** `parseCert` uses `catch |_| {}` to swallow signature-field extraction errors (at `:948-964`), leaving fields empty. `parseCertSignature` at `:1756-1767` falls back to re-walking the full DER. Silent double-cost when best-effort extraction fails.
-
-**Fix:** Fail loud in parseCert: explicit error OR `sig_extraction_failed: bool` flag. Callers skip fallback when clean; handle explicit failure when set.
-
-**Rollout Risk:** Medium -- "fail loud" changes error surface; need test coverage for exotic cert encodings before promoting.
+Moved to `docs/GAP_ANALYSIS_RESOLVED.md`.
 
 ---
 
@@ -3056,7 +3050,7 @@ Sorted by PerfScore descending.
 | 4 | P2 | 48 | PERF-239: Server-side — call Transcript.lockHash before feeding ClientHello | tls13 / transcript | `src/tls13/transcript.zig:176-185`; `src/tls13/context.zig` (CH receipt) | [#283](https://gitlab.com/devnw/zig/tls/-/issues/283) | Select cipher-suite from client list + server preference first; then `lockHash(selected)`; then update transcript. ~2-4 us/handshake saved server-side | suspected | benji | Next quarter | **Closed** (2026-04-27, not a bug) |
 | 5 | P2 | 48 | PERF-240: Use scratch arena for per-extension ArrayList builders | tls13 / messages | `src/tls13/messages/{client_hello,client_hello_handlers,server_hello,certificate_request,encrypted_extensions,certificate,certificate_verify}.zig`; `src/tls13/context/hello_retry.zig` | [#284](https://gitlab.com/devnw/zig/tls/-/issues/284) | Add Context-owned `std.heap.ArenaAllocator`; reset between messages; migrate 8 builder files. -6..-10 allocs per CH build, -3..-8 us | confirmed | benji | Next quarter | **Closed** (verified 2026-12-22: `scratch_arena`, `src/tls13/context.zig:635`, `:765`) |
 | 6 | P2 | 36 | PERF-245: Add @sizeOf(Context) comptime assertion + bench_conn_rss for <100 KB/conn SLO | tls13 / bench | `src/tls13/context.zig` (new comptime block); `tests/perf/bench_conn_rss.zig` (new) | [#286](https://gitlab.com/devnw/zig/tls/-/issues/286) | `comptime { if (@sizeOf(Context) > budget) @compileError(...); }` + runtime bench measuring RSS/conn via `getrusage`. Complements PERF-012 | confirmed | benji | Next quarter | Open (2026-04-21) |
-| 7 | P3 | 24 | PERF-242: Avoid redundant @memcpy in AeadCipher.init union-variant assignment | record | `src/record/aead.zig:208-223` | [#287](https://gitlab.com/devnw/zig/tls/-/issues/287) | Inspect `-femit-asm`; if not elided, rewrite as direct struct-literal init; if elided, close Won't-Do (LLVM-elided). 50-200 ns (suspected) | suspected | benji | Backlog | Open (2026-04-21) |
+| 7 | P3 | 24 | PERF-242: Avoid redundant @memcpy in AeadCipher.init union-variant assignment | record | `src/record/aead.zig:208-223` | [#287](https://gitlab.com/devnw/zig/tls/-/issues/287) | Inspect `-femit-asm`; if not elided, rewrite as direct struct-literal init; if elided, close Won't-Do (LLVM-elided). 50-200 ns (suspected) | suspected | benji | Done | Closed 2026-12-22 (480dfec) |
 | 8 | P3 | 24 | PERF-243: Replace copyForwards with @memcpy in CryptoBuffer.compact (non-overlap proven) | tls13 / handshake_state | `src/tls13/handshake_state.zig:159-170` | [#288](https://gitlab.com/devnw/zig/tls/-/issues/288) | Swap to `@memcpy(dst, src)` (non-overlap follows from offset >= len/2 guard from PERF-036); enables SIMD. ~5-200 ns | confirmed | benji | Backlog | Open (2026-04-21) |
 | 9 | P3 | 24 | PERF-244: Add @branchHint(.cold) on AEAD error-return paths | record | `src/record/aead.zig:273-280,413-417` + ~10 other error sites | [#289](https://gitlab.com/devnw/zig/tls/-/issues/289) | Insert `@branchHint(.cold);` at each error branch head; improves I-cache density on hot path. ~1-3% throughput on AEAD bulk | suspected | benji | Backlog | Open (2026-04-21) |
 | 10 | P3 | 18 | PERF-246: Replace supported_groups heap ArrayList with std.BoundedArray(NamedGroup, 8) | tls13 / messages | `src/tls13/messages/client_hello.zig` | [#290](https://gitlab.com/devnw/zig/tls/-/issues/290) | Swap to `std.BoundedArray(NamedGroup, 8)`; cap=8 covers known groups. -1 alloc + -1 free per CH (~100-300 ns). Subsumed by PERF-240 if arena lands first | suspected | benji | Backlog | Open (2026-04-21) |
