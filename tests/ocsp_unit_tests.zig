@@ -617,3 +617,19 @@ test "validateStapledResponse - no entry for the leaf" {
 test "validateStapledResponse - revoked wins over good for the same certificate" {
     try testing.expectError(error.CertStatusRevoked, validateCase("good_revoked", "leaf"));
 }
+
+test "validateStapledResponse - a SHA-1 CertID has its own error, and hides no other failure" {
+    try testing.expectError(error.Sha1CertId, validateCase("sha1", "leaf"));
+    try testing.expectError(error.CertStatusRevoked, validateCase("sha1_revoked", "leaf"));
+    try testing.expectError(error.SerialMismatch, validateCase("sha1_serial", "leaf"));
+    try testing.expectError(error.SignatureInvalid, validateCase("sha1_forged", "leaf"));
+}
+
+test "mustStaple - reads the TLS feature extension (RFC 7633)" {
+    const a = testing.allocator;
+    inline for (.{ .{ "leaf", false }, .{ "ms_leaf", true } }) |case| {
+        const cert = try x509.parseCert(a, @embedFile("test_certs/rv_" ++ case[0] ++ ".der"));
+        defer cert.deinit(a);
+        try testing.expectEqual(case[1], ocsp.mustStaple(&cert));
+    }
+}
