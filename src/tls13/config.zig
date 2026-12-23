@@ -248,6 +248,25 @@ pub const Config = struct {
     /// **Default:** null (no certificate; client role or testing).
     server_cert_der: ?[]const u8 = null,
 
+    /// DER certificates of the intermediate CAs that lead from
+    /// `server_cert_der` to a root, sent after it in the same Certificate
+    /// message (RFC 8446 §4.4.2). Without them a client that knows only the
+    /// root refuses a certificate issued by an intermediate.
+    ///
+    /// The first one issued `server_cert_der`, and each of the others the one
+    /// before it. The root may be left out. The list is sent as it is: neither
+    /// its order nor its signatures are checked. Only the leaf gets extensions.
+    ///
+    /// **Role:** Server only. Ignored without `server_cert_der`.
+    ///
+    /// **Valid values:** no empty entry, and at most 2^24 - 1 bytes in the whole
+    /// message; otherwise `Context.init` returns
+    /// `ConfigError.InvalidIntermediates`. Clients set lower limits. This
+    /// library verifies chains of up to 10 certificates, root included.
+    ///
+    /// **Default:** null (only the leaf is sent).
+    server_intermediates_der: ?[]const []const u8 = null,
+
     /// DER-encoded private key (PKCS#8 format) for server authentication.
     /// Used to generate CertificateVerify signature over transcript hash (RFC 8446 §4.4.3).
     ///
@@ -559,6 +578,15 @@ pub const Config = struct {
     ///
     /// **Default:** null (no client certificate; will send empty Certificate if requested).
     client_cert_der: ?[]const u8 = null,
+
+    /// DER certificates of the intermediate CAs that lead from
+    /// `client_cert_der` to a root, sent after it. The rules are those of
+    /// `server_intermediates_der`.
+    ///
+    /// **Role:** Client only. Ignored without `client_cert_der`.
+    ///
+    /// **Default:** null (only the leaf is sent).
+    client_intermediates_der: ?[]const []const u8 = null,
 
     /// DER-encoded private key (PKCS#8 format) for client authentication.
     /// Used to generate CertificateVerify signature when server requests client auth.
