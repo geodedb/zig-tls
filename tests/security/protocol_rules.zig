@@ -255,6 +255,7 @@ test "alert: a server that refuses the second ClientHello answers at Initial" {
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
+    client.quic_transport_parameters = null;
     try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true }));
     _ = try client.absorbRetry(try poll(arena, &server, .Initial));
     try testing.expectError(error.InvalidCookie, server.processCrypto(.Initial, try client.clientHello(.{ .cookie = "forged" })));
@@ -599,6 +600,7 @@ test "key share: a server never uses a P-256 share, compressed or not" {
         defer server.deinit();
         var client = try hostile.Client.init(arena);
         defer client.deinit();
+        client.quic_transport_parameters = null;
         try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true, .wrong_share = share }));
         try testing.expect(server.hrr_sent);
         try testing.expect(!server.secrets.slot(.Handshake, .send).valid);

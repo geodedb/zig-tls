@@ -1675,6 +1675,16 @@ pub const Context = struct {
         }
     }
 
+    /// RFC 9001 §8.2: over QUIC the peer must send transport parameters, over
+    /// anything else it must not ("unsupported_extension").
+    fn transportParametersFrom(self: *const Context, received: ?[]const u8) HandshakeError!?[]const u8 {
+        if (self.config.transport_mode == .tls) {
+            if (received != null) return HandshakeError.UnsolicitedExtension;
+            return null;
+        }
+        return received orelse HandshakeError.MissingTransportParameters;
+    }
+
     /// Phase 36 / RFC 9001 §8.2: pull the QUIC transport_parameters
     /// extension out of the parsed ClientHello, run the GAP-0081
     /// client-role validation, and stash the bytes on the Context.
@@ -1688,13 +1698,7 @@ pub const Context = struct {
         // WITHOUT the quic_transport_parameters extension MUST abort with
         // missing_extension. Symmetric with the client-side EE check. An empty
         // extension body is permitted; only a fully absent extension violates.
-        const tp = ch.quic_transport_parameters orelse {
-            // RFC 8446 plain TLS: peer transport parameters are optional; a
-            // ClientHello without the 0x0039 extension is valid. (.quic mode
-            // still requires it below — RFC 9001 §8.2.)
-            if (self.config.transport_mode == .tls) return;
-            return HandshakeError.MissingTransportParameters;
-        };
+        const tp = try self.transportParametersFrom(ch.quic_transport_parameters) orelse return;
 
         var decoded_tp = transport_params.TransportParameters.decode(tp, self.allocator) catch {
             return HandshakeError.InvalidTransportParameters;
@@ -3085,7 +3089,8 @@ pub const Context = struct {
             .alpn_protocols = self.config.alpn_protocols,
             // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
             .server_name = self.config.server_name,
-            .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
+            // RFC 9001 §8.2: not on a connection that does not use QUIC.
+            .quic_transport_parameters = if (self.config.transport_mode == .tls) null else self.localTransportParameters(),
             .request_ocsp = self.requestsOcsp(),
             .request_scts = self.requestsScts(),
             .cookie = cookie,
@@ -3985,8 +3990,7 @@ pub const Context = struct {
         // Parse EncryptedExtensions message
         const parsed = try tls13_full.parseEncryptedExtensions(body);
 
-        // RFC 9001 §8.2: Extract quic_transport_parameters extension (mandatory for QUIC)
-        if (parsed.quic_transport_parameters) |tp| {
+        if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| {
             // Store peer transport parameters
             const tp_copy = try self.allocator.dupe(u8, tp);
             errdefer self.allocator.free(tp_copy);
@@ -3994,12 +3998,6 @@ pub const Context = struct {
                 self.allocator.free(old);
             }
             self.peer_quic_transport_parameters = tp_copy;
-        } else {
-            // RFC 8446 plain TLS: server EncryptedExtensions may omit transport
-            // parameters. (.quic mode requires them — RFC 9001 §8.2.)
-            if (self.config.transport_mode != .tls) {
-                return HandshakeError.MissingTransportParameters;
-            }
         }
 
         // RFC 7301: Store negotiated ALPN
