@@ -133,8 +133,17 @@ fn expectClosedByCallback(arena: std.mem.Allocator, ctx: *Context, result: anyer
     try expectWiped(ctx);
     try expectSecretsRefused(ctx);
     try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Application, &new_session_ticket));
-    // The orderly close_notify is still there to send, and no fatal alert.
-    try fixtures.expectAlert(arena, ctx, .Application, close_notify);
+    // The orderly close_notify is still there to send, at a level the peer has
+    // keys for, and no fatal alert.
+    const client = ctx.config.role == .Client;
+    const level: Level = switch (Closer.close_at) {
+        .ticket_lookup => .Initial,
+        .handshake_secret, .metadata, .sct_list => .Handshake,
+        // Until its Finished is sent, a client still sends with Handshake keys.
+        .application_secret, .peer_finished => if (client) .Handshake else .Application,
+        .complete, .session_ticket => .Application,
+    };
+    try fixtures.expectAlert(arena, ctx, level, close_notify);
 }
 
 test "close F1a: a client callback that closes ends the handshake there" {
@@ -169,6 +178,23 @@ test "close F1b: a server callback that closes ends the handshake there" {
         defer client.deinit();
         try expectClosedByCallback(arena, &server, relay(arena, &client, &server));
     };
+}
+
+test "close: a server that fails after the client's Finished sends its alert at Application" {
+    const Refuse = struct {
+        fn onPeerFinished(_: *Context) anyerror!void {
+            return error.NotToday;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var server = try Context.init(overRecords(serverConfig()), .{ .on_peer_finished = Refuse.onPeerFinished });
+    defer server.deinit();
+    var client = try Context.init(overRecords(clientConfig()), .{});
+    defer client.deinit();
+    try testing.expectError(error.NotToday, relay(arena, &client, &server));
+    try fixtures.expectAlert(arena, &server, .Application, .{ 2, 80 });
 }
 
 test "close F1c: closing at the first of several offered tickets looks up no other" {
