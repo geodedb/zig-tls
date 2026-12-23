@@ -482,6 +482,33 @@ pub const PersistentAntiReplayStore = struct {
     }
 };
 
+/// Anti-replay store for a server that is one process, to be shared by all its
+/// connections through `Config.persistent_anti_replay_store`.
+pub fn AntiReplayStore(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        window: AntiReplayWindowSized(capacity),
+        now_ms: *const fn () u64,
+
+        pub fn initWithClock(now_ms: *const fn () u64) Self {
+            return .{ .window = .init(undefined), .now_ms = now_ms };
+        }
+
+        fn checkAndAdd(ptr: *anyopaque, random: [32]u8) PersistentAntiReplayStore.PersistentStoreError!bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.window.add(random) catch return false;
+            return true;
+        }
+
+        const vtable: PersistentAntiReplayStore.VTable = .{ .checkAndAdd = checkAndAdd, .reset = null };
+
+        pub fn interface(self: *Self) PersistentAntiReplayStore {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+}
+
 /// Limits on 0-RTT early data usage (RFC 8446 §8.3).
 ///
 /// Defines constraints on the amount and timing of 0-RTT data that can be sent.
