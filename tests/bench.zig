@@ -20,6 +20,7 @@ const record = @import("record");
 const x509 = @import("x509");
 const sig = @import("sig");
 const tls13_full = @import("tls13_full");
+const chain_builder = @import("rfc5280/chain_builder.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -483,66 +484,84 @@ fn benchServerFlightEncode() void {
 }
 
 // ============================================================================
-// PERF-213 / PERF-221 / PERF-222: Deep-chain NameConstraints accumulation.
+// PERF-213 / PERF-221 / PERF-222: chain validation with name constraints.
 //
-// x509.runChainChecks() walks every certificate in the chain and, for each
-// position, re-accumulates permitted/excluded DNS constraint slices from all
-// issuers above it. Pre-fix: two ArrayLists per cert (O(N) allocs total,
-// O(N^2) append-ops across the chain). Post-fix: a single pair of
-// ArrayLists reused across positions with clearRetainingCapacity() and a
-// single ensureTotalCapacity() pre-pass. These benches exercise the same
-// allocation/append/compare shape so wall-time deltas reflect the win.
+// x509.validateChainEx on whole chains: parsing, every RFC 5280 §6.1 check the
+// library makes, and one P-256 signature per certificate, which dominates. The
+// row "at the work limit" has about as many names and subtrees as the budget for
+// name constraints allows.
 // ============================================================================
 
-fn benchNameConstraintsDepth(alloc: std.mem.Allocator, depth: usize) void {
-    const permitted_pool = [_][]const u8{
-        ".example.com",
-        ".foo.example.com",
-        ".bar.example.com",
-        ".baz.example.com",
-    };
-    const excluded_pool = [_][]const u8{
-        ".forbidden.example.com",
-        ".blocked.example.com",
-        ".denied.example.com",
-        ".nogo.example.com",
-    };
-    const leaf_sans = [_][]const u8{ "www.example.com", "api.example.com" };
+const ConstrainedChain = struct {
+    certs: []const []const u8 = &.{},
 
-    // Mirror of x509.zig:1676-1722: outer loop over every cert in the chain,
-    // inner loop over every issuer above it.
-    var cert_idx: usize = 0;
-    while (cert_idx < depth) : (cert_idx += 1) {
-        var accumulated_permitted = std.ArrayList([]const u8).initCapacity(alloc, 4) catch return;
-        defer accumulated_permitted.deinit(alloc);
-        var accumulated_excluded = std.ArrayList([]const u8).initCapacity(alloc, 4) catch return;
-        defer accumulated_excluded.deinit(alloc);
+    var depth_5: ConstrainedChain = .{};
+    var depth_10: ConstrainedChain = .{};
+    var at_limit: ConstrainedChain = .{};
 
-        var issuer_idx = cert_idx + 1;
-        while (issuer_idx < depth) : (issuer_idx += 1) {
-            for (permitted_pool) |p| accumulated_permitted.append(alloc, p) catch return;
-            for (excluded_pool) |e| accumulated_excluded.append(alloc, e) catch return;
-        }
+    /// Builds the chains. Called once, before the benchmarks; `arena` must
+    /// outlive them.
+    fn initAll(arena: std.mem.Allocator) !void {
+        const permitted = [_][]const u8{ "example.com", "foo.example.com", "bar.example.com", "baz.example.com" };
+        const excluded = [_][]const u8{ "forbidden.example.com", "blocked.example.com", "denied.example.com", "nogo.example.com" };
+        const few = try chain_builder.constraints(arena, try dnsNames(arena, &permitted), try dnsNames(arena, &excluded));
+        const sans = try dnsNames(arena, &.{ "www.example.com", "api.example.com" });
+        depth_5 = try build(arena, 5, sans, few);
+        depth_10 = try build(arena, 10, sans, few);
 
-        if (accumulated_permitted.items.len > 0 or accumulated_excluded.items.len > 0) {
-            const constraints = x509.NameConstraints{
-                .permitted_dns = accumulated_permitted.items,
-                .excluded_dns = accumulated_excluded.items,
-            };
-            for (leaf_sans) |dns_name| {
-                const ok = x509.checkNameConstraints(dns_name, constraints);
-                std.mem.doNotOptimizeAway(&ok);
-            }
-        }
+        var many_sans: [100][]const u8 = undefined;
+        for (&many_sans, 0..) |*n, i| n.* = try std.fmt.allocPrint(arena, "host{d:0>3}.example.com", .{i});
+        var many_trees: [750][]const u8 = undefined;
+        for (&many_trees, 0..) |*t, i| t.* = try std.fmt.allocPrint(arena, "x{d:0>3}.example.com", .{i});
+        const many = try chain_builder.constraints(arena, &.{}, try dnsNames(arena, &many_trees));
+        at_limit = try build(arena, 2, try dnsNames(arena, &many_sans), many);
     }
+
+    fn dnsNames(arena: std.mem.Allocator, names: []const []const u8) ![]const []const u8 {
+        const out = try arena.alloc([]const u8, names.len);
+        for (out, names) |*o, n| o.* = try chain_builder.dns(arena, n);
+        return out;
+    }
+
+    /// Leaf first; every CA carries `constraints`.
+    fn build(arena: std.mem.Allocator, depth: u8, sans: []const []const u8, constraints: []const u8) !ConstrainedChain {
+        const certs = try arena.alloc([]const u8, depth);
+        for (certs, 0..) |*der, i| {
+            const level: u8 = @intCast(i);
+            const issuer_level = @min(level + 1, depth - 1);
+            der.* = try chain_builder.cert(arena, .{
+                .subject = try chain_builder.cn(arena, try std.fmt.allocPrint(arena, "Level {d}", .{level})),
+                .issuer = try chain_builder.cn(arena, try std.fmt.allocPrint(arena, "Level {d}", .{issuer_level})),
+                .key = level + 1,
+                .signer = issuer_level + 1,
+                .ca = level != 0,
+                .san = if (level == 0) sans else &.{},
+                .name_constraints = if (level == 0) null else constraints,
+            });
+        }
+        return .{ .certs = certs };
+    }
+
+    fn trusted(_: []const u8) bool {
+        return true;
+    }
+
+    fn validate(self: *const ConstrainedChain) void {
+        x509.validateChainEx(std.heap.smp_allocator, self.certs, chain_builder.now, "", .secure, .server_auth, .{ .isTrustedSpki = trusted }) catch |err|
+            std.debug.panic("benchmark chain is invalid: {t}", .{err});
+    }
+};
+
+fn benchConstrainedChain5() void {
+    ConstrainedChain.depth_5.validate();
 }
 
-fn benchNameConstraintsDepth5() void {
-    benchNameConstraintsDepth(std.heap.page_allocator, 5);
+fn benchConstrainedChain10() void {
+    ConstrainedChain.depth_10.validate();
 }
 
-fn benchNameConstraintsDepth10() void {
-    benchNameConstraintsDepth(std.heap.page_allocator, 10);
+fn benchConstrainedChainAtLimit() void {
+    ConstrainedChain.at_limit.validate();
 }
 
 // ============================================================================
@@ -765,9 +784,10 @@ fn runAllBenches() void {
     // PERF-029: Server flight encoding
     benchmarkFn("server_flight_encode (5 msgs ~1022B)", 10_000, benchServerFlightEncode);
 
-    // PERF-213 / PERF-221 / PERF-222: Deep-chain NameConstraints accumulation.
-    benchmarkFn("name_constraints_accumulate (chain depth 5)", 1_000, benchNameConstraintsDepth5);
-    benchmarkFn("name_constraints_accumulate (chain depth 10)", 1_000, benchNameConstraintsDepth10);
+    // PERF-213 / PERF-221 / PERF-222: chain validation with name constraints.
+    benchmarkFn("validate_chain name constraints (depth 5)", 100, benchConstrainedChain5);
+    benchmarkFn("validate_chain name constraints (depth 10)", 100, benchConstrainedChain10);
+    benchmarkFn("validate_chain name constraints (depth 2, at the work limit)", 100, benchConstrainedChainAtLimit);
 
     // PERF-256: AEAD throughput size sweep.
     benchmarkThroughputFn("aead_seal_aes128 (1024B)", 5_000, 1024, aeadSealAes(1024));
@@ -823,6 +843,10 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (emit_json) |p| gpa.free(p);
     defer if (check_baseline) |p| gpa.free(p);
+
+    var chain_arena = std.heap.ArenaAllocator.init(gpa);
+    defer chain_arena.deinit();
+    try ConstrainedChain.initAll(chain_arena.allocator());
 
     runAllBenches();
 
