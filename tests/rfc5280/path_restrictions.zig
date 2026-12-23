@@ -104,3 +104,40 @@ test "RFC 5280 §4.1.1.2: inner and outer signatureAlgorithm must be identical" 
         try std.testing.expectError(error.SignatureAlgorithmMismatch, b.validate(&.{ leaf, ca_der }, "h.test"));
     }
 }
+
+/// Leaf and root, with `extra` extensions in the intermediate between them.
+fn checkIntermediate(a: std.mem.Allocator, extra: []const []const u8) !void {
+    const inter = try b.cn(a, "Intermediate");
+    const root = try b.cn(a, "Root");
+    return b.validate(&.{
+        try b.cert(a, .{ .subject = try b.cn(a, "leaf"), .issuer = inter, .key = 1, .signer = 2, .san = &.{try b.dns(a, "h.test")} }),
+        try b.cert(a, .{ .subject = inter, .issuer = root, .key = 2, .signer = 3, .ca = true, .extra = extra }),
+        try b.cert(a, .{ .subject = root, .issuer = root, .key = 3, .signer = 3, .ca = true }),
+    }, "h.test");
+}
+
+test "RFC 5280 §4.2.1.11: a certificate that requires an explicit policy is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const constraints = [_][]const u8{
+        "\x30\x03\x80\x01\x00", // requireExplicitPolicy 0
+        "\x30\x06\x80\x01\x02\x81\x01\x00", // requireExplicitPolicy 2, inhibitPolicyMapping 0
+    };
+    for (constraints) |value| {
+        try std.testing.expectError(error.ExplicitPolicyUnsupported, checkIntermediate(a, &.{try b.extension(a, 0x24, value)}));
+    }
+}
+
+test "RFC 5280 §6.1.5: critical policy extensions without a required policy change nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const policy = "\x06\x03\x2A\x03\x04";
+    try checkIntermediate(a, &.{
+        try b.extension(a, 0x20, "\x30\x07\x30\x05" ++ policy), // certificatePolicies
+        try b.extension(a, 0x21, "\x30\x0C\x30\x0A" ++ policy ++ policy), // policyMappings
+        try b.extension(a, 0x24, "\x30\x03\x81\x01\x00"), // inhibitPolicyMapping 0
+        try b.extension(a, 0x36, "\x02\x01\x00"), // inhibitAnyPolicy 0
+    });
+}
