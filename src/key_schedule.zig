@@ -42,6 +42,7 @@ const secureZero = std.crypto.secureZero;
 pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256; // fips-exempt: non-security — test-only alias, no src crypto op
 pub const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384); // fips-exempt: non-security — test-only alias, no src crypto op
 
+/// QUIC packet protection keys for AES-128-GCM, see `deriveKeyIvHpHash`.
 pub const KeyMaterial = struct {
     key: [16]u8,
     iv: [12]u8,
@@ -333,13 +334,16 @@ pub fn updateTrafficSecretHash(hash: Hash, current_secret: *const Secret) Secret
 // remained after the engine deletion. "quic ku" key-update callers now
 // derive directly via `expandLabelHash` in the QUIC key-update path.
 
-/// Derive QUIC record-protection key material (key, IV, header-protection key).
+/// Derive the QUIC packet protection keys (key, IV, header protection key) for
+/// AES-128-GCM only.
+///
+/// AES-256-GCM and ChaCha20-Poly1305 need 32 bytes for the key and for the header
+/// protection key. HKDF-Expand-Label covers the length, so these 16 bytes are not
+/// even the start of them. Call `expandLabelHash` with the same labels and an
+/// output of the right length instead.
 ///
 /// Calls HKDF-Expand-Label three times using the QUIC labels defined in
-/// RFC 9001 §5.1 (v1) or RFC 9369 §3.3.1 (v2). AEAD key and header
-/// protection key are both 16 bytes; the AEAD IV is 12 bytes, matching
-/// AES-128-GCM / AES-256-GCM's nonce requirement used by the QUIC packet
-/// protection profile.
+/// RFC 9001 §5.1 (v1) or RFC 9369 §3.3.2 (v2).
 ///
 /// ## Parameters
 /// - `secret`: The per-direction traffic secret with length `digestLength(hash)`.
@@ -352,7 +356,7 @@ pub fn updateTrafficSecretHash(hash: Hash, current_secret: *const Secret) Secret
 ///
 /// ## RFC References
 /// - RFC 9001 §5.1 - QUIC key material (v1)
-/// - RFC 9369 §3.3.1 - QUIC v2 label differentiation
+/// - RFC 9369 §3.3.2 - QUIC v2 label differentiation
 pub fn deriveKeyIvHpHash(hash: Hash, secret: *const Secret, v2: bool) KeyMaterial {
     var key: [16]u8 = undefined;
     var iv: [12]u8 = undefined;

@@ -194,6 +194,8 @@ var g_trust_store_state: TrustStoreState = .{};
 ///
 /// Sets the trust store callback used by validateChain() for root certificate
 /// validation. Pass null to disable trust store validation (useful for testing).
+/// The callback gets the key of the last certificate in the chain, so a peer has
+/// to send its root too.
 ///
 /// ## Thread Safety
 /// This function is safe to call from multiple threads. Concurrent writes are
@@ -1939,6 +1941,22 @@ pub fn checkIpNameConstraints(ip: []const u8, constraints: NameConstraints) bool
     return constraints.permitted_ip.len == 0;
 }
 
+/// Decode an IP-literal reference identity (`name`) into its raw network-order
+/// octets (4 for IPv4, 16 for IPv6), written into `buf`. Returns the byte slice,
+/// or null when `name` is not a valid IP literal (i.e. it is a DNS hostname).
+fn ipLiteralBytes(name: []const u8, buf: *[16]u8) ?[]const u8 {
+    const net = std.Io.net;
+    if (net.Ip4Address.parse(name, 0)) |a4| {
+        @memcpy(buf[0..4], &a4.bytes);
+        return buf[0..4];
+    } else |_| {}
+    if (net.Ip6Address.parse(name, 0)) |a6| {
+        @memcpy(buf[0..16], &a6.bytes);
+        return buf[0..16];
+    } else |_| {}
+    return null;
+}
+
 /// Match a server name against certificate identity (SAN or CN with wildcard support).
 ///
 /// Validates that a DNS hostname matches the certificate's identity by checking:
@@ -1950,10 +1968,10 @@ pub fn checkIpNameConstraints(ip: []const u8, constraints: NameConstraints) bool
 ///
 /// ## Parameters
 /// - `cert`: Certificate to check
-/// - `name`: DNS hostname to match (e.g., "www.example.com")
+/// - `reference`: DNS host name (e.g., "www.example.com") or IP address
 ///
 /// ## Returns
-/// `true` if `name` matches any SAN DNS entry or the CN (when no SAN present)
+/// `true` if `reference` matches any SAN DNS entry or the CN (when no SAN present)
 ///
 /// ## Matching Rules
 /// 1. Case-insensitive ASCII match per RFC 4343 (DNS is case-insensitive)
@@ -1975,22 +1993,7 @@ pub fn checkIpNameConstraints(ip: []const u8, constraints: NameConstraints) bool
 /// - Wildcard certificates are limited to left-most label only
 /// - No support for multiple wildcards or mid-label wildcards
 /// - Case-insensitive comparison per RFC 4343 (A-Z treated as a-z)
-/// Decode an IP-literal reference identity (`name`) into its raw network-order
-/// octets (4 for IPv4, 16 for IPv6), written into `buf`. Returns the byte slice,
-/// or null when `name` is not a valid IP literal (i.e. it is a DNS hostname).
-fn ipLiteralBytes(name: []const u8, buf: *[16]u8) ?[]const u8 {
-    const net = std.Io.net;
-    if (net.Ip4Address.parse(name, 0)) |a4| {
-        @memcpy(buf[0..4], &a4.bytes);
-        return buf[0..4];
-    } else |_| {}
-    if (net.Ip6Address.parse(name, 0)) |a6| {
-        @memcpy(buf[0..16], &a6.bytes);
-        return buf[0..16];
-    } else |_| {}
-    return null;
-}
-
+///
 /// One trailing dot of `reference` is ignored, as in SNI (RFC 6066 §3). A
 /// certificate name with a trailing dot matches nothing.
 pub fn matchDnsName(cert: *const Certificate, reference: []const u8) bool {
@@ -2418,7 +2421,9 @@ pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oi
 /// The chain_der array MUST be ordered from leaf to root:
 /// - chain_der[0]: Leaf (end-entity) certificate
 /// - chain_der[1..N-1]: Intermediate CA certificates (optional, may be empty)
-/// - chain_der[N-1]: Root CA certificate (self-signed, may be omitted if trust store validates)
+/// - chain_der[N-1]: Trust anchor, normally the self-signed root. The trust store
+///   decides about the key of this certificate, so a chain without its root fails
+///   unless the store trusts the key of the last intermediate
 ///
 /// ## Trust Anchor Handling
 /// If a trust store is configured via setTrustStore(), the root certificate's
