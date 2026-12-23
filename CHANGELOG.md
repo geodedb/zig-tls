@@ -90,7 +90,8 @@ Each of these can refuse a peer that was accepted before:
   not evaluated, such as an email address, is refused.
 - The work of checking name constraints is limited by the length of the names,
   not only by their number (`NameConstraintsTooComplex`). About a hundred
-  ordinary host names against 450 subtrees fit. Under name constraints, a DNS
+  ordinary host names against 450 subtrees fit. Every name costs something, even
+  if no constraint has its form. Under name constraints, a DNS
   name over 253 bytes is refused.
 - Two certificate names over 4096 bytes match only if they are byte for byte the
   same.
@@ -129,7 +130,7 @@ Each of these can refuse a peer that was accepted before:
   - Functions of `record.AeadCipher`: `CryptoBackendFailure`. It is in the set in
     every build, but only a FIPS provider can cause it.
   - `ocsp.OcspError` and `ocsp.ComputeDigestError`: `DigestFailed`.
-  - `ocsp.OcspError`: `Sha1CertId`.
+  - `ocsp.OcspError`: `Sha1CertId` and `OutOfMemory`.
   - `crl.CheckError`: `CrlIssuerNotAuthorized` and `CrlUnsupported`.
   - `sct.SctError`: `OutOfMemory`.
 - `x509.parseCertSignature` also returns `algo`, the whole AlgorithmIdentifier.
@@ -138,6 +139,12 @@ Each of these can refuse a peer that was accepted before:
   `on_ticket_info` stays optional.
 - Decoding transport parameters fails if one appears twice or if bytes follow an
   integer value (RFC 9000 section 7.4).
+- Encoding and decoding transport parameters fails if `initial_max_streams_bidi`
+  or `initial_max_streams_uni` is above 2^60 (RFC 9000 section 18.2).
+- A parsed ClientHello keeps the first 16 PSK identities and binders, the only
+  ones a server uses. It copied all, up to 0.7 MB for one message. The rest are
+  still checked. `binders_len` in `tls13_full.PreSharedKey` and
+  `ClientHelloPreSharedKeyView` counts the binders of all.
 - `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
@@ -210,7 +217,7 @@ Each of these can refuse a peer that was accepted before:
   with `MismatchedCertificateAndKey` (alert `internal_error`), before it answers.
   It was `UnexpectedMessage`, which blames the client.
 - Out of memory during certificate validation is `OutOfMemory`, not
-  `CertificateValidationFailed`, except inside an ECDSA or RSA signature check.
+  `CertificateValidationFailed`, `OcspValidationFailed` or `SctParsingFailed`.
 - A client that offered a ticket failed with `InvalidSignature` when the server
   declined it and chose a cipher suite with another hash than the client's
   first. Tickets from a SHA-384 connection only worked with a SHA-384 suite
@@ -278,9 +285,9 @@ These valid peers were refused:
   an application could not compute it.
 - `Context.sentAlert` and `HandshakeError.NoSharedGroup`.
 - `zero_rtt.AntiReplayStore(N).initWithClock`, `record.max_ciphertext_fragment`,
-  `sig.canSign` and `x509.findIssuingAnchor`.
-- Internal, though public: `tls13.insecureModePermitted` (since 0.1.32) and
-  `tls13_full.sniHostName`.
+  and `sig.canSign`.
+- Internal, though public: `tls13.insecureModePermitted` (since 0.1.32),
+  `tls13_full.sniHostName` and `x509.findIssuingAnchor`.
 
 ## [0.1.32] - 2026-12-22
 
