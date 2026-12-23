@@ -70,6 +70,12 @@ Each of these can refuse a peer that was accepted before:
 - Name constraints cover IP addresses, directory names, wildcard names and every
   SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
   not evaluated, such as an email address, is refused.
+- The work of checking name constraints is limited by the length of the names,
+  not only by their number (`NameConstraintsTooComplex`). About a hundred
+  ordinary host names against 450 subtrees fit. Under name constraints, a DNS
+  name over 253 bytes is refused.
+- Two certificate names over 4096 bytes match only if they are byte for byte the
+  same.
 - An intermediate's extended key usage limits what it can issue, and the root's
   path length is enforced. Self-issued CAs do not count toward a path length.
 - `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the

@@ -1811,7 +1811,12 @@ fn wildcardMatch(host: []const u8, pattern: []const u8) bool {
 /// Trailing dots are ignored in both. RFC 5280 does not allow them, but a relying
 /// party might read "x.example.com." as the same host.
 pub fn matchesNameConstraint(name_as_given: []const u8, constraint_as_given: []const u8) bool {
-    const name = trimTrailingDots(name_as_given);
+    return trimmedNameWithin(trimTrailingDots(name_as_given), constraint_as_given);
+}
+
+/// `matchesNameConstraint` for a name without trailing dots, so that a caller
+/// with many constraints trims it once.
+fn trimmedNameWithin(name: []const u8, constraint_as_given: []const u8) bool {
     const constraint = trimTrailingDots(constraint_as_given);
     // Constraint with leading dot: subdomain matching
     // SEC-033: Use case-insensitive comparison per RFC 5280 §4.2.1.10
@@ -1868,10 +1873,11 @@ pub fn matchesNameConstraint(name_as_given: []const u8, constraint_as_given: []c
 /// checkNameConstraints("test.forbidden.example.com", nc)   // false (excluded)
 /// checkNameConstraints("www.other.com", nc)                // false (not permitted)
 /// ```
-pub fn checkNameConstraints(name: []const u8, constraints: NameConstraints) bool {
+pub fn checkNameConstraints(name_as_given: []const u8, constraints: NameConstraints) bool {
+    const name = trimTrailingDots(name_as_given);
     // RFC 5280 §4.2.1.10: Check exclusions first (they take precedence)
     for (constraints.excluded_dns) |excluded| {
-        if (matchesNameConstraint(name, excluded)) {
+        if (trimmedNameWithin(name, excluded)) {
             return false; // Name is explicitly excluded
         }
     }
@@ -1880,7 +1886,7 @@ pub fn checkNameConstraints(name: []const u8, constraints: NameConstraints) bool
     if (constraints.permitted_dns.len > 0) {
         var found_match = false;
         for (constraints.permitted_dns) |permitted| {
-            if (matchesNameConstraint(name, permitted)) {
+            if (trimmedNameWithin(name, permitted)) {
                 found_match = true;
                 break;
             }
@@ -2557,9 +2563,14 @@ fn validateBasicConstraintsAndKu(
     }
 }
 
-/// Upper bound on name-against-subtree comparisons for one chain. It runs on
-/// unauthenticated input, and a certificate can carry thousands of each.
-const max_name_constraint_checks: usize = 250_000;
+/// Upper bound on the work of comparing names with subtrees for one chain, in
+/// bytes (see `charge`). It runs on unauthenticated input, and a
+/// certificate can carry thousands of names, or a few very long ones. A hundred
+/// ordinary host names against 450 subtrees fit.
+const max_name_constraint_work: usize = 4_000_000;
+
+/// The longest host name in text form, without a trailing dot (RFC 1035 §2.3.4).
+const max_dns_name_len = 253;
 
 /// QUAL-338: Enforce Name Constraints across the chain
 /// (RFC 5280 §4.2.1.10, §6.1.3(b)-(c), §6.1.4(g)).
@@ -2570,7 +2581,7 @@ const max_name_constraint_checks: usize = 250_000;
 /// them. Self-issued intermediates (CA key rollover) are exempt.
 fn validateNameConstraints(certs: []const Certificate, is_single_self_signed: bool) !void {
     if (is_single_self_signed) return;
-    var budget: usize = max_name_constraint_checks;
+    var budget: usize = max_name_constraint_work;
     for (certs, 0..) |*cert, i| {
         if (i != 0 and namesMatch(cert.subject_der, cert.issuer_der)) continue;
         for (certs[i + 1 ..]) |*issuer| {
@@ -2613,33 +2624,57 @@ fn checkCertNames(cert: *const Certificate, is_leaf: bool, nc: NameConstraints, 
     }
 }
 
-/// Check one GeneralName, given by its choice number and content, against `nc`.
-fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
-    if (nc.unsupported_forms & generalNameBit(form) != 0) return error.UnsupportedNameConstraint;
-    const cost = nc.permitted_dns.len + nc.excluded_dns.len + nc.permitted_ip.len +
-        nc.excluded_ip.len + nc.permitted_dn.len + nc.excluded_dn.len;
+/// Take the cost of comparing a name of `name_len` bytes with both lists from
+/// `budget`: the bytes looked at when each is read `passes` times, and a constant
+/// for the comparison itself.
+fn charge(budget: *usize, passes: usize, name_len: usize, permitted: []const []const u8, excluded: []const []const u8) !void {
+    var cost: usize = 0;
+    for ([_][]const []const u8{ permitted, excluded }) |subtrees| {
+        for (subtrees) |subtree| cost +|= 16 + passes *| (name_len + subtree.len);
+    }
     if (cost > budget.*) return error.NameConstraintsTooComplex;
     budget.* -= cost;
+}
 
+/// Check one GeneralName, given by its choice number and content, against `nc`.
+/// Every form is charged to `budget` by length before it is compared.
+fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
+    if (nc.unsupported_forms & generalNameBit(form) != 0) return error.UnsupportedNameConstraint;
     const allowed = switch (form) {
-        2 => blk: {
-            // Callers may read an IP literal out of a DNS name themselves.
-            var ip_buf: [16]u8 = undefined;
-            const host = trimTrailingDots(value);
-            if (ipLiteralBytes(host, &ip_buf)) |ip| {
-                if (!checkIpNameConstraints(ip, nc)) break :blk false;
-            }
-            // "*.example.com" also stands for an excluded "host.example.com".
-            for (nc.excluded_dns) |excluded| {
-                if (wildcardMatch(trimTrailingDots(excluded), host)) break :blk false;
-            }
-            break :blk checkNameConstraints(value, nc);
+        2 => try checkDnsName(value, nc, budget),
+        7 => blk: {
+            try charge(budget, 1, value.len, nc.permitted_ip, nc.excluded_ip);
+            break :blk checkIpNameConstraints(value, nc);
         },
-        7 => checkIpNameConstraints(value, nc),
-        4 => try checkDirectoryName(value, nc),
+        4 => blk: {
+            // `rdnsMatch` compares each attribute with each one of the other RDN.
+            try charge(budget, max_rdn_attributes, value.len, nc.permitted_dn, nc.excluded_dn);
+            break :blk try checkDirectoryName(value, nc);
+        },
         else => true,
     };
     if (!allowed) return error.NameConstraintsViolation;
+}
+
+fn checkDnsName(value: []const u8, nc: NameConstraints, budget: *usize) !bool {
+    // Longer than any host name: it names no host, and trimming and comparing
+    // it would cost as much as its sender likes (SEC-160).
+    const without_dot = if (std.mem.endsWith(u8, value, ".")) value[0 .. value.len - 1] else value;
+    if (without_dot.len > max_dns_name_len) return false;
+    const host = trimTrailingDots(without_dot);
+
+    // Callers may read an IP literal out of a DNS name themselves.
+    var ip_buf: [16]u8 = undefined;
+    if (ipLiteralBytes(host, &ip_buf)) |ip| {
+        try charge(budget, 1, ip.len, nc.permitted_ip, nc.excluded_ip);
+        if (!checkIpNameConstraints(ip, nc)) return false;
+    }
+    try charge(budget, 1, host.len, nc.permitted_dns, nc.excluded_dns);
+    // "*.example.com" also stands for an excluded "host.example.com".
+    for (nc.excluded_dns) |excluded| {
+        if (wildcardMatch(trimTrailingDots(excluded), host)) return false;
+    }
+    return checkNameConstraints(host, nc);
 }
 
 fn checkDirectoryName(name_der: []const u8, nc: NameConstraints) !bool {
@@ -2730,11 +2765,13 @@ fn nextNameAttr(d: *asn1.Decoder) !?NameAttr {
     return .{ .oid = oid, .tag = value.tag, .value = value.val };
 }
 
+/// Real RDNs hold one or two attributes; the bound keeps matching cheap.
+const max_rdn_attributes = 16;
+
 /// Compare two RelativeDistinguishedNames (SET contents), in any order.
 fn rdnsMatch(a: []const u8, b: []const u8) !bool {
     if (std.mem.eql(u8, a, b)) return true;
-    // Real RDNs hold one or two attributes; the bound keeps matching cheap.
-    var b_attrs: [16]NameAttr = undefined;
+    var b_attrs: [max_rdn_attributes]NameAttr = undefined;
     var b_len: usize = 0;
     var bd = asn1.Decoder.init(b);
     while (try nextNameAttr(&bd)) |attr| : (b_len += 1) {
@@ -2762,6 +2799,10 @@ fn nextRdn(d: *asn1.Decoder) !?[]const u8 {
     return tlv.val;
 }
 
+/// Longest encoded Name that is compared other than byte for byte. Far above
+/// what the upper bounds of RFC 5280 Appendix A.1 give for ordinary attributes.
+const max_folded_name_len = 4096;
+
 /// Compare two DER-encoded Names (RFC 5280 §7.1).
 ///
 /// Equal encodings match. Otherwise the names match when they have the same
@@ -2770,9 +2811,12 @@ fn nextRdn(d: *asn1.Decoder) !?[]const u8 {
 /// do re-encode their name (PrintableString in the issued certificate,
 /// UTF8String in their own), so comparing the encodings alone would reject
 /// valid chains. Non-ASCII text and other value types must be byte-equal.
-/// Malformed names match only when their encodings are equal.
+/// Malformed names, and names over 4096 bytes, match only when their encodings
+/// are equal.
 pub fn namesMatch(a_der: []const u8, b_der: []const u8) bool {
     if (std.mem.eql(u8, a_der, b_der)) return true;
+    // An issuer name from the peer is compared with every configured anchor.
+    if (a_der.len > max_folded_name_len or b_der.len > max_folded_name_len) return false;
     return namesMatchNormalised(a_der, b_der) catch false;
 }
 
