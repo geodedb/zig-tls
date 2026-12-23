@@ -21,9 +21,8 @@
 //! - Tested against RFC 9001 Appendix A.1 test vectors
 //!
 //! ## Design Notes
-//! Uses Zig standard library HKDF implementations (std.crypto.kdf.hkdf.HkdfSha256,
-//! std.crypto.kdf.hkdf.HkdfSha512) for all cryptographic operations.
-//! No external dependencies required.
+//! Hashes, HMAC and HKDF go through the crypto_backend module: the Zig standard
+//! library by default, the OpenSSL FIPS provider with `-Dfips=true`.
 const std = @import("std");
 // fips-exempt: non-security — compile-time digest sizes only. All actual hash,
 // HMAC, and HKDF operations route through the crypto_backend seam (`cb.*`)
@@ -32,15 +31,6 @@ const SHA256_DIGEST_LEN = std.crypto.hash.sha2.Sha256.digest_length; // fips-exe
 const SHA384_DIGEST_LEN = std.crypto.hash.sha2.Sha384.digest_length; // fips-exempt: non-security — compile-time digest size
 // fips-exempt: non-security — secure memory zeroization, not a crypto algorithm.
 const secureZero = std.crypto.secureZero;
-
-// Public HKDF aliases retained ONLY for out-of-tree test vectors
-// (tests/rfc8446_vectors.zig, tests/rfc9001/*) that reference
-// key_schedule.HkdfSha256 directly. Library code routes HKDF through the
-// crypto_backend seam (cb.Kdf.*); these are never used by src/ crypto paths.
-// fips-exempt: non-security — test-only type aliases, no src crypto operation
-// is performed through them.
-pub const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256; // fips-exempt: non-security — test-only alias, no src crypto op
-pub const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384); // fips-exempt: non-security — test-only alias, no src crypto op
 
 /// QUIC packet protection keys for AES-128-GCM, see `deriveKeyIvHpHash`.
 pub const KeyMaterial = struct {
