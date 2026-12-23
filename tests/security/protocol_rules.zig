@@ -217,3 +217,22 @@ test "key update: updating again from on_secret_available sends both messages in
     try testing.expectEqualSlices(u8, NestedUpdate.announced[1].slice(), slot.value.slice());
     try testing.expect(!std.mem.eql(u8, NestedUpdate.announced[0].slice(), slot.value.slice()));
 }
+
+test "key update: QUIC refuses the message before touching a key" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]u8{ 0, 1 }) |request| {
+        var server = try Context.init(serverConfig(), .{});
+        defer server.deinit();
+        var client = try Context.init(clientConfig(), .{});
+        defer client.deinit();
+        try relay(arena, &client, &server);
+        for ([_]*Context{ &client, &server }) |ctx| {
+            try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Application, &.{ 24, 0, 0, 1, request }));
+            try testing.expectEqual(tls13.HandshakePhase.terminated, ctx.phase);
+            // Only the alert: no answering KeyUpdate.
+            try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, ctx, .Application));
+        }
+    }
+}
