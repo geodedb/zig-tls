@@ -810,52 +810,33 @@ fn countFromInteger(content: []const u8) !u32 {
 /// Parse Subject Alternative Name extension (OID 2.5.29.17).
 /// Extracts dNSName entries (GeneralName choice [2]) from the SAN extension.
 /// RFC 5280 §4.2.1.6
+/// Keeps every entry: public CAs issue certificates with a hundred names and
+/// more, so a cap would refuse valid servers (SEC-101).
 fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
-    var vd2 = asn1.Decoder.init(inner);
-    const san_seq = try vd2.readSequence();
-    var dns_list: [32][]const u8 = undefined;
-    var dns_len: usize = 0;
-    var ip_list: [32][]const u8 = undefined;
-    var ip_len: usize = 0;
-    var s2 = asn1.Decoder.init(san_seq);
-    while (s2.off < s2.buf.len) {
-        const gn = try s2.readTLV();
+    var outer = asn1.Decoder.init(inner);
+    var names = asn1.Decoder.init(try outer.readSequence());
+    var dns = std.ArrayList([]const u8).empty;
+    defer dns.deinit(alloc);
+    var ip = std.ArrayList([]const u8).empty;
+    defer ip.deinit(alloc);
+    while (names.off < names.buf.len) {
+        const gn = try names.readTLV();
         if (asn1.tagClass(gn.tag) != .context) return error.UnexpectedTag;
         switch (asn1.tagNumber(gn.tag)) {
             // dNSName [2] IA5String
-            2 => {
-                if (dns_len < dns_list.len) {
-                    dns_list[dns_len] = gn.val;
-                    dns_len += 1;
-                }
-            },
+            2 => try dns.append(alloc, gn.val),
             // iPAddress [7] OCTET STRING (4 bytes IPv4, 16 bytes IPv6)
             7 => {
                 if (gn.val.len != 4 and gn.val.len != 16) return error.InvalidAddress;
-                if (ip_len < ip_list.len) {
-                    ip_list[ip_len] = gn.val;
-                    ip_len += 1;
-                }
+                try ip.append(alloc, gn.val);
             },
             else => {},
         }
     }
-    if (dns_len == 0 and ip_len == 0) return null;
-    var out: SubjectAltName = .{ .dns = &.{}, .ip = &.{} };
-    if (dns_len > 0) {
-        const heap_dns = try alloc.alloc([]const u8, dns_len);
-        @memcpy(heap_dns, dns_list[0..dns_len]);
-        out.dns = heap_dns;
-    }
-    if (ip_len > 0) {
-        const heap_ip = alloc.alloc([]const u8, ip_len) catch |e| {
-            if (out.dns.len > 0) alloc.free(out.dns);
-            return e;
-        };
-        @memcpy(heap_ip, ip_list[0..ip_len]);
-        out.ip = heap_ip;
-    }
-    return out;
+    if (dns.items.len == 0 and ip.items.len == 0) return null;
+    const dns_owned = try dns.toOwnedSlice(alloc);
+    errdefer alloc.free(dns_owned);
+    return .{ .dns = dns_owned, .ip = try ip.toOwnedSlice(alloc) };
 }
 
 /// Parse Basic Constraints extension (OID 2.5.29.19).
@@ -1133,34 +1114,18 @@ const PolicyExtResult = struct {
 };
 
 fn parseExtPolicyMappings(alloc: std.mem.Allocator, inner: []const u8) !?PolicyMappings {
-    var pmd = asn1.Decoder.init(inner);
-    const pm_seq = try pmd.readSequence();
-    var pm_dec = asn1.Decoder.init(pm_seq);
-
-    var mappings: [16]PolicyMapping = undefined;
-    var mappings_len: usize = 0;
-
-    while (pm_dec.off < pm_dec.buf.len) {
-        const mapping_seq = try pm_dec.readSequence();
-        var map_dec = asn1.Decoder.init(mapping_seq);
-
-        const issuer_policy = try map_dec.readOID();
-        const subject_policy = try map_dec.readOID();
-
-        if (mappings_len == mappings.len) return error.TooManyPolicyMappings;
-        mappings[mappings_len] = .{
-            .issuer_policy = issuer_policy,
-            .subject_policy = subject_policy,
-        };
-        mappings_len += 1;
+    var outer = asn1.Decoder.init(inner);
+    var seq = asn1.Decoder.init(try outer.readSequence());
+    var mappings = std.ArrayList(PolicyMapping).empty;
+    defer mappings.deinit(alloc);
+    while (seq.off < seq.buf.len) {
+        var pair = asn1.Decoder.init(try seq.readSequence());
+        const issuer_policy = try pair.readOID();
+        const subject_policy = try pair.readOID();
+        try mappings.append(alloc, .{ .issuer_policy = issuer_policy, .subject_policy = subject_policy });
     }
-
-    if (mappings_len > 0) {
-        const heap_mappings = try alloc.alloc(PolicyMapping, mappings_len);
-        @memcpy(heap_mappings, mappings[0..mappings_len]);
-        return .{ .mappings = heap_mappings };
-    }
-    return null;
+    if (mappings.items.len == 0) return null;
+    return .{ .mappings = try mappings.toOwnedSlice(alloc) };
 }
 
 fn parseExtPolicyConstraints(inner: []const u8) !?PolicyConstraints {
@@ -1246,8 +1211,8 @@ fn parseExtPolicyConstraints(inner: []const u8) !?PolicyConstraints {
 /// - Zero-copy: All slices in Certificate reference the input `der` buffer
 /// - Shallow Subject parsing: Only extracts Common Name (CN), ignores O/OU/C/etc
 /// - SAN filtering: Only extracts dNSName entries (GeneralName [2]), ignores others
-/// - Extension limit: SubjectAltName limited to 8 DNS names (array allocation)
-/// - OID matching: Uses suffix matching for extension OIDs (last N bytes)
+/// - Extension limit: at most 32 extensions; SubjectAltName entries are not limited
+/// - Malformed extensions: an extension processed here that does not decode rejects the certificate
 ///
 /// ## Security Considerations
 /// This function only parses the certificate structure. It does NOT:
