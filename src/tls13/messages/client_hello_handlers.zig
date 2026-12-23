@@ -501,9 +501,12 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     const kept = @min(identity_count, max_kept);
     const owned_identities = try ctx.alloc.dupe(PskIdentity, identities[0..kept]);
     errdefer ctx.alloc.free(owned_identities);
+    // Not inside the literal below: a failure there could leave the field half
+    // written, and the caller frees what the field holds.
+    const owned_binders = try ctx.alloc.dupe([]const u8, binders[0..kept]);
     ctx.ch.pre_shared_key = PreSharedKey{
         .identities = owned_identities,
-        .binders = try ctx.alloc.dupe([]const u8, binders[0..kept]),
+        .binders = owned_binders,
         .binders_len = binders_len,
     };
     // NOTE: the outer parse loop sets `psk_seen = true` immediately after
