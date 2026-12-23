@@ -5,6 +5,52 @@
 
 ---
 
+## Scope decisions for RFC 9001 §5.4 and §5.5 (2026-12-22)
+
+Documentation only. Moved from `docs/GAP_ANALYSIS.md`; the evidence below is as
+recorded there.
+
+### GAP-0136: Retry integrity (RFC 9001 §5.5) — document scope decision [RESOLVED]
+
+- **Issue:** [#274](https://gitlab.com/devnw/zig/tls/-/work_items/274)
+- **Category:** Feature
+- **Severity:** Low (Wishlist)
+- **Status:** Resolved 2026-12-22 (option B: out of scope)
+- **Requirement source:** RFC 9001 §5.5; `tests/rfc9001/section_5_5_retry_integrity.zig:17-20`; `docs/RFC_COVERAGE.md:53`.
+- **Current state (evidence — reconfirmed 2026-04-27):**
+  - `tests/rfc9001/section_5_5_retry_integrity.zig:17-20` — stub with "not implemented" comment still in place.
+  - `grep -rn 'retry_aead\|retry_integrity\|computeRetryTag' src/` → 0 matches; no helper in `src/`.
+- **Why this is a gap:** Scope ambiguity — Retry tag derivation uses TLS primitives (AEAD_AES_128_GCM + fixed key) but is typically the transport layer's responsibility.
+- **Impact/Risk:** Users expecting complete RFC 9001 coverage may be surprised; downstream QUIC transport must implement externally.
+- **Recommended fix:** Either (A) implement `src/record/retry.zig` with compute/verify helpers + test, or (B) formally mark out-of-scope in RFC_COVERAGE.md and ARCHITECTURE.md.
+- **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark out-of-scope with rationale. Either closes this issue.
+- **Labels:** `gap`, `rfc::9001`, `type::feature`, `priority::low`, `status::wishlist`, `component::record`
+- **Created:** 2026-04-21
+- **Resolution:** §5.5 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolved:** 2026-12-22
+
+### GAP-0142: RFC 9001 §5.4 Header Protection — formal scope decision missing [RESOLVED]
+
+- **Issue:** [#342](https://gitlab.com/devnw/zig/tls/-/work_items/342)
+- **Category:** Docs
+- **Severity:** Low
+- **Risk Score:** 4
+- **Status:** Resolved 2026-12-22 (option B: out of scope)
+- **Requirement source:** RFC 9001 §5.4; `docs/RFC_COVERAGE.md:52` (`[ ]` Impl with no rationale); `tests/rfc9001/section_5_4_header_protection.zig:5-15` (file-header rationale only — TLS-crypto vs QUIC-transport boundary).
+- **Current state (evidence):**
+  - `docs/RFC_COVERAGE.md:52` — `[ ]` Impl flag with no rationale row.
+  - `src/key_schedule.zig:725-744` — only the HP key derivation (`deriveKeyIvHp` / `deriveKeyIvHpV2`) is implemented; no wire-application code.
+  - `grep -rn 'applyHeaderProtection\|unprotectHeader' src/` → 0 hits (the test stub itself names these as gated APIs).
+  - `tests/rfc9001/section_5_4_header_protection.zig:5-15` — explicit out-of-scope rationale: "Header protection is NOT implemented in this crate — the project scope is the TLS 1.3 key-schedule layer that feeds a separate QUIC implementation".
+- **Why this is a gap:** Same shape as GAP-0136 (Retry integrity, §5.5) — a §5.4 row that is `[ ]` with no formally-recorded scope decision, despite the in-file comment already stating the boundary. The matrix and ARCHITECTURE.md should make this explicit.
+- **Impact/Risk:** Docs/scope clarity; downstream readers are surprised. No security impact.
+- **Recommended fix:** Either (A) implement HP wire-application (`record/header_protection.zig`) + tests, or (B) add an explicit out-of-scope row to `docs/RFC_COVERAGE.md` and a corresponding subsystem-boundary note to `docs/ARCHITECTURE.md` (HP belongs to the QUIC layer per the file-header comment in `tests/rfc9001/section_5_4_header_protection.zig:5-15`).
+- **Acceptance criteria:** Either impl+test lands OR both docs explicitly mark §5.4 out-of-scope with rationale. Either closes this issue.
+- **Labels:** `gap`, `rfc::9001`, `severity::low`, `priority::low`, `type::docs`, `status::wishlist`
+- **Created:** 2026-04-27
+- **Resolution:** §5.4 is marked out of scope, with the reason, in `docs/RFC_COVERAGE.md` ("Out of scope: RFC 9001 §5.4 and §5.5") and `docs/ARCHITECTURE.md` ("Scope").
+- **Resolved:** 2026-12-22
+
 ## Conformance-suite reality pass (2026-06-10)
 
 A quality audit found that the `tests/conformance/openssl|boringssl/*.zig` X.509 /
@@ -32,7 +78,9 @@ checks, which surfaced and fixed a genuine interop bug:
 - Added `tests/test_certs.zig` module so nested conformance modules can reach the
   embedded DER fixtures.
 
-**Still placeholder / lower-value (tracked, not yet converted):**
+**Still placeholder / lower-value (tracked, not yet converted)** (the `openssl/` files
+were converted later the same day, see "Conformance completion" below; the
+`boringssl/` files were not):
 
 - `openssl/{mutual_tls,client_auth}.zig` — `.signature_valid = true` chain
   theater; mostly DUPLICATE the now-real `chain_validation` coverage. Convert to
