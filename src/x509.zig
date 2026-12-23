@@ -1939,12 +1939,8 @@ fn ipLiteralBytes(name: []const u8, buf: *[16]u8) ?[]const u8 {
 }
 
 pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
-    // RFC 6125 §6.4.1 / RFC 2818: when the reference identity is an IP literal,
-    // match it against iPAddress SANs. Without this, a peer dialed by IP (e.g. a
-    // Raft cluster member) failed verification even with a correct IP SAN
-    // (GAP-0838). This is additive: on no IP-SAN match we fall through to the
-    // legacy dNSName/CN matching so existing self-signed certs that carry the
-    // address only in the CN (no SAN) keep verifying as before.
+    // RFC 2818 §3.1: an IP address matches iPAddress SANs only (GAP-0838).
+    // Falling back to DNS names let "*.0.2.1" match 192.0.2.1.
     var ip_buf: [16]u8 = undefined;
     if (ipLiteralBytes(name, &ip_buf)) |want| {
         if (cert.san) |san| {
@@ -1952,6 +1948,7 @@ pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
                 if (std.mem.eql(u8, ip, want)) return true;
             }
         }
+        return false;
     }
     // Case-insensitive match per RFC 4343; wildcard support for leading label.
     if (cert.san) |san| {
@@ -2549,7 +2546,7 @@ fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *u
 
     const allowed = switch (form) {
         2 => blk: {
-            // matchDnsName also accepts an IP literal written as a DNS name.
+            // Callers may read an IP literal out of a DNS name themselves.
             var ip_buf: [16]u8 = undefined;
             if (ipLiteralBytes(value, &ip_buf)) |ip| {
                 if (!checkIpNameConstraints(ip, nc)) break :blk false;
