@@ -59,7 +59,7 @@ Legend:
 | 5.5     | Retry integrity                          | n/a  | n/a  |
 | 6       | Key updates                              | [p]  | [p]  |
 | 8.1     | ALPN is mandatory                        | [p]  | [p]  |
-| 8.2     | Transport parameters extension           | [p]  | [x]  |
+| 8.2     | Transport parameters extension           | [x]  | [x]  |
 
 RFC 9369 (QUIC v2): §3.3.1 (initial salt) and §3.3.2 (labels) are implemented in
 `src/key_schedule.zig`. Version negotiation belongs to the transport.
@@ -95,8 +95,6 @@ Notes on `[p]` rows:
   transport's.
 - **RFC 9001 §8.1:** ALPN is negotiated and enforced if at least one side
   configures it. If neither does, the handshake goes on without a protocol.
-- **RFC 9001 §8.2:** in `.tls` mode a Context accepts the extension from the
-  peer. The RFC wants a fatal `unsupported_extension` alert there.
 - **RFC 5280 §4.1:** the version number is not evaluated, and serial numbers that
   §4.1.2.2 forbids to CAs (zero, negative, longer than 20 octets) are accepted.
 - **RFC 5280 §4.2.1.11:** certificate policies are not evaluated. A chain in
