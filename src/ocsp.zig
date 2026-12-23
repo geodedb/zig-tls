@@ -464,6 +464,21 @@ fn parseSingleResponseTimes(
     return .{ .this_update = single_this_update, .next_update = next_update };
 }
 
+/// RFC 6960 §4.2.2.2: a delegated responder's certificate must be current,
+/// carry id-kp-OCSPSigning, and be signed by the issuer itself.
+fn checkDelegatedResponder(
+    allocator: std.mem.Allocator,
+    responder: *const x509.Certificate,
+    responder_der: []const u8,
+    issuer: IssuerInfo,
+    now_unix: i64,
+) OcspError!void {
+    x509.checkValidity(now_unix, responder) catch return OcspError.ResponderCertInvalid;
+    const eku = responder.eku orelse return OcspError.ResponderMissingEku;
+    if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
+    if (!x509.verifyCertificateSignedBy(responder, responder_der, issuer.cert, allocator)) return OcspError.ResponderSignatureInvalid;
+}
+
 /// QUAL-340 validator 4: resolve the signing SPKI (issuer's or a delegated
 /// responder cert's) and verify the BasicOCSPResponse signature over
 /// `tbsResponseData`. For delegated responders, enforce validity window and
@@ -478,12 +493,13 @@ fn verifySignerChain(
     if (decoded.responder_cert_der) |resp_der| {
         const responder_cert = x509.parseCert(allocator, resp_der) catch return OcspError.ResponderCertParse;
         defer responder_cert.deinit(allocator);
-        x509.checkValidity(now_unix, &responder_cert) catch return OcspError.ResponderCertInvalid;
-        if (responder_cert.eku) |eku| {
-            if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
-        } else return OcspError.ResponderMissingEku;
-        if (!x509.verifyCertificateSignedBy(&responder_cert, resp_der, issuer.cert, allocator)) return OcspError.ResponderSignatureInvalid;
-        signer_spki = responder_cert.spki;
+        // A CA that signs directly may include its own certificate. Its key
+        // decides that, never its name, and the signature is still checked
+        // against the issuer's key below.
+        if (!std.mem.eql(u8, responder_cert.spki, issuer.cert.spki)) {
+            try checkDelegatedResponder(allocator, &responder_cert, resp_der, issuer, now_unix);
+            signer_spki = responder_cert.spki;
+        }
     }
 
     if (!x509.verifySignatureWithSpki(signer_spki, decoded.response_data_der, decoded.sig_algo_oid, decoded.signature_bits, allocator)) {
