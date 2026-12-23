@@ -1983,7 +1983,7 @@ pub fn matchDnsName(cert: *const Certificate, name: []const u8) bool {
 /// with the X.509 Certificate / CRL CertificateList outer shape:
 /// `SEQUENCE { tbs, signatureAlgorithm AlgorithmIdentifier, signatureValue BIT STRING }`.
 /// `readBitString()` strips the BIT STRING unused-bits byte, so `sig_der` is the
-/// raw signature ready to pass to `verifyCertSig`.
+/// raw signature. Pass `algo` and `sig_der` to `verifySignedData`.
 pub fn parseCertSignature(der: []const u8) !struct { algo_oid: []const u8, algo: []const u8, sig_der: []const u8 } {
     var d = asn1.Decoder.init(der);
     const cert_seq = try d.readSequence();
@@ -2290,7 +2290,8 @@ pub fn verifyCertificateSignedBy(cert: *const Certificate, cert_der: []const u8,
     return verifySignedData(issuer.spki, cert.tbs, parsed.algo, parsed.sig_der, alloc);
 }
 
-/// Verify a DER signature over the provided TBSCertificate-compatible bytes using an SPKI.
+/// Verify a signature given only the algorithm's OID, as SCTs do. See
+/// `verifySignedData` for certificates, CRLs and OCSP responses.
 pub fn verifySignatureWithSpki(spki_der: []const u8, signed: []const u8, algo_oid: []const u8, sig_der: []const u8, alloc: std.mem.Allocator) bool {
     return verifyCertSig(spki_der, signed, algo_oid, sig_der, alloc);
 }
