@@ -87,7 +87,7 @@ fn smokeVerify(input: []const u8) !void {
     switch (parsed.hash_id) {
         0 => {
             fba.reset();
-            const wrapper = sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, 32, alloc) catch false;
+            const wrapper = sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, alloc) catch false;
             fba.reset();
             const generic = sigmod.rsaPssVerifyGeneric(Sha256, parsed.spki, parsed.msg, parsed.sig, alloc) catch false;
             if (wrapper != generic) return error.DifferentialDivergence;
@@ -126,7 +126,7 @@ test "rsa_pss seed corpus: SHA-256 valid 2048 verifies" {
     var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
     const alloc = fba.allocator();
 
-    const r = try sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, 32, alloc);
+    const r = try sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, alloc);
     try testing.expect(r);
 }
 
@@ -138,7 +138,7 @@ test "rsa_pss seed corpus: SHA-256 corrupt rejected" {
     var fba = std.heap.FixedBufferAllocator.init(&alloc_buf);
     const alloc = fba.allocator();
 
-    const r = try sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, 32, alloc);
+    const r = try sigmod.rsa_pss_verify_sha256(parsed.spki, parsed.msg, parsed.sig, alloc);
     try testing.expect(!r);
 }
 
