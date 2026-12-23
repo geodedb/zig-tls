@@ -376,3 +376,65 @@ test "phase: a message received after the handshake moves it to post_handshake" 
     try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Application, &.{ 20, 0, 0, 0 }));
     try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &client, .Application));
 }
+
+// ---------------------------------------------------------------------------
+// Bounds on what an unauthenticated peer can make us do
+// ---------------------------------------------------------------------------
+
+test "bounds: a server looks up only the first 16 offered PSK identities" {
+    const Lookup = struct {
+        var calls: usize = 0;
+        fn find(ctx: *Context, identity: []const u8) ?[]const u8 {
+            calls += 1;
+            return fixtures.lookupTicket(ctx, identity);
+        }
+    };
+    const Identity = hostile.Client.Identity;
+    // A client may offer more; the server is then free not to use them (§4.2.11).
+    for ([_]struct { known_at: usize, psk: bool }{ .{ .known_at = 15, .psk = true }, .{ .known_at = 16, .psk = false } }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var identities = [_]Identity{.{ .name = "nobody-issued-this", .key = &fixtures.psk }} ** 200;
+        identities[case.known_at].name = fixtures.ticket;
+        Lookup.calls = 0;
+        var server = try Context.init(serverConfig(), .{ .on_ticket_lookup = Lookup.find });
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        try server.processCrypto(.Initial, try client.clientHello(.{ .identities = &identities }));
+        try testing.expectEqual(@as(usize, 16), Lookup.calls);
+        try testing.expectEqual(case.psk, server.peer_authentication == .psk);
+        try testing.expect(server.secrets.slot(.Handshake, .send).valid);
+    }
+}
+
+test "bounds: a retry cookie too long to echo ends the handshake with an error" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    const cookie = try arena.alloc(u8, 65470);
+    @memset(cookie, 'c');
+    const retry = try server.helloRetryRequestWithCookie(try poll(arena, &client, .Initial), cookie);
+    try testing.expectError(error.CookieTooLarge, client.processCrypto(.Initial, retry));
+    try expectAlertAtInitial(arena, &client, 50);
+}
+
+test "bounds (control): a client echoes a long cookie that fits" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    const cookie = try arena.alloc(u8, 32 * 1024);
+    @memset(cookie, 'c');
+    try client.processCrypto(.Initial, try server.helloRetryRequestWithCookie(try poll(arena, &client, .Initial), cookie));
+    const second = try poll(arena, &client, .Initial);
+    try testing.expect(std.mem.indexOf(u8, second, cookie) != null);
+}

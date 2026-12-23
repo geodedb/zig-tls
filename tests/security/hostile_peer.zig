@@ -131,10 +131,14 @@ pub const Server = struct {
 
     /// Answer ClientHello1 with a cookie-only HelloRetryRequest.
     pub fn helloRetryRequest(self: *Server, client_hello: []const u8) ![]const u8 {
+        return self.helloRetryRequestWithCookie(client_hello, "retry-cookie");
+    }
+
+    pub fn helloRetryRequestWithCookie(self: *Server, client_hello: []const u8, cookie: []const u8) ![]const u8 {
         const arena = self.flight.arena;
         try self.flight.transcript.add(arena, client_hello);
         try self.flight.transcript.collapse(arena);
-        const built = try tls13_full.buildHelloRetryRequest(arena, group, "retry-cookie", null);
+        const built = try tls13_full.buildHelloRetryRequest(arena, group, cookie, null);
         const hrr = try tls13.encodeHandshake(arena, .server_hello, try withoutExtension(arena, built, 0x33));
         try self.flight.transcript.add(arena, hrr);
         return hrr;
