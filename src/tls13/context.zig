@@ -275,6 +275,9 @@ pub const Callbacks = struct {
     /// - Configure protocol handler based on ALPN
     /// - Store local parameters for connection state
     ///
+    /// The slices in `meta` are borrowed: copy what is needed after the call,
+    /// or after calling `setTransportParameters` in it.
+    ///
     /// null = Metadata not propagated.
     on_handshake_metadata: ?*const fn (ctx: *Context, meta: HandshakeMetadata) anyerror!void = null,
 
@@ -311,6 +314,10 @@ pub const Callbacks = struct {
     /// Called when the server receives a pre_shared_key extension.
     /// The application should look up the PSK associated with the ticket identity.
     /// Returns the PSK if found, or null if not found.
+    ///
+    /// The slice is read as soon as the callback returns and not again: it must
+    /// not point into the callback's own stack frame, but may be a buffer that
+    /// the next callback (including `on_ticket_info`) reuses or wipes.
     on_ticket_lookup: ?*const fn (ctx: *Context, identity: []const u8) ?[]const u8 = null,
 
     /// Called after `on_ticket_lookup` returned a PSK for `identity`, to learn
@@ -948,8 +955,12 @@ pub const Context = struct {
     /// Parameters:
     /// - tp_bytes: Encoded transport parameters (TLV format from quic_transport_params.zig)
     ///
-    /// Note: This updates the config's quic_transport_parameters pointer to reference
-    /// the provided bytes. Caller must ensure the bytes remain valid for the Context's lifetime.
+    /// The bytes are copied. Parameters set earlier are freed: slices of them from
+    /// `localTransportParameters`, `metadataView` or the `HandshakeMetadata` given
+    /// to `on_handshake_metadata` are invalid afterwards.
+    ///
+    /// A server may call this up to and including `on_handshake_metadata`, a client
+    /// before `startClientHandshake`; later calls change nothing the peer sees.
     pub fn setTransportParameters(self: *Context, tp_bytes: []const u8) !void {
         // Store in the mutable local_transport_parameters field instead of trying to modify the immutable config
         // The config's quic_transport_parameters is set at Context creation time; this allows updating it later
@@ -1064,6 +1075,10 @@ pub const Context = struct {
     fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
+
+        // The ClientHello is not queued yet: nothing can answer it. This is a
+        // call from the callback that announces the 0-RTT key.
+        if (self.config.role == .Client and self.phase == .initial) return HandshakeError.UnexpectedMessage;
 
         // Called from a callback of the message being processed at this level:
         // appending would move the bytes the outer call still reads.
@@ -2411,12 +2426,15 @@ pub const Context = struct {
     /// `server_flight_builders.buildEncryptedExtensionsMsg`. Context performs the
     /// stateful pre-work (ensureLocalTransportParameters, notifyMetadata), then delegates the byte encoding.
     fn buildEncryptedExtensionsMsg(self: *Context) ![]u8 {
+        // The callback sees our transport parameters and may replace them with
+        // setTransportParameters, which frees these: take them afterwards.
+        if (self.config.transport_mode != .tls) _ = try self.ensureLocalTransportParameters();
+        try self.notifyMetadata();
         // .tls mode: emit EE with no quic_transport_parameters extension.
         const server_tp: ?[]const u8 = if (self.config.transport_mode == .tls)
             null
         else
             try self.ensureLocalTransportParameters();
-        try self.notifyMetadata();
         return server_flight_builders.buildEncryptedExtensionsMsg(self.scratch_arena.allocator(), .{
             .alpn = self.negotiated_alpn,
             .quic_transport_parameters = server_tp,
