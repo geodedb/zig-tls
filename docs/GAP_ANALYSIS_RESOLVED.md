@@ -116,6 +116,24 @@
   `tests/rfc5280/name_chaining.zig`, `tests/x509_unit_tests.zig`
 - **Resolved date:** 2026-12-23
 
+### QUAL-396: Tests that could not fail [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** 170 tests in files that import the library compared their own constants, the
+  standard library or lengths fixed by a type, or only checked that two results differ. Rewritten where the rule had no other test,
+  deleted where it had or where the library does not do what they described. New known answers:
+  Finished, PSK binders, traffic secret update, QUIC v2 keys, RFC 9001 Appendix A.5.
+- **Evidence:** `tests/rfc8446/`, `tests/rfc9001/`, `tests/ocsp_unit_tests.zig`; changed rows and
+  notes in `docs/RFC_COVERAGE.md`
+- **Resolved date:** 2026-12-23
+
+### QUAL-397: No test of a chain under a long RSA key [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** Chains under RSA CAs of 3072 and 4096 bits, signed with PKCS#1 v1.5 and PSS.
+- **Evidence:** `tests/rfc5280/rsa_issuer_sizes.zig`
+- **Resolved date:** 2026-12-23
+
 ---
 
 ## Third handshake review (2026-12-23)

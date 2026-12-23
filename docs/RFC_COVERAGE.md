@@ -24,6 +24,7 @@ Legend:
 | 4.1.3   | ServerHello                              | [x]  | [x]  |
 | 4.1.4   | HelloRetryRequest                        | [x]  | [x]  |
 | 4.2     | Duplicate and unsolicited extensions     | [x]  | [x]  |
+| 4.2.1   | SupportedVersions extension              | [x]  | [x]  |
 | 4.2.3   | SignatureAlgorithms extension            | [x]  | [x]  |
 | 4.2.4   | CertificateAuthorities extension         | [x]  | [p]  |
 | 4.2.7   | SupportedGroups extension                | [x]  | [x]  |
@@ -56,7 +57,7 @@ Legend:
 | 5.2     | Initial secrets                          | [x]  | [x]  |
 | 5.3     | AEAD usage                               | [x]  | [x]  |
 | 5.4     | Header protection                        | n/a  | n/a  |
-| 5.5     | Retry integrity                          | n/a  | n/a  |
+| 5.8     | Retry integrity                          | n/a  | n/a  |
 | 6       | Key updates                              | [p]  | [p]  |
 | 8.1     | ALPN is mandatory                        | [p]  | [p]  |
 | 8.2     | Transport parameters extension           | [x]  | [x]  |
@@ -83,13 +84,19 @@ Notes on `[p]` rows:
 
 - **RFC 8446 §4.6.1:** `src/tls13/messages.zig` builds and parses the message,
   and a client delivers it through `on_session_ticket`. A server `Context` does
-  not send tickets itself; the application builds and sends them.
+  not send tickets itself; the application builds and sends them. The limit of
+  seven days on `ticket_lifetime` is applied when a server decides on early
+  data, not when the message is built or parsed, and the extensions of the
+  message, such as `max_early_data_size`, reach the application unparsed.
 - **RFC 8446 §4.4.2.1:** a stapled OCSP response is verified, except that one
   which identifies the certificate by SHA-1 counts as absent. SCTs from the TLS
   extension and from the OCSP response are verified against
   `Config.trusted_ct_logs`. SCTs embedded in the certificate are not supported.
 - **RFC 8446 §4.6.2:** `Config.post_handshake_auth` only makes a client tolerate
   the request. The client does not send the extension and does not answer.
+- **RFC 8446 §8** is `[x]` because a server records ClientHellos (§8.2) and
+  checks the age of tickets (§8.3). It does not limit a ticket to one use
+  (§8.1): `TicketState` in `src/zero_rtt.zig` is only a type.
 - **RFC 9001 §6:** the library derives the next secret and refuses a TLS
   KeyUpdate message in `.quic` mode. The Key Phase bit and the timing are the
   transport's.
@@ -163,7 +170,7 @@ OCSP responses for:
 | ML-DSA-44/65/87 | FIPS build only | [ ] | The handshake does not negotiate ML-DSA. See [FIPS.md](FIPS.md). |
 | ECDSA P-521 / SHA-512 | [ ] out-of-scope | [ ] out-of-scope | NEWGAP-02: no constant-time P-521 primitive in the Zig 0.16 stdlib (`std.crypto` ships P-256/P-384 only). The enum value exists to parse legacy advertisements; it is not advertised by default (`Config.supported_signature_schemes` defaults to `[ed25519]`) and is rejected fail-closed (`error.UnsupportedSignatureScheme` in `sig.zig`; `verifyCertSig` returns `false`). |
 
-## Out of scope: RFC 9001 §5.4 and §5.5
+## Out of scope: RFC 9001 §5.4 and §5.8
 
 Decided 2026-12-22 (GAP-0142, GAP-0136). Both belong to the QUIC transport.
 
@@ -171,9 +178,7 @@ Decided 2026-12-22 (GAP-0142, GAP-0136). Both belong to the QUIC transport.
   (`key_schedule.deriveKeyIvHp`). The mask is computed from a sample of the
   protected packet and applied to its first byte and packet number, which only
   the transport has.
-- **§5.5 (Retry integrity):** the tag is AES-128-GCM over a Retry
+- **§5.8 (Retry integrity):** the tag is AES-128-GCM over a Retry
   pseudo-packet, with a key and nonce fixed by the RFC. It uses no TLS state.
 
-The files `tests/rfc9001/section_5_4_header_protection.zig` and
-`tests/rfc9001/section_5_5_retry_integrity.zig` are placeholders that say so;
-they test nothing. See also "Scope" in `docs/ARCHITECTURE.md`.
+See also "Scope" in `docs/ARCHITECTURE.md`.
