@@ -193,6 +193,8 @@ pub const PskIdentity = struct {
 pub const PreSharedKey = struct {
     identities: []PskIdentity, // RFC 8446 §4.2.11: List of offered PSK identities
     binders: [][]const u8, // RFC 8446 §4.2.11: HMAC binders for each identity
+    /// Length of all binders the client sent, each with its length byte.
+    binders_len: usize = 0,
 };
 
 /// Parse a full TLS 1.3 ClientHello message (RFC 8446 §4.1.2).

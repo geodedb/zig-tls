@@ -888,7 +888,7 @@ pub fn build(b: *std.Build) void {
     const revocation_step = b.step("test-revocation", "Run the CRL, OCSP and SCT tests, alone and in handshakes");
     const revocation_tests = [_][]const u8{ "crl", "crl_handshake", "sct_handshake", "status_request" };
     const handshake_step = b.step("test-handshake", "Run the tests of authentication, closing and allocations in whole handshakes");
-    const handshake_tests = [_][]const u8{ "auth_ordering", "connection_close", "perf_outbound_allocs", "perf_validate_chain_parsed" };
+    const handshake_tests = [_][]const u8{ "auth_ordering", "connection_close", "perf_outbound_allocs", "perf_validate_chain_parsed", "sec098_psk_cardinality" };
 
     for (tests) |test_info| {
         const unit_test = b.addTest(.{
