@@ -112,6 +112,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.UnsupportedVersion => .protocol_version,
         error.MissingKeyShare => .missing_extension,
         error.UnsupportedKeyShareGroup => .illegal_parameter,
+        error.NoSharedGroup => .handshake_failure, // RFC 8446 §4.1.1
         error.NoCipherSuite => .handshake_failure,
         error.MissingTransportParameters => .missing_extension,
         error.AlpnNegotiationFailed => .no_application_protocol,

@@ -307,20 +307,17 @@ pub const ClientHelloInfo = struct {
         // (see docs/QUIC_INTEROP_HRR_ISSUE.md).
         const key_share = parsed.key_share orelse blk: {
             if (!parsed.key_share_empty) return HandshakeError.MissingKeyShare;
-            // RFC 8446 §4.2.8: an empty list asks for a HelloRetryRequest. That
-            // needs a group both sides support.
-            const groups = parsed.supported_groups orelse return error.UnsupportedKeyShareGroup;
-            if (std.mem.indexOfScalar(tls13_full.NamedGroup, groups, preferred_group) == null)
-                return error.UnsupportedKeyShareGroup;
+            // RFC 8446 §4.2.8: an empty list asks for a HelloRetryRequest.
             // Like a share of a group the server does not use.
             break :blk tls13_full.KeyShareEntry{ .group = .secp256r1, .key_exchange = body[0..0], .raw_group_code = 0 };
         };
-        // A FIPS server may select or request the hybrid only when the peer
-        // advertised it. Never invent support from a key_share alone.
-        if (preferred_group == .x25519_mlkem768) {
-            const groups = parsed.supported_groups orelse return error.UnsupportedKeyShareGroup;
+        // RFC 8446 §4.1.4: a HelloRetryRequest may only ask for a group the client
+        // lists. A FIPS server does not select the hybrid without that either:
+        // never invent support from a key_share alone.
+        if (key_share.group != preferred_group or preferred_group == .x25519_mlkem768) {
+            const groups = parsed.supported_groups orelse return error.NoSharedGroup;
             if (std.mem.indexOfScalar(tls13_full.NamedGroup, groups, preferred_group) == null)
-                return error.UnsupportedKeyShareGroup;
+                return error.NoSharedGroup;
         }
 
         // PERF-201: Own `raw` once and reslice views to it instead of duping every field.
