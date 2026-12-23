@@ -33,6 +33,14 @@ pub const ocsp_response_revoked = @embedFile("test_certs/ocsp_response_revoked.d
 pub const ocsp_ca = @embedFile("test_certs/ocsp_ca.der");
 pub const ocsp_leaf = @embedFile("test_certs/ocsp_leaf.der");
 
+// OCSP issuer selection in a handshake (gen_ocsp_delegated.sh).
+pub const ocsp_dg_ca = @embedFile("test_certs/ocsp_dg_ca.der");
+pub const ocsp_dg_imposter_ca = @embedFile("test_certs/ocsp_dg_imposter_ca.der");
+pub const ocsp_dg_leaf = @embedFile("test_certs/ocsp_dg_leaf.der");
+pub const ocsp_dg_leaf_key = @embedFile("test_certs/ocsp_dg_leaf_key.der");
+pub const ocsp_dg_direct = @embedFile("test_certs/ocsp_dg_direct.der");
+pub const ocsp_dg_imposter = @embedFile("test_certs/ocsp_dg_imposter.der");
+
 // CRL fixtures (gen_crl.sh).
 pub const crl_empty = @embedFile("test_certs/crl_empty.der");
 pub const crl_with_revoked = @embedFile("test_certs/crl_with_revoked.der");
