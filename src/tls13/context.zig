@@ -291,8 +291,8 @@ pub const Callbacks = struct {
     ///
     /// Metadata includes:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3)
-    /// - local_transport_parameters: Our QUIC parameters; null on a client that
-    ///   set them only in `Config.quic_transport_parameters`
+    /// - local_transport_parameters: Our QUIC parameters, from
+    ///   `setTransportParameters` or `Config.quic_transport_parameters`
     /// - peer_transport_parameters: The peer's QUIC parameters
     ///
     /// The handshake is not authenticated yet at this point.
@@ -1392,11 +1392,10 @@ pub const Context = struct {
     /// - Server: Sent in EncryptedExtensions (extension 0x0039)
     ///
     /// # Returns
-    /// - Encoded transport parameters (opaque to TLS layer), once
-    ///   `setTransportParameters` was called or, on a server, once
-    ///   EncryptedExtensions was built from `Config.quic_transport_parameters`
-    /// - null otherwise. On a client this includes parameters set only in
-    ///   `Config.quic_transport_parameters`, which are sent all the same
+    /// - The parameters given to `setTransportParameters`, or else those in
+    ///   `Config.quic_transport_parameters`, also before they are sent. In `.tls`
+    ///   mode they are never sent
+    /// - null if neither was set
     pub fn localTransportParameters(self: *const Context) ?[]const u8 {
         return self.local_transport_parameters orelse self.config.quic_transport_parameters;
     }
