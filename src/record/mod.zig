@@ -62,6 +62,9 @@ pub const ContentType = plaintext.ContentType;
 /// Maximum TLSPlaintext fragment length (2^14 bytes).
 pub const max_plaintext_fragment = plaintext.max_plaintext_fragment;
 
+/// Maximum TLSCiphertext fragment length (2^14 + 256 bytes).
+pub const max_ciphertext_fragment = plaintext.max_ciphertext_fragment;
+
 /// Maximum padding length for TLSInnerPlaintext.
 pub const max_inner_padding = plaintext.max_inner_padding;
 
