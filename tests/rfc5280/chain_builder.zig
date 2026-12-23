@@ -96,19 +96,25 @@ pub const Spec = struct {
     san: []const []const u8 = &.{},
     /// NameConstraints value (see `constraints`).
     name_constraints: ?[]const u8 = null,
+    /// basicConstraints value, instead of the one derived from `ca`.
+    basic: ?[]const u8 = null,
+    /// Encoded Extension entries, placed before all others.
+    extra: []const []const u8 = &.{},
 };
 
 fn keyPair(seed: u8) !Ecdsa.KeyPair {
     return Ecdsa.KeyPair.generateDeterministic([_]u8{seed} ** 32);
 }
 
-fn extension(a: std.mem.Allocator, id: u8, value: []const u8) ![]u8 {
+/// Critical extension with OID 2.5.29.`id`.
+pub fn extension(a: std.mem.Allocator, id: u8, value: []const u8) ![]u8 {
     return tlv(a, 0x30, &.{ &.{ 0x06, 0x03, 0x55, 0x1D, id, 0x01, 0x01, 0xFF }, try tlv(a, 0x04, &.{value}) });
 }
 
 pub fn cert(a: std.mem.Allocator, spec: Spec) ![]u8 {
     var exts = std.ArrayList([]const u8).empty;
-    try exts.append(a, try extension(a, 0x13, if (spec.ca) "\x30\x03\x01\x01\xFF" else "\x30\x00"));
+    try exts.appendSlice(a, spec.extra);
+    try exts.append(a, try extension(a, 0x13, spec.basic orelse if (spec.ca) "\x30\x03\x01\x01\xFF" else "\x30\x00"));
     if (spec.san.len > 0) try exts.append(a, try extension(a, 0x11, try tlv(a, 0x30, spec.san)));
     if (spec.name_constraints) |nc| try exts.append(a, try extension(a, 0x1E, nc));
 
