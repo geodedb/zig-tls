@@ -134,6 +134,16 @@
 - **Evidence:** `tests/rfc5280/rsa_issuer_sizes.zig`
 - **Resolved date:** 2026-12-23
 
+### QUAL-400: Downgrade refusal and keyUsage of a chain without a test [CLOSED]
+
+- **Category:** Quality / Tests
+- **Resolution:** A client `Context` gets a ServerHello with each downgrade sentinel and answers
+  with `illegal_parameter`. Chains whose leaf lacks digitalSignature, or whose intermediate or
+  root lacks keyCertSign, end in `KuNotAllowed`. No defect was found.
+- **Evidence:** `tests/rfc8446/section_4_1_3_server_hello.zig`,
+  `tests/rfc5280/path_restrictions.zig`
+- **Resolved date:** 2026-12-23
+
 ---
 
 ## Third handshake review (2026-12-23)

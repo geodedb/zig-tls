@@ -1,6 +1,7 @@
-//! RFC 8446 §4.1.3: the ServerHello that a server sends, read from its bytes.
+//! RFC 8446 §4.1.3: the ServerHello that a server sends, read from its bytes,
+//! and the client's downgrade check.
 //!
-//! What a client refuses in one: src/tls13/context/server_hello_parsers.zig,
+//! What else a client refuses in one: src/tls13/context/server_hello_parsers.zig,
 //! tests/tls13_handshake_tests.zig and tests/security.
 
 const std = @import("std");
@@ -51,6 +52,38 @@ test "RFC 8446 §4.1.3: every ServerHello has a new random, without a downgrade 
     }
     for ([_]Hello{ first, second }) |hello| {
         try testing.expect(!std.mem.startsWith(u8, hello.random[24..], "DOWNGRD"));
+    }
+}
+
+test "RFC 8446 §4.1.3: a client refuses a ServerHello with a downgrade sentinel" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { end: *const [8]u8, refused: bool };
+    for ([_]Case{
+        .{ .end = "DOWNGRD\x01", .refused = true }, // TLS 1.2
+        .{ .end = "DOWNGRD\x00", .refused = true }, // TLS 1.1 or below
+        // Not sentinels: only the last eight bytes, and only these two values.
+        .{ .end = "DOWNGRD\x02", .refused = false },
+        .{ .end = "\x00DOWNGRD", .refused = false },
+    }) |case| {
+        var client = try wire.Context.init(wire.clientConfig(), .{});
+        defer client.deinit();
+        try client.startClientHandshake();
+        // A real answer, in which only the end of the random is changed.
+        const reply = try wire.answer(arena, wire.serverConfig(), try wire.poll(arena, &client));
+        const changed = try arena.dupe(u8, reply);
+        @memcpy(changed[4 + 2 + 24 ..][0..8], case.end);
+
+        if (!case.refused) {
+            try client.processCrypto(.Initial, changed);
+            try testing.expectEqual(null, client.sentAlert());
+            continue;
+        }
+        try testing.expectError(error.DowngradeAttempt, client.processCrypto(.Initial, changed));
+        try testing.expectEqual(.illegal_parameter, client.sentAlert());
+        const alert = try wire.poll(arena, &client);
+        try testing.expectEqualSlices(u8, &.{ 2, 47 }, alert); // fatal, illegal_parameter
     }
 }
 
