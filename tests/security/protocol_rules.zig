@@ -121,6 +121,62 @@ test "alert (control): close_notify and user_canceled do not end the connection"
     try testing.expect(client.handshakeComplete());
 }
 
+const Description = @typeInfo(@typeInfo(@TypeOf(Context.sentAlert)).@"fn".return_type.?).optional.child;
+
+test "alert: only TLS records carry it, never a CRYPTO stream" {
+    // RFC 9001 §4.8: QUIC puts the description into CONNECTION_CLOSE.
+    for ([_]tls13.TransportMode{ .quic, .tls }) |mode| for ([_]Description{ .unexpected_message, .internal_error, .close_notify }) |description| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = clientConfig();
+        config.transport_mode = mode;
+        var client = try Context.init(config, .{});
+        defer client.deinit();
+        try runClient(arena, &client, .complete);
+        const finished = try poll(arena, &client, .Handshake);
+        try testing.expect(finished.len != 0);
+        try testing.expectEqual(@as(?Description, null), client.sentAlert());
+        switch (description) {
+            // A message only a server may get.
+            .unexpected_message => try testing.expectError(error.UnexpectedMessage, client.processCrypto(.Application, &.{ 1, 0, 0, 0 })),
+            .close_notify => try client.sendCloseNotify(),
+            else => try client.sendFatalAlert(description),
+        }
+        try testing.expectEqual(@as(?Description, description), client.sentAlert());
+        const level: u8 = if (description == .close_notify) 1 else 2;
+        const expected: []const u8 = if (mode == .quic) &.{} else &.{ level, @intFromEnum(description) };
+        try testing.expectEqualSlices(u8, &.{}, try poll(arena, &client, .Initial));
+        try testing.expectEqualSlices(u8, &.{}, try poll(arena, &client, .Handshake));
+        try testing.expectEqualSlices(u8, expected, try poll(arena, &client, .Application));
+    };
+}
+
+test "alert: one from the peer is not ours" {
+    var client = try Context.init(clientConfig(), .{});
+    defer client.deinit();
+    try testing.expectError(error.PeerFatalAlert, client.deliverAlert(.Initial, &.{ 2, 40 }));
+    try testing.expect(client.sentAlert() == null);
+}
+
+test "transport parameters: an endpoint's own are known from the start" {
+    const parameters = [_]u8{ 4, 1, 9 };
+    for ([_]tls13.Role{ .Client, .Server }) |role| {
+        var config = if (role == .Client) clientConfig() else serverConfig();
+        config.quic_transport_parameters = &parameters;
+        var ctx = try Context.init(config, .{});
+        defer ctx.deinit();
+        try testing.expectEqualSlices(u8, &parameters, ctx.localTransportParameters() orelse return error.TestUnexpectedResult);
+        try testing.expectEqualSlices(u8, &parameters, ctx.metadataView().local_transport_parameters orelse return error.TestUnexpectedResult);
+        if (role == .Client) {
+            try ctx.startClientHandshake();
+            try testing.expectEqualSlices(u8, &parameters, ctx.localTransportParameters() orelse return error.TestUnexpectedResult);
+        }
+        try ctx.setTransportParameters(&.{ 4, 1, 8 });
+        try testing.expectEqualSlices(u8, &.{ 4, 1, 8 }, ctx.localTransportParameters().?);
+    }
+}
+
 /// The alert must be queued at Initial: the endpoint has no Handshake key to
 /// protect it with, and the peer none to read it with.
 fn expectAlertAtInitial(arena: std.mem.Allocator, ctx: *Context, description: u8) !void {
