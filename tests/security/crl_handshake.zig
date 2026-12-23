@@ -88,9 +88,7 @@ test "crls_der: no usable CRL ends the handshake" {
 }
 
 test "SEC-161: CRLs are checked only for a peer that has the certificate's key" {
-    // A valid P-256 key, but not of this certificate. A changed copy of the leaf's
-    // would not do: the FIPS provider refuses to sign with a key whose halves
-    // do not match.
+    // A valid P-256 key, but not of this certificate.
     const other_key = certs.p256_key;
 
     var client = clientConfig();
