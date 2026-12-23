@@ -883,6 +883,9 @@ pub fn build(b: *std.Build) void {
         "Run unit tests under kcov and write line-coverage reports to zig-out/coverage/ (requires `kcov` on PATH; see docs/adr/0003-coverage-tooling.md)",
     );
 
+    const revocation_step = b.step("test-revocation", "Run the CRL, OCSP and SCT tests, alone and in handshakes");
+    const revocation_tests = [_][]const u8{ "crl", "crl_handshake", "sct_handshake", "status_request" };
+
     for (tests) |test_info| {
         const unit_test = b.addTest(.{
             .root_module = b.createModule(.{
@@ -897,6 +900,9 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test.step);
         if (std.mem.eql(u8, test_info.name, "record")) {
             b.step("test-record", "Run the inline tests of the record module").dependOn(&run_test.step);
+        }
+        for (revocation_tests) |name| {
+            if (std.mem.eql(u8, test_info.name, name)) revocation_step.dependOn(&run_test.step);
         }
 
         // QUAL-315: shadow the test executable under kcov so line-level

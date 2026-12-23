@@ -14,7 +14,12 @@ const certs = @import("test_certs");
 const fixtures = @import("auth_fixtures.zig");
 const hostile = @import("hostile_peer.zig");
 
-const Peer = struct { tls: ?[]const u8 = null, ocsp: ?[]const u8 = null };
+const Peer = struct {
+    tls: ?[]const u8 = null,
+    ocsp: ?[]const u8 = null,
+    /// Signs the CertificateVerify.
+    key: []const u8 = certs.sct_hs_leaf_key,
+};
 
 /// The SCTs the last on_sct_list call received.
 var seen: ?usize = null;
@@ -58,7 +63,7 @@ fn connect(config: tls13.Config, peer: Peer) !void {
     try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
     try server.encryptedExtensions();
     try server.flight.send(.certificate, try tls13_full.buildCertificate(arena, &.{}, &entries));
-    try server.certificateVerify(certs.sct_hs_leaf_key);
+    try server.certificateVerify(peer.key);
     try server.flight.finished();
     try client.processCrypto(.Handshake, try server.flight.take());
     try testing.expect(client.handshakeComplete());
@@ -136,4 +141,37 @@ test "trusted_ct_logs: null leaves require_scts a presence check" {
     // SCTs in the OCSP response are not looked at. require_ocsp asks for it.
     config.require_ocsp = true;
     try testing.expectError(error.MissingSctList, connect(config, .{ .ocsp = certs.sct_hs_ocsp_good }));
+}
+
+test "SEC-161: a flight costs at most 16 SCT signature checks" {
+    const logs = [_]sct.LogKey{trustedLog()};
+    var config = clientConfig(&logs, false);
+    config.on_sct_list = count;
+    try connect(config, .{ .tls = certs.sct_hs_good ** 40 });
+    try testing.expectEqual(@as(?usize, 16), seen);
+    // Both lists share the limit.
+    try connect(config, .{ .tls = certs.sct_hs_good ** 15, .ocsp = certs.sct_hs_ocsp_good });
+    try testing.expectEqual(@as(?usize, 16), seen);
+    try connect(config, .{ .tls = certs.sct_hs_good ** 16, .ocsp = certs.sct_hs_ocsp_good });
+    try testing.expectEqual(@as(?usize, 16), seen);
+
+    // Failed checks count too. SCTs of unknown logs need no check.
+    try requireVerified(.{ .tls = certs.sct_hs_forged ** 15 ++ certs.sct_hs_good });
+    try testing.expectError(error.SctVerificationFailed, requireVerified(.{ .tls = certs.sct_hs_forged ** 16 ++ certs.sct_hs_good }));
+    try requireVerified(.{ .tls = certs.sct_hs_unknown ** 100 ++ certs.sct_hs_good });
+}
+
+test "SEC-161: nothing the server staples is checked before its CertificateVerify" {
+    const logs = [_]sct.LogKey{trustedLog()};
+    var config = clientConfig(&logs, true);
+    config.on_sct_list = count;
+    seen = null;
+    for ([_]Peer{
+        .{ .tls = certs.sct_hs_good, .key = certs.ed25519_key },
+        .{ .tls = "junk", .key = certs.ed25519_key },
+        .{ .ocsp = "junk", .key = certs.ed25519_key },
+    }) |peer| {
+        try testing.expectError(error.InvalidSignature, connect(config, peer));
+    }
+    try testing.expectEqual(@as(?usize, null), seen);
 }
