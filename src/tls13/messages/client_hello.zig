@@ -300,7 +300,7 @@ pub fn parseClientHelloForGroup(allocator: std.mem.Allocator, data: []const u8, 
 
     // Session ID
     if (pos >= data.len) return error.TooShort;
-    const sid_len = data[pos];
+    const sid_len: usize = data[pos];
     pos += 1;
     if (pos + sid_len > data.len) return error.TooShort;
     ch.session_id = data[pos .. pos + sid_len];
@@ -308,7 +308,7 @@ pub fn parseClientHelloForGroup(allocator: std.mem.Allocator, data: []const u8, 
 
     // Cipher suites
     if (pos + 2 > data.len) return error.TooShort;
-    const cs_len = helpers.readU16(data[pos .. pos + 2]);
+    const cs_len: usize = helpers.readU16(data[pos .. pos + 2]);
     pos += 2;
     if (pos + cs_len > data.len) return error.TooShort;
     // SEC-099 / RFC 8446 §4.1.2: `CipherSuite cipher_suites<2..2^16-2>;`. Each
@@ -340,7 +340,7 @@ pub fn parseClientHelloForGroup(allocator: std.mem.Allocator, data: []const u8, 
     // a typed `error.IllegalCompressionMethods` so the alert layer can map
     // it deterministically without reaching the cipher-suite negotiation.
     if (pos >= data.len) return error.TooShort;
-    const comp_len = data[pos];
+    const comp_len: usize = data[pos];
     pos += 1;
     if (pos + comp_len > data.len) return error.TooShort;
     if (comp_len != 1 or data[pos] != 0x00) return error.IllegalCompressionMethods;
@@ -349,7 +349,7 @@ pub fn parseClientHelloForGroup(allocator: std.mem.Allocator, data: []const u8, 
 
     // Extensions
     if (pos + 2 > data.len) return error.TooShort;
-    const ext_len = helpers.readU16(data[pos .. pos + 2]);
+    const ext_len: usize = helpers.readU16(data[pos .. pos + 2]);
     pos += 2;
     if (pos + ext_len > data.len) return error.TooShort;
 
@@ -372,7 +372,7 @@ pub fn parseClientHelloForGroup(allocator: std.mem.Allocator, data: []const u8, 
 
     while (pos + 4 <= ext_end) {
         const ext_type_raw = helpers.readU16(data[pos .. pos + 2]);
-        const ext_data_len = helpers.readU16(data[pos + 2 .. pos + 4]);
+        const ext_data_len: usize = helpers.readU16(data[pos + 2 .. pos + 4]);
         pos += 4;
 
         if (pos + ext_data_len > ext_end) return error.TooShort;
@@ -636,7 +636,9 @@ pub fn buildClientHello(allocator: std.mem.Allocator, params: ClientHelloParams)
         .binders_tail_len = build_ctx.psk_binders_tail_len,
     };
 
-    // Patch extensions length
+    // Patch extensions length. The peer chooses the cookie and the ticket
+    // echoed here, so the total can exceed the 16-bit field.
+    if (buf.items.len - exts_start > std.math.maxInt(u16)) return error.ClientHelloTooLarge;
     const exts_total: u16 = @intCast(buf.items.len - exts_start);
     buf.items[exts_len_offset] = @intCast(exts_total >> 8);
     buf.items[exts_len_offset + 1] = @intCast(exts_total & 0xff);

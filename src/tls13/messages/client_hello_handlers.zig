@@ -96,7 +96,7 @@ fn parseServerName(ctx: *ParseCtx, data: []const u8) anyerror!void {
         if (list_len > 0 and data.len >= 5) {
             const name_type = data[2];
             if (name_type == 0) { // host_name
-                const name_len = helpers.readU16(data[3..5]);
+                const name_len: usize = helpers.readU16(data[3..5]);
                 if (5 + name_len <= data.len) {
                     ctx.ch.server_name = data[5 .. 5 + name_len];
                 }
@@ -181,7 +181,7 @@ fn buildSupportedGroups(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.
 
 fn parseSignatureAlgorithms(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (data.len >= 2) {
-        const algs_len = helpers.readU16(data[0..2]);
+        const algs_len: usize = helpers.readU16(data[0..2]);
         if (2 + algs_len <= data.len) {
             var algs = try std.ArrayList(core_types.SignatureScheme).initCapacity(ctx.alloc, 8);
             defer algs.deinit(ctx.alloc);
@@ -303,7 +303,7 @@ fn parseCookie(ctx: *ParseCtx, data: []const u8) anyerror!void {
 fn buildCookie(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
     const params = ctx.params;
     const ck = params.cookie orelse return;
-    if (ck.len > std.math.maxInt(u16)) return error.CookieTooLarge;
+    if (ck.len > std.math.maxInt(u16) - 2) return error.CookieTooLarge;
     // RFC 8446 §4.2.2 wire format: ext_type(2) | ext_data_len(2) | inner_len(2) | cookie_bytes.
     const inner_len: u16 = @intCast(ck.len);
     const ext_data_len: u16 = inner_len + 2;
@@ -321,7 +321,7 @@ fn buildCookie(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator
 
 fn parseAlpn(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (data.len >= 2) {
-        const list_len = helpers.readU16(data[0..2]);
+        const list_len: usize = helpers.readU16(data[0..2]);
         if (2 + list_len <= data.len) {
             var alpn_list = try std.ArrayList([]const u8).initCapacity(ctx.alloc, 4);
             defer alpn_list.deinit(ctx.alloc);
@@ -329,7 +329,7 @@ fn parseAlpn(ctx: *ParseCtx, data: []const u8) anyerror!void {
             var a_pos: usize = 2;
             while (a_pos < 2 + list_len) {
                 if (a_pos >= data.len) break;
-                const proto_len = data[a_pos];
+                const proto_len: usize = data[a_pos];
                 a_pos += 1;
                 if (a_pos + proto_len <= data.len) {
                     try alpn_list.append(ctx.alloc, data[a_pos .. a_pos + proto_len]);
@@ -422,7 +422,7 @@ fn buildPskKeyExchangeModes(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.
 
 fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (data.len < 2) return error.TooShort;
-    const identities_len = helpers.readU16(data[0..2]);
+    const identities_len: usize = helpers.readU16(data[0..2]);
     if (identities_len + 2 > data.len) return error.TooShort;
 
     var identities = try std.ArrayList(PskIdentity).initCapacity(ctx.alloc, 2);
@@ -432,7 +432,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     const identities_end = 2 + identities_len;
     while (id_pos < identities_end) {
         if (id_pos + 2 > identities_end) return error.TooShort;
-        const identity_len = helpers.readU16(data[id_pos .. id_pos + 2]);
+        const identity_len: usize = helpers.readU16(data[id_pos .. id_pos + 2]);
         id_pos += 2;
         if (id_pos + identity_len > identities_end) return error.TooShort;
         const identity_bytes = data[id_pos .. id_pos + identity_len];
@@ -448,7 +448,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     if (id_pos != identities_end) return error.TooShort;
 
     if (id_pos + 2 > data.len) return error.TooShort;
-    const binders_len = helpers.readU16(data[id_pos .. id_pos + 2]);
+    const binders_len: usize = helpers.readU16(data[id_pos .. id_pos + 2]);
     id_pos += 2;
     if (id_pos + binders_len > data.len) return error.TooShort;
 
@@ -458,7 +458,7 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     var binder_pos: usize = 0;
     while (binder_pos < binders_len) {
         if (binder_pos >= binders_len) return error.TooShort;
-        const binder_len = data[id_pos + binder_pos];
+        const binder_len: usize = data[id_pos + binder_pos];
         binder_pos += 1;
         if (binder_pos + binder_len > binders_len) return error.TooShort;
         const binder_slice = data[id_pos + binder_pos .. id_pos + binder_pos + binder_len];
@@ -498,6 +498,7 @@ fn buildPreSharedKey(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.All
     try out.appendSlice(alloc, &.{ 0x00, 0x00 }); // placeholder for ext length
 
     // Identities list: list_len(2) + identity_len(2) + identity + ticket_age(4)
+    if (identity.len > std.math.maxInt(u16) - 6) return error.ClientHelloTooLarge;
     const identity_len: u16 = @intCast(identity.len);
     const identities_list_len: u16 = 2 + identity_len + 4;
     try out.appendSlice(alloc, &.{ @intCast(identities_list_len >> 8), @intCast(identities_list_len & 0xff) });

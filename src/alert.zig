@@ -141,6 +141,7 @@ pub fn fromHandshakeError(err: anyerror) AlertDescription {
         error.ReentrantCall => .internal_error, // embedder mistake, not the peer's
         error.MissingServerName => .handshake_failure,
         error.OutOfMemory => .internal_error,
+        error.ClientHelloTooLarge => .internal_error, // the message this side cannot build
 
         // QUAL-394: explicit RFC 8446 §6.2 codes for the remaining
         // dispatch-reachable protocol errors. Before the QUAL-393 dispatcher

@@ -206,7 +206,7 @@ pub fn parseEncryptedExtensions(body: []const u8) !EncryptedExtensions {
     if (body.len < 2) return error.TooShort;
 
     // Read extensions length
-    const ext_len = helpers.readU16(body[0..2]);
+    const ext_len: usize = helpers.readU16(body[0..2]);
     if (body.len < 2 + ext_len) return error.TooShort;
 
     // Parse extensions
@@ -227,7 +227,7 @@ pub fn parseEncryptedExtensions(body: []const u8) !EncryptedExtensions {
         if (offset + 4 > ext_end) return error.MalformedExtensions;
 
         const ext_type = helpers.readU16(body[offset .. offset + 2]);
-        const data_len = helpers.readU16(body[offset + 2 .. offset + 4]);
+        const data_len: usize = helpers.readU16(body[offset + 2 .. offset + 4]);
         offset += 4;
 
         if (offset + data_len > ext_end) return error.MalformedExtensions;
@@ -269,12 +269,12 @@ pub fn parseEncryptedExtensions(body: []const u8) !EncryptedExtensions {
             0x0010 => {
                 // ALPN format: ProtocolNameList with 2-byte length prefix
                 if (ext_data.len < 2) continue;
-                const list_len = helpers.readU16(ext_data[0..2]);
+                const list_len: usize = helpers.readU16(ext_data[0..2]);
                 if (ext_data.len < 2 + list_len) continue;
 
                 // Parse first protocol in the list (server selects one)
                 if (list_len > 0) {
-                    const proto_len = ext_data[2];
+                    const proto_len: usize = ext_data[2];
                     if (2 + 1 + proto_len <= ext_data.len) {
                         result.alpn = ext_data[3 .. 3 + proto_len];
                     }
