@@ -165,12 +165,14 @@ pub const Config = struct {
     ///
     /// **Default `.quic`** preserves the historical mandatory-transport-parameters
     /// behavior for every existing QUIC consumer byte-for-byte. Set `.tls` for a
-    /// pure-TCP TLS 1.3 endpoint: peer `quic_transport_parameters` become optional
-    /// and this endpoint emits none.
+    /// pure-TCP TLS 1.3 endpoint: neither side may send
+    /// `quic_transport_parameters`.
     ///
     /// **Role:** Both.
-    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored for
-    /// emission (no 0x0039 extension is sent) and a peer that omits it is accepted.
+    /// **Interactions:** In `.tls` mode `quic_transport_parameters` is ignored (no
+    /// 0x0039 extension is sent), and a peer that sends the extension is refused
+    /// with `UnsolicitedExtension` (RFC 9001 §8.2). Both sides must therefore use
+    /// the same mode, also with this library on both ends of a TCP connection.
     transport_mode: TransportMode = .quic,
 
     /// Allow 0-RTT early data (RFC 8446 §4.2.10).

@@ -206,6 +206,7 @@ test "close F1c: closing at the first of several offered tickets looks up no oth
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
+    client.quic_transport_parameters = null;
     const hello = try client.clientHello(.{ .identities = &.{
         .{ .name = "nobody-issued-this", .key = &fixtures.psk },
         .{ .name = fixtures.ticket, .key = &fixtures.psk },
@@ -336,6 +337,7 @@ test "close F6a: a server flight that failed half-way is not sent" {
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
+    client.quic_transport_parameters = null;
     try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Initial, try client.clientHello(.{})));
     // The client never sees the ServerHello, so it could not read an alert
     // protected with Handshake keys.
