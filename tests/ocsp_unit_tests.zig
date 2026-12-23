@@ -595,3 +595,25 @@ fn validateCase(comptime name: []const u8, comptime leaf_name: []const u8) !void
 test "validateStapledResponse - responder certificate must name the issuer" {
     try testing.expectError(error.ResponderSignatureInvalid, validateCase("wrongname", "leaf"));
 }
+
+test "validateStapledResponse - the responder certificate need not come first" {
+    try validateCase("second", "leaf");
+}
+
+test "validateStapledResponse - signature checks are bounded" {
+    // The signer follows 20 other responders of the CA.
+    try testing.expectError(error.SignatureInvalid, validateCase("many", "leaf"));
+}
+
+test "validateStapledResponse - the leaf's entry need not come first" {
+    try validateCase("other_first", "leaf");
+    try testing.expectError(error.CertStatusRevoked, validateCase("other_revoked", "leaf"));
+}
+
+test "validateStapledResponse - no entry for the leaf" {
+    try testing.expectError(error.SerialMismatch, validateCase("other_first", "ms_leaf"));
+}
+
+test "validateStapledResponse - revoked wins over good for the same certificate" {
+    try testing.expectError(error.CertStatusRevoked, validateCase("good_revoked", "leaf"));
+}
