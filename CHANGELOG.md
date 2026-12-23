@@ -40,8 +40,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `expandLabelHash` returns an error for more than 65535 bytes of output. It
   panicked, or used a wrong length in ReleaseFast.
 
+### Certificate validation
+
+Each of these can refuse a peer that was accepted before:
+
+- An IP address as server name must be in an iPAddress SAN. DNS names and the
+  CN no longer match it; `*.0.2.1` matched 192.0.2.1.
+- The CN is used only if the certificate has no SAN extension at all.
+- Each certificate's issuer must be the next one's subject. Names compare by
+  RFC 5280 section 7.1, ignoring ASCII case, extra spaces and the string type,
+  also for trust anchors.
+- Name constraints cover IP addresses, directory names, wildcard names and every
+  SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
+  not evaluated, such as an email address, is refused.
+- An intermediate's extended key usage limits what it can issue, and the root's
+  path length is enforced. Self-issued CAs do not count toward a path length.
+- `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
+  policy tree is not computed. So are policy mappings to or from anyPolicy
+  (`InvalidPolicyMapping`).
+- An RSA-PSS signature whose parameters are missing, malformed or name something
+  other than what was signed is refused. The parameters were ignored.
+- A certificate or CRL whose inner and outer signature algorithms differ does
+  not parse, nor does a certificate with a malformed extension that the library
+  reads or without a readable signature.
+- In FIPS mode an ML-DSA issuer key must hold a key of that algorithm.
+
+These accept valid peers that were refused:
+
+- RSA-PSS signatures on certificates, CRLs and OCSP responses may use SHA-384 or
+  SHA-512, or a salt shorter than the digest. The FIPS build still needs a salt
+  as long as the digest. SHA-1 and longer salts stay refused.
+- Certificates with more than 32 subject alternative names (SEC-101).
+- Chains whose CA encodes its name differently in its own certificate.
+- With several trust anchors of the same name, the one that signed the chain is
+  used, not the first.
+
 ### Added
 
+- `x509.verifySignedData`, `Certificate.sig_algo` and `crl.CertificateList.algo`.
+  Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
+  which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a
+  32-byte salt.
 - `on_ticket_info`, `TicketInfo`, `resumption_ticket_age_ms`,
   `recordEarlyData`, `Context.early_data` and `EarlyDataStatus`.
 
