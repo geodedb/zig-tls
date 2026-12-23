@@ -394,19 +394,50 @@ test "psk_selection: psk_dhe_ke mode required" {
     try testing.expectError(HandshakeError.PskDheKeModeRequired, selectPsk(input));
 }
 
-test "psk_selection: excessive obfuscated ticket age skipped" {
-    var input = makeEmptyInput();
-    const idents = [_]ClientHelloPskIdentityView{
-        .{ .identity = "id", .obfuscated_ticket_age = std.math.maxInt(u32) },
+/// Offer one identity with a correct binder and the given wire age.
+fn selectWithObfuscatedAge(external: bool, obfuscated_ticket_age: u32) !?PskOutput {
+    const psk_bytes = "psk-for-ticket-age-tests";
+    const identity = "id";
+    const Tickets = struct {
+        fn lookup(_: *anyopaque, _: []const u8) ?[]const u8 {
+            return psk_bytes;
+        }
     };
-    const binders = [_][]const u8{&[_]u8{0} ** 32};
-    input.offered_identities = &idents;
-    input.offered_binders = &binders;
-    input.external_psk = "secret";
-    input.external_psk_identity = "id";
-    input.psk_key_exchange_modes = &[_]u8{0x01};
-    // Excessive age → identity skipped → no match → null
-    try testing.expect(try selectPsk(input) == null);
+    const binders_len: usize = 1 + ks.digestLength(.sha256);
+    var ch_raw_buf: [128]u8 = undefined;
+    const ch_raw = makeSyntheticChRaw(&[_]u8{ 0xAA, 0xBB }, binders_len, &ch_raw_buf);
+    var binder_buf: [ks.max_digest_length]u8 = undefined;
+    const binder = computeExpectedBinder(.sha256, psk_bytes, external, ch_raw, binders_len, &binder_buf);
+
+    var input = makeEmptyInput();
+    input.offered_identities = &.{.{ .identity = identity, .obfuscated_ticket_age = obfuscated_ticket_age }};
+    input.offered_binders = &.{binder};
+    input.psk_key_exchange_modes = &.{0x01};
+    input.ch_raw = ch_raw;
+    var dummy: u8 = 0;
+    if (external) {
+        input.external_psk = psk_bytes;
+        input.external_psk_identity = identity;
+    } else {
+        input.ticket_lookup = Tickets.lookup;
+        input.ticket_lookup_ctx = &dummy;
+    }
+    return selectPsk(input);
+}
+
+test "psk_selection: a ticket is usable whatever its obfuscated age is" {
+    // RFC 8446 §4.2.11.1: the value is the age plus a random 32-bit
+    // ticket_age_add, so every u32 is legitimate.
+    for ([_]u32{ 0, 1, 1_209_600_000, 1_209_600_001, 1 << 31, std.math.maxInt(u32) }) |age| {
+        try testing.expectEqual(@as(u16, 0), (try selectWithObfuscatedAge(false, age) orelse return error.TestPskRefused).selected_index);
+    }
+}
+
+test "psk_selection: the obfuscated age of an external PSK is ignored" {
+    // RFC 8446 §4.2.11: clients SHOULD send 0, servers MUST ignore the value.
+    for ([_]u32{ 0, 1_209_600_001, std.math.maxInt(u32) }) |age| {
+        try testing.expectEqual(@as(u16, 0), (try selectWithObfuscatedAge(true, age) orelse return error.TestPskRefused).selected_index);
+    }
 }
 
 test "psk_selection: valid external PSK match returns correct index + early secret" {
