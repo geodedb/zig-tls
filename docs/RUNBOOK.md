@@ -129,7 +129,16 @@ atomic check-and-add semantics. In-memory replay protection alone is
 insufficient because:
 
 - Load balancers route the replayed ClientHello to a different server.
-- The in-memory window has no memory across restarts.
+- An in-memory store has no memory across restarts.
+
+The backend must keep each entry for at least 30 seconds
+(`zero_rtt.replay_period_ms`; more if the servers' clocks differ), and report an
+error instead of evicting one earlier or after losing its data.
+
+A server that is one process can use `zero_rtt.AntiReplayStore(N)`. It refuses
+0-RTT for the first 30 seconds after a start, and whenever N hellos have arrived
+within 30 seconds, so clients then see 1-RTT handshakes. That is not a fault. Do
+not use `AntiReplayWindow` for this: it forgets by count, not by age.
 
 Reference implementations sketched in `src/zero_rtt.zig` doc comments
 (Redis example). The library treats backend errors fail-closed: on any

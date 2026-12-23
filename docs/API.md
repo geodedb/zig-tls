@@ -532,20 +532,24 @@ defer rsa_spki.deinit();
 
 0-RTT session resumption support (RFC 8446 Section 8).
 
-### Anti-Replay Window
+### Anti-Replay Store
+
+A server accepts 0-RTT only with `Config.persistent_anti_replay_store`. If it is
+one process, use one `AntiReplayStore` for all connections:
 
 ```zig
-var window = ztls.zero_rtt.AntiReplayWindow.init(allocator); // 64 entries
-defer window.deinit();
-
-// Record a ClientHello random; error.ReplayDetected means refuse 0-RTT
-try window.add(client_random);
+var replay_store = ztls.zero_rtt.AntiReplayStore(1024).init(); // once per process
+config.persistent_anti_replay_store = replay_store.interface();
 ```
 
-For another size use `ztls.zero_rtt.AntiReplayWindowSized(N)`. The window lives
-in memory and belongs to one Context. To detect replays across connections or
-servers, set `Config.persistent_anti_replay_store` (see
-[RUNBOOK.md](RUNBOOK.md)).
+It holds every ClientHello for 30 seconds (`replay_period_ms`), longer than one
+could be replayed. When it is full, and for the first 30 seconds after `init`, it
+refuses 0-RTT and the handshake goes on as 1-RTT. Capacity: 0-RTT handshakes per
+second times 30. Servers that accept each other's tickets have to share a store:
+implement `PersistentAntiReplayStore` (see [RUNBOOK.md](RUNBOOK.md)).
+
+`AntiReplayWindow` and `AntiReplayWindowSized(N)` drop their oldest entry by
+count, whatever its age. Do not use them as the store.
 
 ## Constants
 

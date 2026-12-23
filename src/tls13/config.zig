@@ -133,7 +133,13 @@ pub const Config = struct {
     ///
     /// **Valid values:** Each protocol name is 1-255 bytes (RFC 7301 length constraint).
     /// Common values: ["h3"] for HTTP/3, ["h2"] for HTTP/2.
-    /// Server selects first match in its preference order from client's list.
+    /// Server selects first match in its preference order from client's list, of
+    /// which it considers the first 64 names.
+    ///
+    /// Without a common protocol the handshake fails (`AlpnNegotiationFailed`,
+    /// no_application_protocol). If only one side uses ALPN it fails in `.quic`
+    /// mode (RFC 9001 §8.1) and goes on without a protocol in `.tls` mode, where
+    /// `Context.negotiatedAlpn` is then null.
     ///
     /// **Default:** null (ALPN not negotiated; acceptable for some QUIC applications).
     alpn_protocols: ?[]const []const u8 = null,
@@ -211,8 +217,8 @@ pub const Config = struct {
     ///
     /// When null, 0-RTT is refused and every handshake is 1-RTT: the per-
     /// Context `AntiReplayWindow` does not outlive the connection, so it would
-    /// accept every replay (RFC 8446 §8). A single-process server may back the
-    /// store with one shared `AntiReplayWindowSized`; servers that share
+    /// accept every replay (RFC 8446 §8). For a server that is one process use
+    /// one `zero_rtt.AntiReplayStore` for all connections; servers that share
     /// tickets MUST share the store.
     ///
     /// See `src/zero_rtt.zig:PersistentAntiReplayStore` for the interface
@@ -603,8 +609,10 @@ pub const Config = struct {
     ///
     /// **Requires:** `resumption_ticket` and `resumption_ticket_age_add` must also be set.
     ///
-    /// **Valid values:** The PSK derived from NewSessionTicket's nonce and resumption_master_secret
-    /// (typically 32 bytes for SHA-256 based suites).
+    /// **Valid values:** The PSK derived from NewSessionTicket's nonce and resumption_master_secret:
+    /// 32 bytes if the ticket came from a connection with a SHA-256 suite, 48 bytes for SHA-384.
+    /// The length tells which hash the PSK belongs to; `supported_cipher_suites` has to contain a
+    /// suite with that hash.
     ///
     /// **Interactions:** Takes priority over `external_psk` if both are set.
     ///

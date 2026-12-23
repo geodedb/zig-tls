@@ -264,6 +264,7 @@ fn parseKeyShare(ctx: *ParseCtx, data: []const u8) anyerror!void {
     }
     // Validate the entire vector, including entries after a preferred share.
     ctx.ch.key_share = preferred orelse first;
+    ctx.ch.key_share_empty = first == null;
 }
 
 fn buildKeyShare(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
@@ -323,6 +324,10 @@ fn buildCookie(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator
 // alpn (RFC 7301) — Application-Layer Protocol Negotiation
 // ============================================================================
 
+/// How many ALPN names are kept. A name takes two bytes on the wire but a slice
+/// in memory, and a real client offers a handful. Later names count as unknown.
+const max_alpn_names = 64;
+
 fn parseAlpn(ctx: *ParseCtx, data: []const u8) anyerror!void {
     const list = try listBody(data);
     var names = try std.ArrayList([]const u8).initCapacity(ctx.alloc, 4);
@@ -334,7 +339,7 @@ fn parseAlpn(ctx: *ParseCtx, data: []const u8) anyerror!void {
         pos += 1;
         // RFC 7301 §3.1: "Empty strings MUST NOT be included".
         if (name_len == 0 or name_len > list.len - pos) return error.MalformedExtensions;
-        try names.append(ctx.alloc, list[pos..][0..name_len]);
+        if (names.items.len < max_alpn_names) try names.append(ctx.alloc, list[pos..][0..name_len]);
         pos += name_len;
     }
     ctx.ch.alpn_list = try names.toOwnedSlice(ctx.alloc);

@@ -27,9 +27,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responder certificate must name the issuer.
 - CRL checks fail closed: malformed and partial CRLs are refused instead of
   hiding revoked certificates.
+- A server whose `on_handshake_metadata` callback called
+  `setTransportParameters` sent freed memory to the client.
+- A shared `AntiReplayWindowSized` as anti-replay store forgets by count: after
+  enough other connections, or a restart, a recorded 0-RTT hello was accepted
+  again. Use the new `AntiReplayStore`, which refuses 0-RTT instead.
+- Over QUIC, both sides must agree on ALPN if either uses it (RFC 9001 section
+  8.1). A client accepted a server that selected no protocol, and a server
+  without protocols ignored those the client offered.
+- A client refuses its PSK together with a cipher suite of another hash.
+- The handshake secret is wiped once the application secrets exist.
+- A server keeps at most 64 ALPN names of a ClientHello.
 
 ### Changed
 
+- Decoding transport parameters fails if one appears twice or if bytes follow an
+  integer value (RFC 9000 section 7.4).
+- `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
+  It worked from `on_secret_available`, before our Finished was sent.
+- A client refuses handshake input until its ClientHello is queued.
+- Parsed ClientHellos are logged at debug level, not as errors.
 - The client asks for a stapled OCSP response (`status_request`) with
   `require_ocsp` or `trusted_ct_logs`, and for SCTs
   (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
@@ -52,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A client that offered a ticket failed with `InvalidSignature` when the server
+  declined it and chose a cipher suite with another hash than the client's
+  first. Tickets from a SHA-384 connection only worked with a SHA-384 suite
+  listed first.
+- A server refused honest clients: in `.tls` mode those without ALPN, and in
+  both modes those with a ticket of another hash or an empty key share list.
 - OCSP responses signed by a delegated responder were always refused, and so
   was any staple when the server sent only its leaf certificate.
 - A failed allocation while a ClientHello or a certificate was parsed leaked
@@ -126,6 +149,9 @@ These accept valid peers that were refused:
   only that way, so `require_scts` refuses their servers.
 - `on_ticket_info`, `TicketInfo`, `resumption_ticket_age_ms`,
   `recordEarlyData`, `Context.early_data` and `EarlyDataStatus`.
+- `zero_rtt.AntiReplayStore` and `replay_period_ms`: an anti-replay store for
+  all connections of a server.
+- `ClientHello.key_share_empty`.
 
 ## [0.1.32] - 2026-12-22
 
