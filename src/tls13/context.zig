@@ -3119,10 +3119,11 @@ pub const Context = struct {
     /// - request_peer_update: If true, requests peer to also perform key update
     ///
     /// # Flow
-    /// 1. Update local sending traffic secret (derive next generation)
-    /// 2. Install new sending secret via on_secret_available callback
-    /// 3. Build and send KeyUpdate message
-    /// 4. Queue message in Application-level CRYPTO stream
+    /// 1. Derive the next sending traffic secret
+    /// 2. Queue the KeyUpdate message in the Application-level CRYPTO stream;
+    ///    it is protected with the old secret
+    /// 3. Install the new sending secret via the on_secret_available callback,
+    ///    which may call `sendKeyUpdate` again
     ///
     /// # Errors
     /// - HandshakeError.UnexpectedMessage: Called before handshake complete, or
@@ -3155,12 +3156,24 @@ pub const Context = struct {
         //  - Application-level CRYPTO-stream queueing (transcript NOT updated,
         //    per RFC 8446 §4.4.1)
         const snapshot_hash = send_slot.hash;
-        const result = try key_update_mod.buildLocalKeyUpdate(
+        var result = try key_update_mod.buildLocalKeyUpdate(
             self.scratch_arena.allocator(),
             snapshot_hash,
             &send_slot.value,
             request_peer_update,
         );
+
+        defer secureZero(u8, &result.new_secret.bytes);
+
+        // Queue KeyUpdate message in Application-level CRYPTO stream.
+        // RFC 8446 §4.4.1: KeyUpdate is excluded from the handshake
+        // transcript, so we append directly to outbound without touching
+        // self.transcripts.
+        // This comes before the callback below: the message is protected with
+        // the key it retires, and the callback may update the keys again,
+        // which queues the next message and reuses the scratch memory.
+        try self.appendOutbound(.Application, result.wire_message, false);
+        _ = self.scratch_arena.reset(.retain_capacity);
 
         // SECURITY: zero the OLD send secret before installing the new one.
         // installTrafficSecret overwrites in place via slot.store; doing the
@@ -3171,17 +3184,7 @@ pub const Context = struct {
         // Install new sending secret via callback (QUIC layer updates packet protection)
         try self.installTrafficSecret(.Application, .send, result.new_secret);
 
-        // Queue KeyUpdate message in Application-level CRYPTO stream.
-        // RFC 8446 §4.4.1: KeyUpdate is excluded from the handshake
-        // transcript, so we append directly to outbound without touching
-        // self.transcripts.
-        var stream = self.streams.buffer(.Application);
-        // PERF-249: pre-size for the framed KeyUpdate payload.
-        try stream.outbound.ensureUnusedCapacity(self.allocator, result.wire_message.len);
-        try stream.outbound.appendSlice(self.allocator, result.wire_message);
-
         traceHandshake("TLS: Sent KeyUpdate (request_update={})\n", .{request_peer_update});
-        _ = self.scratch_arena.reset(.retain_capacity);
     }
 
     /// Check AEAD usage and automatically trigger key update if nearing limit.
