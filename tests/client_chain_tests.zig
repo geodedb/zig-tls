@@ -76,6 +76,10 @@ const Setup = struct {
     mtls: bool = true,
     client_cert: []const u8 = client_leaf,
     client_key: []const u8 = client_leaf_key,
+    client_intermediates: ?[]const []const u8 = null,
+    server_cert: []const u8 = server_cert,
+    server_key: []const u8 = server_key,
+    server_intermediates: ?[]const []const u8 = null,
 };
 
 /// Runs one handshake; true when both sides completed it and, with mTLS,
@@ -93,8 +97,9 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
         .supported_groups = &.{group},
         .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
-        .server_cert_der = server_cert,
-        .server_key_der = server_key,
+        .server_cert_der = setup.server_cert,
+        .server_key_der = setup.server_key,
+        .server_intermediates_der = setup.server_intermediates,
         .request_client_cert = setup.mtls,
         .trusted_ca_der = setup.server_client_anchors,
         .quic_transport_parameters = &[_]u8{},
@@ -109,6 +114,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .server_name = "ed25519.example.com",
         .client_cert_der = if (setup.mtls) setup.client_cert else null,
         .client_key_der = if (setup.mtls) setup.client_key else null,
+        .client_intermediates_der = setup.client_intermediates,
         .trusted_ca_der = setup.client_server_anchors,
         .quic_transport_parameters = &[_]u8{},
     }, .{});
@@ -205,4 +211,91 @@ test "client chain: an empty trusted_ca_der trusts nothing" {
     var with_empty_list = with_global_store;
     with_empty_list.server_client_anchors = &.{};
     try testing.expect(!try handshake(testing.allocator, with_empty_list));
+}
+
+/// A leaf two intermediates below its root.
+const Pki = struct {
+    root: []const u8,
+    /// Issuer of the leaf first, then its issuer.
+    intermediates: [2][]const u8,
+    leaf: []const u8,
+    leaf_key: []const u8,
+
+    fn init(a: std.mem.Allocator, host: []const u8) !Pki {
+        const root = try builder.cn(a, "Root");
+        const upper = try builder.cn(a, "Upper");
+        const lower = try builder.cn(a, "Lower");
+        return .{
+            .root = try builder.cert(a, .{ .subject = root, .issuer = root, .key = 1, .signer = 1, .ca = true }),
+            .intermediates = .{
+                try builder.cert(a, .{ .subject = lower, .issuer = upper, .key = 3, .signer = 2, .ca = true }),
+                try builder.cert(a, .{ .subject = upper, .issuer = root, .key = 2, .signer = 1, .ca = true }),
+            },
+            .leaf = try builder.cert(a, .{ .subject = try builder.cn(a, host), .issuer = lower, .key = 4, .signer = 3, .san = &.{try builder.dns(a, host)} }),
+            .leaf_key = try builder.privateKey(a, 4),
+        };
+    }
+};
+
+test "server chain: a client that knows only the root accepts a leaf sent with its intermediates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pki = try Pki.init(arena.allocator(), "ed25519.example.com");
+    var setup: Setup = .{
+        .mtls = false,
+        .client_server_anchors = &.{pki.root},
+        .server_cert = pki.leaf,
+        .server_key = pki.leaf_key,
+        .server_intermediates = &pki.intermediates,
+    };
+    try testing.expect(try handshake(testing.allocator, setup));
+    // Without them, or with a gap, there is no path to the root.
+    setup.server_intermediates = pki.intermediates[0..1];
+    try testing.expect(!try handshake(testing.allocator, setup));
+    setup.server_intermediates = null;
+    try testing.expect(!try handshake(testing.allocator, setup));
+}
+
+test "client chain: a server that knows only the root accepts a leaf sent with its intermediates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pki = try Pki.init(arena.allocator(), "client.test");
+    var setup: Setup = .{
+        .server_client_anchors = &.{pki.root},
+        .client_cert = pki.leaf,
+        .client_key = pki.leaf_key,
+        .client_intermediates = &pki.intermediates,
+    };
+    try testing.expect(try handshake(testing.allocator, setup));
+    setup.client_intermediates = null;
+    try testing.expect(!try handshake(testing.allocator, setup));
+}
+
+test "intermediates: an empty entry or a message over 2^24 - 1 bytes is a configuration error" {
+    const Case = struct {
+        fn init(role: tls13.Role, list: []const []const u8) !void {
+            const server = role == .Server;
+            var context = try tls13.Context.init(.{
+                .allocator = testing.allocator,
+                .role = role,
+                .supported_groups = &.{group},
+                .server_cert_der = if (server) server_cert else null,
+                .server_key_der = if (server) server_key else null,
+                .server_intermediates_der = if (server) list else null,
+                .client_cert_der = if (server) null else client_leaf,
+                .client_key_der = if (server) null else client_leaf_key,
+                .client_intermediates_der = if (server) null else list,
+            }, .{});
+            context.deinit();
+        }
+    };
+    // Only the lengths matter: 255 entries fit, 256 do not.
+    const big: [64 * 1024]u8 = @splat(0);
+    const many: [256][]const u8 = @splat(&big);
+    for ([_]tls13.Role{ .Server, .Client }) |role| {
+        try Case.init(role, &.{});
+        try Case.init(role, many[0..255]);
+        try testing.expectError(error.InvalidIntermediates, Case.init(role, &many));
+        try testing.expectError(error.InvalidIntermediates, Case.init(role, &.{ client_ca, "" }));
+    }
 }

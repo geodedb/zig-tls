@@ -110,6 +110,11 @@ pub const ConfigError = error{
     /// Only one of `Config.client_cert_der` / `Config.client_key_der` is set.
     /// Returned by `Context.startClientHandshake`.
     MismatchedCertificateAndKey,
+
+    /// `Config.server_intermediates_der` or `Config.client_intermediates_der`
+    /// has an empty entry, or the Certificate message would be longer than a
+    /// handshake message can be (RFC 8446 §4). Returned by `Context.init`.
+    InvalidIntermediates,
 };
 
 /// Errors surfaced during TLS 1.3 handshake message parsing and validation.
