@@ -98,9 +98,9 @@ print the current test counts.
   - Cryptographic operations (HKDF, AEAD, signatures)
   - X.509 certificate validation and chain building
   - Advanced X.509 extensions (OCSP, CRL, AIA, name constraints, policies)
-  - TLS 1.3 protocol compliance (extensions, handshake flows)
-  - Security testing (fuzzing, input validation)
-  - Post-quantum algorithm readiness (parsing-only)
+  - TLS 1.3 protocol compliance (PSK, tickets, 0-RTT, key updates)
+- **Security tests** - Hostile peers and malformed input (`tests/security/`), and
+  parsers fed with mutated messages (`tests/fuzz/`)
 
 ## Project Structure
 

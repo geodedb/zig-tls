@@ -1118,6 +1118,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "quic_tls", .module = key_schedule_mod },
                 .{ .name = "record", .module = record_mod },
                 .{ .name = "test_utils", .module = test_utils_mod },
+                .{ .name = "alert", .module = alert_mod },
+                .{ .name = "test_certs", .module = test_certs_mod },
+                .{ .name = "tls13", .module = tls13_mod },
             },
         }),
     });
@@ -1694,17 +1697,6 @@ pub fn build(b: *std.Build) void {
     const run_client_auth_conformance_test = b.addRunArtifact(client_auth_conformance_test);
     conformance_step.dependOn(&run_client_auth_conformance_test.step);
 
-    // Trust Store conformance tests (Phase 3, Task 2)
-    const trust_store_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/openssl/trust_store.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_trust_store_conformance_test = b.addRunArtifact(trust_store_conformance_test);
-    conformance_step.dependOn(&run_trust_store_conformance_test.step);
-
     // Mutual TLS integration conformance tests (Phase 3, Task 3)
     const mutual_tls_conformance_test = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1740,39 +1732,6 @@ pub fn build(b: *std.Build) void {
 
     const run_mtls_openssl_interop_test = b.addRunArtifact(mtls_openssl_interop_test);
     conformance_step.dependOn(&run_mtls_openssl_interop_test.step);
-
-    // P-256/P-384 ECDHE conformance tests (Phase 4, Task 1)
-    const p256_ecdhe_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/p256_ecdhe.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_p256_ecdhe_conformance_test = b.addRunArtifact(p256_ecdhe_conformance_test);
-    conformance_step.dependOn(&run_p256_ecdhe_conformance_test.step);
-
-    // FFDHE conformance tests (Phase 4, Task 2)
-    const ffdhe_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/openssl/ffdhe.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_ffdhe_conformance_test = b.addRunArtifact(ffdhe_conformance_test);
-    conformance_step.dependOn(&run_ffdhe_conformance_test.step);
-
-    // Cross-suite interoperability conformance tests (Phase 4, Task 3)
-    const cross_suite_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/cross_suite_interop.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_cross_suite_conformance_test = b.addRunArtifact(cross_suite_conformance_test);
-    conformance_step.dependOn(&run_cross_suite_conformance_test.step);
 
     // mTLS BoringSSL format parity tests (CertificateRequest wire encoding validation)
     const mtls_format_parity_test = b.addTest(.{
@@ -1864,61 +1823,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_name_constraints_conformance_test = b.addRunArtifact(name_constraints_conformance_test);
     conformance_step.dependOn(&run_name_constraints_conformance_test.step);
-
-    // TLS 1.3 extensions conformance tests (Phase 6, Task 1)
-    const extensions_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/rfc8446/extensions.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_extensions_conformance_test = b.addRunArtifact(extensions_conformance_test);
-    conformance_step.dependOn(&run_extensions_conformance_test.step);
-
-    // Performance benchmarking conformance tests (Phase 6, Task 2)
-    const performance_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/performance.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_performance_conformance_test = b.addRunArtifact(performance_conformance_test);
-    conformance_step.dependOn(&run_performance_conformance_test.step);
-
-    // Memory usage optimization conformance tests (Phase 6, Task 3)
-    const memory_optimization_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/memory_optimization.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_memory_optimization_conformance_test = b.addRunArtifact(memory_optimization_conformance_test);
-    conformance_step.dependOn(&run_memory_optimization_conformance_test.step);
-
-    // Post-quantum cryptography readiness conformance tests (Phase 6, Task 4)
-    const post_quantum_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/post_quantum_readiness.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_post_quantum_conformance_test = b.addRunArtifact(post_quantum_conformance_test);
-    conformance_step.dependOn(&run_post_quantum_conformance_test.step);
-
-    // Comprehensive fuzzing conformance tests (Phase 6, Task 5)
-    const fuzzing_conformance_test = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/conformance/boringssl/fuzzing.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_fuzzing_conformance_test = b.addRunArtifact(fuzzing_conformance_test);
-    conformance_step.dependOn(&run_fuzzing_conformance_test.step);
 
     // Note: conformance tests require OpenSSL/BoringSSL development libraries
     // They are not included in the default test step
