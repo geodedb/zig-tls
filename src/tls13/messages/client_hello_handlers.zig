@@ -380,6 +380,28 @@ fn buildQuicTransportParameters(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: 
 }
 
 // ============================================================================
+// status_request (RFC 6066 §8), signed_certificate_timestamp (RFC 6962 §3.3.1)
+// ============================================================================
+
+/// This library's server has no staple or SCTs to send, so it does not need to
+/// know that the client asked.
+fn parseIgnored(ctx: *ParseCtx, data: []const u8) anyerror!void {
+    _ = ctx;
+    _ = data;
+}
+
+fn buildStatusRequest(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
+    if (!ctx.params.request_ocsp) return;
+    // status_type ocsp(1), empty responder_id_list, empty request_extensions.
+    try out.appendSlice(alloc, &.{ 0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00 });
+}
+
+fn buildSignedCertificateTimestamp(ctx: *BuildCtx, out: *std.ArrayList(u8), alloc: std.mem.Allocator) anyerror!void {
+    if (!ctx.params.request_scts) return;
+    try out.appendSlice(alloc, &.{ 0x00, 0x12, 0x00, 0x00 });
+}
+
+// ============================================================================
 // early_data (RFC 8446 §4.2.10) — 0-RTT indication
 // ============================================================================
 
@@ -565,6 +587,8 @@ pub const HANDLERS: []const ExtHandler = &.{
     .{ .tag = .cookie, .parse = parseCookie, .build = buildCookie },
     .{ .tag = .alpn, .parse = parseAlpn, .build = buildAlpn },
     .{ .tag = .quic_transport_parameters, .parse = parseQuicTransportParameters, .build = buildQuicTransportParameters },
+    .{ .tag = .status_request, .parse = parseIgnored, .build = buildStatusRequest },
+    .{ .tag = .signed_certificate_timestamp, .parse = parseIgnored, .build = buildSignedCertificateTimestamp },
     .{ .tag = .early_data, .parse = parseEarlyData, .build = buildEarlyData },
     .{ .tag = .psk_key_exchange_modes, .parse = parsePskKeyExchangeModes, .build = buildPskKeyExchangeModes },
     // CWE-345 / RFC 8446 §4.2.11: pre_shared_key MUST be last on the wire

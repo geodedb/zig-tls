@@ -478,6 +478,12 @@ pub const ClientHelloParams = struct {
     /// QUIC transport parameters (RFC 9001 §8.2). If null, the extension is omitted.
     quic_transport_parameters: ?[]const u8 = null,
 
+    /// Ask for a stapled OCSP response: status_request (RFC 6066 §8).
+    request_ocsp: bool = false,
+
+    /// Ask for SCTs: signed_certificate_timestamp (RFC 6962 §3.3.1).
+    request_scts: bool = false,
+
     /// Cookie from HelloRetryRequest (RFC 8446 §4.2.2). If null, the extension is omitted.
     cookie: ?[]const u8 = null,
 
@@ -560,9 +566,11 @@ pub const ClientHelloResult = struct {
 /// 5. cookie (if present, from HRR)
 /// 6. ALPN
 /// 7. QUIC transport parameters
-/// 8. early_data (if enabled)
-/// 9. psk_key_exchange_modes (if PSK)
-/// 10. pre_shared_key (MUST be last per RFC 8446 §4.2.11)
+/// 8. status_request (if requested)
+/// 9. signed_certificate_timestamp (if requested)
+/// 10. early_data (if enabled)
+/// 11. psk_key_exchange_modes (if PSK)
+/// 12. pre_shared_key (MUST be last per RFC 8446 §4.2.11)
 pub fn buildClientHello(allocator: std.mem.Allocator, params: ClientHelloParams) !ClientHelloResult {
     // Use the same cipher suites defaulting logic as all 3 call sites.
     const cipher_suites = if (params.cipher_suites.len > 0)
