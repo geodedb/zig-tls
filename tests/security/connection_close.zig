@@ -36,11 +36,10 @@ const poll = fixtures.poll;
 const relay = fixtures.relay;
 const runClient = fixtures.runClient;
 
-/// KeyUpdate exists only over TLS records; QUIC forbids it (RFC 9001 §6).
-fn overRecords(config: tls13.Config) tls13.Config {
-    var out = config;
-    out.transport_mode = .tls;
-    return out;
+const overRecords = fixtures.overRecords;
+
+fn inMode(config: tls13.Config, mode: tls13.TransportMode) tls13.Config {
+    return if (mode == .tls) overRecords(config) else config;
 }
 
 const close_notify = [_]u8{ 1, 0 };
@@ -135,17 +134,17 @@ fn expectClosedByCallback(arena: std.mem.Allocator, ctx: *Context, result: anyer
     try expectSecretsRefused(ctx);
     try testing.expectError(error.UnexpectedMessage, ctx.processCrypto(.Application, &new_session_ticket));
     // The orderly close_notify is still there to send, and no fatal alert.
-    try testing.expectEqualSlices(u8, &close_notify, try poll(arena, ctx, .Application));
+    try fixtures.expectAlert(arena, ctx, .Application, close_notify);
 }
 
 test "close F1a: a client callback that closes ends the handshake there" {
-    for ([_]Closer.Event{ .handshake_secret, .metadata, .application_secret, .peer_finished, .complete, .session_ticket }) |event| {
+    for ([_]Closer.Event{ .handshake_secret, .metadata, .application_secret, .peer_finished, .complete, .session_ticket }) |event| for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var server = try Context.init(serverConfig(), .{});
+        var server = try Context.init(inMode(serverConfig(), mode), .{});
         defer server.deinit();
-        var client = try Context.init(clientConfig(), Closer.callbacks(event));
+        var client = try Context.init(inMode(clientConfig(), mode), Closer.callbacks(event));
         defer client.deinit();
         var result: anyerror!void = relay(arena, &client, &server);
         if (event == .session_ticket) {
@@ -153,30 +152,30 @@ test "close F1a: a client callback that closes ends the handshake there" {
             result = client.processCrypto(.Application, &new_session_ticket);
         }
         try expectClosedByCallback(arena, &client, result);
-    }
+    };
 }
 
 test "close F1b: a server callback that closes ends the handshake there" {
-    for ([_]Closer.Event{ .ticket_lookup, .handshake_secret, .metadata, .application_secret, .peer_finished, .complete }) |event| {
+    for ([_]Closer.Event{ .ticket_lookup, .handshake_secret, .metadata, .application_secret, .peer_finished, .complete }) |event| for ([_]tls13.TransportMode{ .quic, .tls }) |mode| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var server = try Context.init(serverConfig(), Closer.callbacks(event));
+        var server = try Context.init(inMode(serverConfig(), mode), Closer.callbacks(event));
         defer server.deinit();
         var config = clientConfig();
         config.resumption_psk = &fixtures.psk;
         config.resumption_ticket = fixtures.ticket;
-        var client = try Context.init(config, .{});
+        var client = try Context.init(inMode(config, mode), .{});
         defer client.deinit();
         try expectClosedByCallback(arena, &server, relay(arena, &client, &server));
-    }
+    };
 }
 
 test "close F1c: closing at the first of several offered tickets looks up no other" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var server = try Context.init(serverConfig(), Closer.callbacks(.ticket_lookup));
+    var server = try Context.init(overRecords(serverConfig()), Closer.callbacks(.ticket_lookup));
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
@@ -193,7 +192,7 @@ test "close F1d: closing from on_sct_list ends the handshake there" {
     const arena = arena_state.allocator();
     var config = clientConfig();
     config.on_sct_list = Closer.onSctList;
-    var client = try Context.init(config, Closer.callbacks(.sct_list));
+    var client = try Context.init(overRecords(config), Closer.callbacks(.sct_list));
     defer client.deinit();
     Closer.subject = &client;
     try client.startClientHandshake();
@@ -254,13 +253,13 @@ test "close F2b: sending a fatal alert wipes the secrets" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var client = try Context.init(clientConfig(), Counter.callbacks());
+    var client = try Context.init(overRecords(clientConfig()), Counter.callbacks());
     defer client.deinit();
     try runClient(arena, &client, .complete);
     try client.sendInternalError();
     try expectPublicMethodsInert(&client);
     try expectWiped(&client);
-    try testing.expectEqualSlices(u8, &.{ 2, 80 }, try poll(arena, &client, .Application));
+    try fixtures.expectAlert(arena, &client, .Application, .{ 2, 80 });
 }
 
 test "close F2c: close_notify stays deliverable but ends the use of secrets" {
@@ -280,7 +279,7 @@ test "close F2c: close_notify stays deliverable but ends the use of secrets" {
     try testing.expect(send_slot.valid);
     try testing.expectEqualSlices(u8, send_secret.slice(), send_slot.value.slice());
     try testing.expectEqualSlices(tls13.HsType, &.{.finished}, try hostile.messageTypes(arena, try poll(arena, &client, .Handshake)));
-    try testing.expectEqualSlices(u8, &close_notify, try poll(arena, &client, .Application));
+    try fixtures.expectAlert(arena, &client, .Application, close_notify);
 }
 
 test "close F2d (control): close_notify from the peer closes only its direction" {
@@ -306,14 +305,14 @@ test "close F6a: a server flight that failed half-way is not sent" {
     const arena = arena_state.allocator();
     var config = serverConfig();
     config.server_key_der = null;
-    var server = try Context.init(config, .{});
+    var server = try Context.init(overRecords(config), .{});
     defer server.deinit();
     var client = try hostile.Client.init(arena);
     defer client.deinit();
     try testing.expectError(error.UnexpectedMessage, server.processCrypto(.Initial, try client.clientHello(.{})));
     // The client never sees the ServerHello, so it could not read an alert
     // protected with Handshake keys.
-    try testing.expectEqualSlices(u8, &.{ 2, 10 }, try poll(arena, &server, .Initial));
+    try fixtures.expectAlert(arena, &server, .Initial, .{ 2, 10 });
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Handshake));
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &server, .Application));
 }
@@ -325,12 +324,11 @@ test "close F6b: a client flight that failed half-way is not sent" {
     var config = clientConfig();
     config.client_cert_der = certs.client_chain_leaf;
     config.client_key_der = "not a private key";
-    var client = try Context.init(config, .{});
+    var client = try Context.init(overRecords(config), .{});
     defer client.deinit();
     if (runClient(arena, &client, .complete_with_request)) |_| return error.TestUnexpectedResult else |_| {}
     const queued = try poll(arena, &client, .Handshake);
-    try testing.expectEqual(@as(usize, 2), queued.len);
-    try testing.expectEqual(@as(u8, 2), queued[0]);
+    try testing.expectEqualSlices(u8, &.{ 2, @intFromEnum(client.sentAlert().?) }, queued);
     try testing.expectEqualSlices(u8, &.{}, try poll(arena, &client, .Application));
 }
 
@@ -578,6 +576,6 @@ test "close F3d: a nested call at the level being processed is refused, even if 
         try testing.expectError(error.ReentrantCall, Feeder.result);
         try testing.expectEqual(@as(usize, 1), Feeder.tickets);
         try expectWiped(&client);
-        try testing.expectEqualSlices(u8, &.{ 2, 80 }, try poll(arena, &client, .Application));
+        try fixtures.expectAlert(arena, &client, .Application, .{ 2, 80 });
     }
 }

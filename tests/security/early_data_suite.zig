@@ -142,7 +142,7 @@ test "early data suite: a client refuses early data accepted with another suite"
             try testing.expectEqual(tls13.EarlyDataStatus.accepted, client.early_data);
         } else {
             try testing.expectError(error.ForbiddenExtension, result);
-            try testing.expectEqualSlices(u8, &.{ 2, 47 }, try poll(arena, &client, .Handshake));
+            try fixtures.expectAlert(arena, &client, .Handshake, .{ 2, 47 });
         }
     }
 }

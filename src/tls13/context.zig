@@ -675,6 +675,8 @@ pub const Context = struct {
     client_priv: ?[32]u8 = null,
     client_pub: ?[32]u8 = null,
     client_kem: if (fips_cb.fips_enabled) ?fips_cb.Kem.KeyPair else void = if (fips_cb.fips_enabled) null else {},
+    /// See `sentAlert`.
+    sent_alert: ?alert_mod.AlertDescription = null,
     local_transport_parameters: ?[]u8 = null,
     peer_quic_transport_parameters: ?[]u8 = null,
     negotiated_alpn: ?[]u8 = null,
@@ -1349,7 +1351,7 @@ pub const Context = struct {
     pub fn metadataView(self: *const Context) HandshakeMetadata {
         return .{
             .alpn = self.negotiated_alpn,
-            .local_transport_parameters = self.local_transport_parameters,
+            .local_transport_parameters = self.localTransportParameters(),
             .peer_transport_parameters = self.peer_quic_transport_parameters,
         };
     }
@@ -1364,7 +1366,7 @@ pub const Context = struct {
     /// - Encoded transport parameters if configured (opaque to TLS layer)
     /// - null if not configured (will cause handshake failure in QUIC)
     pub fn localTransportParameters(self: *const Context) ?[]const u8 {
-        return self.local_transport_parameters;
+        return self.local_transport_parameters orelse self.config.quic_transport_parameters;
     }
 
     /// Install a traffic secret and notify QUIC layer via callback.
@@ -2786,9 +2788,9 @@ pub const Context = struct {
     }
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
-    /// ("close_notify"). Writes a 2-byte payload to the Application-level
-    /// outbound stream. Caller retrieves bytes via the Application outbound
-    /// buffer and schedules them on the QUIC CRYPTO stream. The Context is
+    /// ("close_notify"). In `.tls` mode `pollCrypto(.Application)` then returns
+    /// its 2 bytes, for a record of type alert. In `.quic` mode nothing is
+    /// queued: close with CONNECTION_CLOSE and NO_ERROR. The Context is
     /// transitioned to `.terminated`; no further handshake/application
     /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
     ///
@@ -2799,16 +2801,28 @@ pub const Context = struct {
     pub fn sendCloseNotify(self: *Context) !void {
         self.clearClientKeyShare();
         self.phase = .terminated;
-        const a = alert_mod.Alert{ .level = .warning, .description = .close_notify };
-        const payload = a.encode();
-        const app_level = @intFromEnum(EncryptionLevel.Application);
-        // PERF-249: pre-size outbound for the 2-byte alert payload.
-        try self.streams.buffers[app_level].outbound.ensureUnusedCapacity(self.allocator, payload.len);
-        try self.streams.buffers[app_level].outbound.appendSlice(self.allocator, &payload);
-        self.phase = .terminated;
+        try self.queueAlert(.Application, .{ .level = .warning, .description = .close_notify });
     }
 
-    /// GAP-0134: Send a fatal alert per RFC 8446 §6. The alert is queued on
+    /// Keep the alert for `sentAlert` and, over TLS records, queue its bytes. A
+    /// CRYPTO stream carries handshake messages only (RFC 9001 §4.8).
+    fn queueAlert(self: *Context, level: EncryptionLevel, message: alert_mod.Alert) !void {
+        self.sent_alert = message.description;
+        if (self.config.transport_mode == .quic) return;
+        const payload = message.encode();
+        const outbound = &self.streams.buffer(level).outbound;
+        // PERF-249: pre-size outbound for the 2-byte alert payload.
+        try outbound.ensureUnusedCapacity(self.allocator, payload.len);
+        try outbound.appendSlice(self.allocator, &payload);
+    }
+
+    /// GAP-0134: Send a fatal alert per RFC 8446 §6.
+    ///
+    /// In `.quic` mode nothing is queued: the transport sends a CONNECTION_CLOSE
+    /// of type 0x1c with `alert.toQuicCryptoError(desc)` (RFC 9001 §4.8).
+    /// `sentAlert` returns `desc`, also after an error of `processCrypto`.
+    ///
+    /// In `.tls` mode its 2 bytes are queued, for a record of type alert, on
     /// the highest currently-installed encryption level (Initial until there
     /// is a Handshake send key; then Handshake; Application once the handshake
     /// is complete). Wipes all secrets (§6.2) and transitions the Context to
@@ -2819,13 +2833,7 @@ pub const Context = struct {
     /// them the peer has no Handshake keys, so the alert goes out at Initial.
     /// Afterwards nothing is dropped: the peer needs our Finished, and any
     /// KeyUpdate, to read the alert.
-    ///
-    /// Callers typically follow with drain-and-emit on the QUIC CRYPTO
-    /// stream and a QUIC CONNECTION_CLOSE frame of type 0x1c (CRYPTO_ERROR)
-    /// carrying `alert.toQuicCryptoError(desc)` per RFC 9001 §4.8.
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
-        const a = alert_mod.Alert{ .level = .fatal, .description = desc };
-        const payload = a.encode();
         const level: EncryptionLevel = switch (self.phase) {
             .initial => .Initial,
             // A client with Handshake keys has had an answer to its hello; what
@@ -2838,16 +2846,13 @@ pub const Context = struct {
             for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();
         }
         self.abortHandshake();
-        // PERF-249: pre-size outbound for the 2-byte alert payload.
-        try self.streams.buffers[@intFromEnum(level)].outbound.ensureUnusedCapacity(self.allocator, payload.len);
-        try self.streams.buffers[@intFromEnum(level)].outbound.appendSlice(self.allocator, &payload);
+        try self.queueAlert(level, .{ .level = .fatal, .description = desc });
     }
 
     /// The alert this side ended the connection with, or null. A QUIC transport
     /// closes with `alert.toQuicCryptoError` of it (RFC 9001 §4.8).
     pub fn sentAlert(self: *const Context) ?alert_mod.AlertDescription {
-        _ = self;
-        return null;
+        return self.sent_alert;
     }
 
     /// GAP-0134: Convenience wrapper — send fatal `internal_error` (RFC 8446

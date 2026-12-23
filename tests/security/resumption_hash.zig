@@ -122,7 +122,7 @@ test "resumption hash: a client refuses its PSK selected with a suite of the oth
     const hello = try server.serverHello(try poll(arena, &client, .Initial), &fixtures.psk);
     try testing.expectError(error.IllegalCipherSuiteSelected, client.processCrypto(.Initial, hello));
     try testing.expect(!client.secrets.slot(.Handshake, .send).valid);
-    try testing.expectEqualSlices(u8, &.{ 2, 47 }, try poll(arena, &client, .Initial));
+    try fixtures.expectAlert(arena, &client, .Initial, .{ 2, 47 });
 }
 
 fn lookupLongPsk(_: *Context, identity: []const u8) ?[]const u8 {
