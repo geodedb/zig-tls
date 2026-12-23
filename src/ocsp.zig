@@ -554,7 +554,7 @@ fn checkDelegatedResponder(responder: *const x509.Certificate, issuer: IssuerInf
     if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
     // A CA key may be in use under several names; the certificate must be
     // from this one.
-    if (!std.mem.eql(u8, responder.issuer_der, issuer.cert.subject_der)) return OcspError.ResponderSignatureInvalid;
+    if (!x509.namesMatch(responder.issuer_der, issuer.cert.subject_der)) return OcspError.ResponderSignatureInvalid;
 }
 
 /// QUAL-340 validator 4: find the signer (the issuer or a delegated responder)

@@ -332,7 +332,8 @@ const max_clock_skew_secs: i64 = 300;
 ///
 /// Decision order is strictly fail-closed:
 ///   1. Issuer-Name binding (RFC 5280 §6.3.3): the CRL's issuer `Name` MUST
-///      equal the certificate's issuer `Name`; otherwise `CrlIssuerMismatch`.
+///      match the certificate's issuer `Name` (`x509.namesMatch`); otherwise
+///      `CrlIssuerMismatch`.
 ///      This prevents a confused-deputy bypass where a validly-signed CRL from
 ///      one trusted CA is applied to a certificate issued by a different CA
 ///      (CWE-441 / CWE-863).
@@ -362,7 +363,7 @@ pub fn checkRevocation(
 ) CheckError!RevocationStatus {
     // RFC 5280 §6.3.3: the CRL applies only when its issuer Name matches the
     // certificate's issuer Name. Bind first, fail closed (CWE-441/CWE-863).
-    if (!std.mem.eql(u8, cl.issuer_der, cert.issuer_der)) return CheckError.CrlIssuerMismatch;
+    if (!x509.namesMatch(cl.issuer_der, cert.issuer_der)) return CheckError.CrlIssuerMismatch;
 
     if (issuer.ku) |ku| {
         if (ku.bits & key_usage_crl_sign == 0) return CheckError.CrlIssuerNotAuthorized;
