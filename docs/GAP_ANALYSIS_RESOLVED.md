@@ -183,6 +183,19 @@ The rest of SEC-149 is closed by SEC-163 (signature checks) and SEC-170.
 | QUAL-396 | Documentation said that the root may always be left out, though `x509.setTrustStore` needs it; also wrong statements about cipher suites, QUIC keys and the ClientHello builder | Documentation, Medium | Corrected | `tests/client_chain_tests.zig` |
 | QUAL-397 | Two tests for RFC 9001 §5.3 did not call the library | Tests, Low | Replaced by the known answers of Appendix A.5; packet protection belongs to the transport | `tests/rfc9001/section_5_packet_protection.zig` |
 
+## Fifth review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-175 | `mustStaple` searched the whole certificate for the bytes of the TLS feature OID. It missed one with a length in long form and found the bytes in other fields. Only the CA could cause this | Bug, Info | `parseCert` records the extension in `Certificate.tls_feature` (RFC 7633) | `tests/rfc5280/tls_feature.zig` |
+| SEC-176 | The reader of our own ECDSA keys ignored what followed the fields it knows, even a misplaced second curve | Hardening, Info | Only [0] and [1] in the order of RFC 5915 and RFC 5958 | `src/sig.zig` |
+| QUAL-401 | An endpoint with an unusable private key of its own closed with `decode_error`, which blames the peer | Bug, Low | `BadKey`, alert `internal_error`, in both builds | `tests/security/extension_rules.zig`, `src/sig.zig` |
+| QUAL-402 | A peer's key that does not fit its signature scheme was an internal error in the default build and a bad signature in the FIPS build | Bug, Low | `InvalidSignature`, alert `decrypt_error`, in both | `tests/security/extension_rules.zig`, `src/sig.zig` |
+| QUAL-403 | A malformed NewSessionTicket closed with `unexpected_message` | Bug, Low | The parser's error, alert `decode_error` | `tests/security/ticket_psk.zig` |
+| QUAL-404 | `sig.rsa_pss_verify_sha256` ignored its parameter `salt_len` | API, Low | Parameter removed | `tests/fuzz/rsa_pss_verify.zig` |
+| QUAL-405 | Tests of `validateSupportedVersions`, `parsePskExtension`, `createMessageHash`, `buildClientHello2Body` and one RFC 8448 test exercised copies of production code. One expected trailing bytes to be accepted, which the client refuses | Tests, Low | Copies deleted; the tests call the client and the key derivation | `tests/security/server_hello_rules.zig`, `tests/rfc8446/appendix_a_vectors.zig` |
+| QUAL-406 | Comments described functions, a log hook and key formats that do not exist or left out some that do | Documentation, Low | Corrected; `setTestSink` is documented as the supported hook, unused HKDF aliases removed | none |
+
 ## Own certificates that cannot sign (2026-12-23)
 
 | ID | Finding | Category | Resolution | Tests |
