@@ -225,7 +225,10 @@ pub fn expandLabelHash(hash: Hash, prk: *const Secret, label: []const u8, contex
     // (label<7..255>, context<0..255>), not just the in-tree labels: a
     // 128-byte buffer refused exporter labels longer than 115 bytes.
     var label_buf: [max_hkdf_label_len]u8 = undefined;
-    const info = try hkdfLabel(&label_buf, label, context, @as(u16, @intCast(out.len)));
+    // More than the length field holds is also past the HKDF limit (at most
+    // 255 * 48), which the backend reports with this error.
+    const out_len = std.math.cast(u16, out.len) orelse return error.OpensslFailure;
+    const info = try hkdfLabel(&label_buf, label, context, out_len);
     // Wipe only the bytes written: wiping all 514 on every call cost ~22% of
     // HKDF-Expand-Label throughput (quic perf gate, SONNY-6457).
     defer secureZero(u8, info);
@@ -423,6 +426,7 @@ pub fn hashBytes(hash: Hash, data: []const u8) Secret {
 /// - RFC 8446 §4.4.4 - Finished MAC construction
 pub fn deriveFinishedVerifyDataHash(hash: Hash, traffic_secret: *const Secret, transcript_hash: *const Secret) Secret {
     var finished_key = Secret.empty();
+    defer secureZero(u8, &finished_key.bytes);
     finished_key.len = @intCast(digestLength(hash));
     // The label, context and output length are always valid; only the backend can fail.
     expandLabelHash(hash, traffic_secret, "finished", &[_]u8{}, finished_key.sliceMut()) catch backendPanic("HKDF-Expand-Label");
