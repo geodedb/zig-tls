@@ -1029,6 +1029,7 @@ pub const Context = struct {
     /// - Transcript hash critical: messages added in exact receive order
     /// - State transitions happen in afterHandshakeMessage()
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
+        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.processInbound(level, data) catch |err| {
             // The phase is already terminal if a callback closed the connection
@@ -1368,6 +1369,7 @@ pub const Context = struct {
 
     /// Mark that our Finished flight has been transmitted (§4.4.4) and update phase state.
     pub fn markLocalFinished(self: *Context) !void {
+        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.flags.local_finished_sent = true;
         try self.bumpPhaseAfterFinished();
@@ -1376,6 +1378,7 @@ pub const Context = struct {
     /// Mark that the peer Finished verified successfully (§4.4.4) and update phase state.
     /// QUAL-072: Callback errors are now propagated to the caller instead of being swallowed.
     pub fn confirmPeerFinished(self: *Context) !void {
+        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         self.flags.peer_finished_verified = true;
         if (self.callbacks.on_peer_finished) |cb| {
@@ -1838,7 +1841,7 @@ pub const Context = struct {
 
         // RFC 8446 §7.1: Derive from handshake_secret and transcript hash
         // handshake_secret was saved after ServerHello processing
-        const hs_secret = self.handshake_secret orelse return HandshakeError.UnexpectedMessage;
+        const hs_secret = if (self.handshake_secret) |*secret| secret else return HandshakeError.UnexpectedMessage;
 
         // RFC 8446 §7.1/§7.5: application + exporter secrets are derived over
         // Transcript-Hash(ClientHello...server Finished). R6-01: prefer the
@@ -1861,7 +1864,8 @@ pub const Context = struct {
 
         // Key schedule: master_secret = Derive-Secret(handshake_secret, "derived", "")
         //               app_secrets = Derive-Secret(master_secret, label, transcript)
-        const apps = deriveApplicationTraffic(self.hash_kind, &hs_secret, transcript_hash);
+        var apps = deriveApplicationTraffic(self.hash_kind, hs_secret, transcript_hash);
+        defer secureZero(u8, std.mem.asBytes(&apps));
 
         // RFC 9001 §5: Install secrets with correct role mapping
         // Server sends with server_app, receives with client_app
@@ -2356,8 +2360,9 @@ pub const Context = struct {
 
         const session_id_opt: ?[]const u8 = if (ch_view.session_id.len != 0) ch_view.session_id else null;
 
-        const psk_selection = try self.selectPsk(ch_view);
-        const early_secret = if (psk_selection) |sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
+        var psk_selection = try self.selectPsk(ch_view);
+        defer if (psk_selection) |*sel| secureZero(u8, &sel.early_secret.bytes);
+        const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         const selected_psk_index: ?u16 = if (psk_selection) |sel| sel.selected_index else null;
 
         return .{
@@ -2529,13 +2534,15 @@ pub const Context = struct {
                 self.early_data_remaining = @min(configured, issued orelse configured);
                 self.awaiting_end_of_early_data = true;
             }
-            const early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(self.hash_kind, &neg.early_secret, ch_only_hash.slice());
+            var early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(self.hash_kind, &neg.early_secret, ch_only_hash.slice());
+            defer secureZero(u8, &early_traffic_secret.bytes);
             try self.installTrafficSecret(.Initial, .recv, early_traffic_secret);
             traceHandshake("Server: Installed 0-RTT early traffic secret for receiving\n", .{});
         }
 
         // --- Derive and install handshake traffic secrets ---
-        const hs = deriveHandshakeTraffic(self.hash_kind, neg.shared[0..], transcript_after_sh, &neg.early_secret);
+        var hs = deriveHandshakeTraffic(self.hash_kind, neg.shared[0..], transcript_after_sh, &neg.early_secret);
+        defer secureZero(u8, std.mem.asBytes(&hs));
         self.handshake_secret = hs.handshake;
         // QUAL-346: atomic install — if either side fails, both slots are
         // rolled back so we never leak one-half of a key pair.
@@ -2591,7 +2598,10 @@ pub const Context = struct {
         if (self.secrets.handshake.send.valid) return;
 
         var neg = try self.negotiateCipherAndKeys() orelse return; // HRR sent
-        defer secureZero(u8, &neg.shared);
+        defer {
+            secureZero(u8, &neg.shared);
+            secureZero(u8, &neg.early_secret.bytes);
+        }
         try self.emitServerFlight(&neg);
     }
 
@@ -2766,6 +2776,7 @@ pub const Context = struct {
     }
 
     pub fn startClientHandshake(self: *Context) !void {
+        defer secrets_mod.clearUsedStack();
         if (self.config.role != .Client) return;
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
         if (self.client_random != null) return; // already started, including after key disposal
@@ -2867,8 +2878,10 @@ pub const Context = struct {
             // SAFETY: using_external_psk implies external_psk != null (checked via has_external_psk);
             // otherwise has_any_psk implies resumption_psk != null (has_resumption_psk).
             const psk = if (using_external_psk) self.config.external_psk.? else self.config.resumption_psk.?;
-            const early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
-            const binder_key = key_derivation_mod.deriveBinderKey(self.hash_kind, &early_secret, using_external_psk);
+            var early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
+            defer secureZero(u8, &early_secret.bytes);
+            var binder_key = key_derivation_mod.deriveBinderKey(self.hash_kind, &early_secret, using_external_psk);
+            defer secureZero(u8, &binder_key.bytes);
 
             // Truncate before binders list (offset is relative to the full
             // framed msg including the handshake header).
@@ -2907,11 +2920,12 @@ pub const Context = struct {
                 var ch_full_view = self.transcripts.handshake.clone();
                 defer ch_full_view.deinit();
                 const ch_full_hash = ch_full_view.finalize(self.hash_kind);
-                const early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(
+                var early_traffic_secret = key_derivation_mod.deriveEarlyTraffic(
                     self.hash_kind,
                     &early_secret,
                     ch_full_hash.slice(),
                 );
+                defer secureZero(u8, &early_traffic_secret.bytes);
                 try self.installTrafficSecret(.Initial, .send, early_traffic_secret);
                 traceHandshake("Client: Installed 0-RTT early traffic secret for sending\\n", .{});
             }
@@ -3050,7 +3064,7 @@ pub const Context = struct {
         const peer_share = server_share orelse return HandshakeError.MissingKeyShare;
 
         // RFC 8446 §4.2.11: Validate pre_shared_key extension from server
-        const early_secret = if (server_selected_psk_index) |psk_idx| blk: {
+        var early_secret = if (server_selected_psk_index) |psk_idx| blk: {
             // Server selected a PSK -- validate and use it
             // Check for external PSK first, then resumption PSK
             const client_has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
@@ -3073,6 +3087,7 @@ pub const Context = struct {
             // No PSK selected by server -- use zero early secret
             break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         };
+        defer secureZero(u8, &early_secret.bytes);
 
         var shared: [shared_secret_len]u8 = undefined;
         defer secureZero(u8, &shared);
@@ -3082,12 +3097,13 @@ pub const Context = struct {
                 return HandshakeError.CryptoError;
             if (n != shared.len) return HandshakeError.CryptoError;
         } else {
-            const priv = self.client_priv orelse return HandshakeError.UnexpectedMessage;
-            shared = X25519.scalarmult(priv, peer_share[0..32].*) catch return HandshakeError.UnsupportedKeyShareGroup;
+            const priv = if (self.client_priv) |*value| value else return HandshakeError.UnexpectedMessage;
+            shared = X25519.scalarmult(priv.*, peer_share[0..32].*) catch return HandshakeError.UnsupportedKeyShareGroup;
         }
         self.clearClientKeyShare();
         const sh_snapshot = self.transcripts.handshake.finalize(self.hash_kind);
-        const hs = deriveHandshakeTraffic(self.hash_kind, shared[0..], sh_snapshot, &early_secret);
+        var hs = deriveHandshakeTraffic(self.hash_kind, shared[0..], sh_snapshot, &early_secret);
+        defer secureZero(u8, std.mem.asBytes(&hs));
         self.handshake_secret = hs.handshake;
 
         // The ServerHello is accepted: the server's flight may follow, even from
@@ -3216,6 +3232,7 @@ pub const Context = struct {
     /// HKDF-Expand can produce (255 * Hash.length), and
     /// `error.LabelTooLong` for a label over 249 bytes (RFC 8446 §7.1).
     pub fn exportKeyingMaterial(self: *Context, label: []const u8, context: []const u8, out: []u8) !void {
+        defer secrets_mod.clearUsedStack();
         const exp_slot = &self.secrets.exporter_master;
         if (self.phase == .terminated or !exp_slot.valid) return HandshakeError.UnexpectedMessage;
         const hash = exp_slot.hash;
@@ -3272,6 +3289,7 @@ pub const Context = struct {
     /// - QUIC layer must handle packet number coordination
     /// - New keys take effect immediately for outgoing packets
     pub fn sendKeyUpdate(self: *Context, request_peer_update: bool) !void {
+        defer secrets_mod.clearUsedStack();
         // RFC 8446 §4.6.3: KeyUpdate only valid at Application encryption level
         // Handshake must be complete and application secrets must be installed
         const send_slot = self.secrets.slot(.Application, .send);
@@ -3788,7 +3806,8 @@ pub const Context = struct {
         //  - installTrafficSecret (QUIC callback) integration
         //  - policy: send reciprocal KeyUpdate with update_not_requested to
         //    avoid infinite ping-pong (RFC 8446 §4.6.3)
-        const next_secret = key_update_mod.rotatePeerSecret(request, recv_slot.hash, &recv_slot.value);
+        var next_secret = key_update_mod.rotatePeerSecret(request, recv_slot.hash, &recv_slot.value);
+        defer secureZero(u8, &next_secret.bytes);
 
         // SECURITY: zero the OLD recv secret before installing the new one.
         secureZero(u8, &recv_slot.value.bytes);
