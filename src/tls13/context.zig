@@ -1121,9 +1121,9 @@ pub const Context = struct {
             return HandshakeError.UnexpectedMessage;
         }
 
-        // SEC-018: Enforce maximum CRYPTO buffer size per RFC 9001 §7.5 recommendation.
+        // SEC-018: Enforce a maximum CRYPTO buffer size. RFC 9000 §7.5 asks for at least 4096 bytes.
         // Prevents memory exhaustion from excessively large or fragmented handshake messages.
-        const max_crypto_buffer = 65536; // 64KB per RFC 9001 §7.5
+        const max_crypto_buffer = 65536;
         if (stream.readableLength() + data.len > max_crypto_buffer) {
             return HandshakeError.UnexpectedMessage;
         }
@@ -1767,24 +1767,30 @@ pub const Context = struct {
 
         // RFC 8446 §4.4.3: Client selects a signature scheme from the
         // CertificateRequest's signature_algorithms that it supports.
-        self.negotiated_signature = self.chooseSigningScheme(self.config.client_cert_der, cr_parsed.signature_algorithms);
+        self.negotiated_signature = try self.chooseSigningScheme(self.config.client_cert_der, cr_parsed.signature_algorithms);
 
         traceHandshake("Client: Received CertificateRequest from server\n", .{});
     }
 
     /// The scheme to sign with, given our certificate and what the peer accepts
-    /// (RFC 8446 §4.4.3): one that fits the certificate's key. For a certificate
-    /// whose key type is unknown it is the first shared scheme.
+    /// (RFC 8446 §4.4.3): one that fits the certificate's key, or null, also if
+    /// this build cannot sign with such a key. For a certificate we cannot parse
+    /// it is the first shared scheme.
+    ///
+    /// `init` does not refuse such a certificate: a client may never be asked for
+    /// it, and a server does not need it to resume.
     fn chooseSigningScheme(
         self: *Context,
         cert_der: ?[]const u8,
         accepted: []const tls13_full.SignatureScheme,
-    ) ?tls13_full.SignatureScheme {
+    ) error{OutOfMemory}!?tls13_full.SignatureScheme {
         const ours = self.config.supported_signature_schemes;
         const der = cert_der orelse return cipher_negotiation.chooseSignatureScheme(accepted, ours);
-        const fitting = cert_handlers.schemeForCertificate(self.allocator, der) orelse
-            return cipher_negotiation.chooseSignatureScheme(accepted, ours);
-        return cipher_negotiation.chooseSignatureScheme(accepted, if (std.mem.indexOfScalar(tls13_full.SignatureScheme, ours, fitting) != null) &.{fitting} else &.{});
+        return switch (try cert_handlers.ownKey(self.allocator, der)) {
+            .scheme => |fitting| cipher_negotiation.chooseSignatureScheme(accepted, if (std.mem.indexOfScalar(tls13_full.SignatureScheme, ours, fitting) != null) &.{fitting} else &.{}),
+            .unusable => null,
+            .unreadable => cipher_negotiation.chooseSignatureScheme(accepted, ours),
+        };
     }
 
     /// KeyUpdate handler. RFC 8446 §4.6.3 — only at Application level, and
@@ -2504,8 +2510,8 @@ pub const Context = struct {
         const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         // Only a server that authenticates with its certificate has to sign.
         if (psk_selection == null) {
-            self.negotiated_signature = self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
-                logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): no scheme the client accepts fits the server certificate", .{});
+            self.negotiated_signature = try self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
+                logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): this build has no scheme that the client accepts for the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
             };
         }

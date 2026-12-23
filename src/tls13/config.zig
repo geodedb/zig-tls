@@ -258,8 +258,9 @@ pub const Config = struct {
     ///
     /// **Valid values:** PKCS#8 DER-encoded private key. Supported key types:
     /// Ed25519 and ECDSA P-256; with `-Dfips=true` also ECDSA P-384 and RSA
-    /// (RSA-PSS signatures). Must match the key type used in
-    /// `supported_signature_schemes`.
+    /// (RSA-PSS signatures). The scheme for it must be listed in
+    /// `supported_signature_schemes`. With another key type the server can only
+    /// resume: a full handshake fails with `NoSignatureScheme`.
     ///
     /// **Default:** null (no private key; client role or testing).
     server_key_der: ?[]const u8 = null,
@@ -567,7 +568,8 @@ pub const Config = struct {
     /// **Requires:** `client_cert_der` must also be set (the certificate whose
     /// public key corresponds to this private key).
     ///
-    /// **Valid values:** the key types listed at `server_key_der`.
+    /// **Valid values:** the key types listed at `server_key_der`. With another
+    /// one the client sends an empty Certificate.
     ///
     /// **Default:** null (no client private key).
     client_key_der: ?[]const u8 = null,
