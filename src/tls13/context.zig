@@ -714,6 +714,9 @@ pub const Context = struct {
     // clients and servers that do not use 0-RTT.
     anti_replay: ?*zero_rtt_mod.AntiReplayWindow = null,
 
+    /// Client: the last ClientHello offered a PSK.
+    psk_offered: bool = false,
+
     /// What became of 0-RTT (RFC 8446 §4.2.10). Final on the server once its
     /// flight is queued, on the client once EncryptedExtensions was processed.
     /// A client that finds `.accepted` must also find the cipher suite and ALPN
@@ -2822,9 +2825,7 @@ pub const Context = struct {
             return types.ConfigError.MismatchedCertificateAndKey;
         }
         errdefer self.abortHandshake();
-        if (self.config.supported_cipher_suites.len != 0) {
-            self.hash_kind = cipherSuiteHash(self.config.supported_cipher_suites[0]);
-        }
+        self.hash_kind = self.offeredPskHash();
         var client_share: [client_share_len]u8 = undefined;
         try self.generateClientKeyShare(&client_share);
 
@@ -2834,6 +2835,19 @@ pub const Context = struct {
         self.client_random = rnd; // Save for potential HRR handling
 
         try self.emitClientHello(rnd, &client_share, null, false);
+    }
+
+    /// The hash the PSK this client is configured with belongs to (RFC 8446
+    /// §4.2.11). A PSK from a ticket is as long as its hash (§4.6.1); one with
+    /// another length and an external PSK go with the first suite.
+    fn offeredPskHash(self: *const Context) Hash {
+        const suites = self.config.supported_cipher_suites;
+        if (self.config.resumption_psk) |psk| {
+            for (suites) |suite| {
+                if (ks.digestLength(cipherSuiteHash(suite)) == psk.len) return cipherSuiteHash(suite);
+            }
+        }
+        return if (suites.len != 0) cipherSuiteHash(suites[0]) else self.hash_kind;
     }
 
     /// Whether the client asks for a staple. `trusted_ct_logs` also reads the
@@ -2851,7 +2865,11 @@ pub const Context = struct {
         // Determine PSK parameters
         const has_resumption_psk = self.config.resumption_psk != null;
         const has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
-        const has_any_psk = has_resumption_psk or has_external_psk;
+        // RFC 8446 §4.1.4: after a retry, offer no PSK whose hash is not that of
+        // the suite the server chose (`hash_kind`).
+        const has_any_psk = (has_resumption_psk or has_external_psk) and
+            (!retry or self.offeredPskHash() == self.hash_kind);
+        self.psk_offered = has_any_psk;
         const using_external_psk = has_external_psk and !has_resumption_psk;
         // RFC 8446 §4.2.10: a client MUST NOT offer 0-RTT again after a retry.
         const offers_early_data = !retry and has_resumption_psk and self.config.enable_early_data;
@@ -2936,11 +2954,9 @@ pub const Context = struct {
             // framed msg including the handshake header).
             const truncated_len = msg.len - ch_result.binders_tail_len;
 
-            // Lock the main transcript to the negotiated hash before
-            // mutating it. `lockHash` is idempotent. Without locking,
-            // both SHA variants would be fed and `clone().finalize()`
-            // could produce a digest from the unused tree.
-            self.transcripts.handshake.lockHash(self.hash_kind);
+            // The transcript is not locked to `hash_kind` here: the server may
+            // decline the PSK and choose a suite with the other hash. The
+            // ServerHello or HelloRetryRequest decides.
 
             // Hash the truncated prefix into the main transcript exactly
             // once, then clone to compute the binder hash without
@@ -3127,10 +3143,14 @@ pub const Context = struct {
                 // Server sent pre_shared_key but client didn't offer PSK
                 return HandshakeError.UnexpectedPskExtension;
             };
+            // Dropped after a HelloRetryRequest for the other hash.
+            if (!self.psk_offered) return HandshakeError.UnexpectedPskExtension;
             // We only offer one PSK identity, so index must be 0
             if (psk_idx != 0) {
                 return HandshakeError.PskIndexOutOfRange;
             }
+            // RFC 8446 §4.2.11: the suite must have the hash of the PSK.
+            if (self.offeredPskHash() != self.hash_kind) return HandshakeError.IllegalCipherSuiteSelected;
             break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
         } else blk: {
             // No PSK selected by server -- use zero early secret
