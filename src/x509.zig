@@ -2639,12 +2639,19 @@ fn checkCertNames(cert: *const Certificate, is_leaf: bool, nc: NameConstraints, 
 
 /// Take the cost of comparing a name of `name_len` bytes with both lists from
 /// `budget`: the bytes looked at when each is read `passes` times, and a constant
-/// for the comparison itself.
+/// for the comparison itself. `checkGeneralName` adds the constant once for the
+/// name, which had to be read even if no constraint has its form.
 fn charge(budget: *usize, passes: usize, name_len: usize, permitted: []const []const u8, excluded: []const []const u8) !void {
     var cost: usize = 0;
     for ([_][]const []const u8{ permitted, excluded }) |subtrees| {
-        for (subtrees) |subtree| cost +|= 16 + passes *| (name_len + subtree.len);
+        for (subtrees) |subtree| cost +|= flat_name_cost + passes *| (name_len + subtree.len);
     }
+    return spend(budget, cost);
+}
+
+const flat_name_cost = 16;
+
+fn spend(budget: *usize, cost: usize) !void {
     if (cost > budget.*) return error.NameConstraintsTooComplex;
     budget.* -= cost;
 }
@@ -2653,6 +2660,7 @@ fn charge(budget: *usize, passes: usize, name_len: usize, permitted: []const []c
 /// Every form is charged to `budget` by length before it is compared.
 fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
     if (nc.unsupported_forms & generalNameBit(form) != 0) return error.UnsupportedNameConstraint;
+    try spend(budget, flat_name_cost);
     const allowed = switch (form) {
         2 => try checkDnsName(value, nc, budget),
         7 => blk: {
