@@ -54,6 +54,16 @@ SEC-093/094/095/096/097 → **SEC-098/099/100/101/102**. The cross-ref rows use
 | SEC-103 | **6** | Low | — (cross-ref only; canonical [GAP-0143](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/x509.zig` Certificate-entry parser | **Cross-ref pointer row.** Certificate-entry duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0143** per the SEC-082/GAP-0135 precedent (see GAP_ANALYSIS.md Phase 22 follow-up). Owned by gap-sync. | **Closed** (GAP-0143, 2026-05-02, commit `b2e58ac`; `src/tls13/messages/certificate.zig:217-234`) |
 | SEC-104 | **12** | Medium | — (cross-ref only; canonical [GAP-0144](https://gitlab.com/devnw/zig/tls/-/issues/?label_name%5B%5D=gap)) | no | confirmed | `src/tls13/context/hello_retry.zig` HRR parser | **Cross-ref pointer row.** HelloRetryRequest duplicate-extension rejection. Same parse-class as SEC-079 / SEC-092. **Canonical = GAP-0144** per the SEC-082/GAP-0135 precedent. Owned by gap-sync. | **Closed** 2026-04-27 — canonical GAP-0144 closed (see `docs/GAP_ANALYSIS.md`). HRR parser at `src/tls13/context/hello_retry.zig:106-117` now rejects duplicates with `HandshakeError.DuplicateExtension`; regression at `tests/security/gap0144_hrr_dup_ext.zig` (3 cases). |
 
+### Certificate review (2026-12-23)
+
+| SEC-ID | Severity | File | Description | Status |
+|--------|----------|------|-------------|--------|
+| SEC-105 | High | `src/tls13/context/cert_handlers.zig` | Certificates in `Config.trusted_ca_der` were recognised by their key alone. The holder of a listed sub-CA's key could sign itself under another name and escape name constraints, path length, EKU and validity, for servers and mTLS clients. RFC 5280 §6.1.1(d). CWE-295. | **Closed** 2026-12-23 — the path must end in a listed certificate, byte for byte. |
+| SEC-106 | Low | `src/x509.zig` | A dNSName with a trailing dot escaped name constraints, and a server name with one never matched. CWE-295. | **Closed** 2026-12-23 |
+| SEC-107 | Low | `src/x509.zig` | An IPv4-mapped IPv6 address escaped IPv4 name constraints. CWE-295. | **Closed** 2026-12-23 |
+| SEC-108 | Low | `src/asn1.zig` | Unused bits of a BIT STRING counted as granted key usages. X.690 §11.2.1. CWE-1286. | **Closed** 2026-12-23 |
+| SEC-109 | Low | `src/x509.zig` (`setTrustStore`) | The trust store callback sees only a key, so SEC-105 applies if it trusts the key of a constrained root or a sub-CA. | **Acceptable Risk** 2026-12-23 — the callback is for keys of unconstrained roots, which have no limits to escape; `Config.trusted_ca_der` covers everything else. Documented at `setTrustStore`. |
+
 ### SEC-079 / SEC-080 bundled rollups
 
 The Phase 22 follow-up sweep merges two previously-separated NEW findings into
@@ -278,11 +288,11 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 | Risk Level | Open | Closed | Won't Do | Acceptable Risk | Total |
 |-----------|------|--------|----------|-----------------|-------|
 | Critical  | 0    | 0      | 0        | 0               | 0     |
-| High      | 0    | 12     | 0        | 0               | 12    |
+| High      | 0    | 13     | 0        | 0               | 13    |
 | Medium    | 0    | 27     | 0        | 0               | 27    |
-| Low       | 1    | 31     | 4        | 0               | 36    |
+| Low       | 1    | 34     | 4        | 1               | 40    |
 | Info      | 0    | 5      | 2        | 3               | 10    |
-| **Total** | **1** | **75** | **6**   | **3**           | **85** |
+| **Total** | **1** | **79** | **6**   | **4**           | **90** |
 
 *Counts reflect Cycle 8 / Phase 22 follow-up sweep (2026-04-27):* **+5 SEC issues filed** (SEC-098 Medium, SEC-099 Medium [confidential, PoC-confirmed], SEC-100 Low, SEC-101 Low, SEC-102 Info → GitLab #334, #340, #345, #347, #349); **+2 cross-ref pointer rows** (SEC-103 → GAP-0143 Low, SEC-104 → GAP-0144 Medium; canonical = GAP-* per SEC-082/GAP-0135 precedent — counted as Open but no separate GitLab issue). Phase 22 prior: +2 Closed in same cycle (SEC-088, SEC-092). Cycle 7 / Phase 20 prior: +1 Closed (SEC-065 / SEC-085 — Config.persistent_anti_replay_store wired into 0-RTT accept path with fail-closed semantics). Cycle 6 / Phase 19 prior: +8 Closed (SEC-066, SEC-067, SEC-068, SEC-069, SEC-070, SEC-071, SEC-072, SEC-073).
 
@@ -302,7 +312,7 @@ the entries in this ledger.
 "Same as GAP-0135"). Canonical issues are GAP-0143 / GAP-0144 in the
 gap-sync ledger.
 
-**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Open in this ledger on 2026-12-22: 3 Low, 1 Info.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
+**Phase 13** (2026-04-19) closed all 4 remaining open SEC findings (SEC-061, SEC-062, SEC-063, SEC-064). Posture was STRONG at end of Phase 13 with 0 open. Subsequent re-audits (Phase 20, Phase 22) re-opened the ledger as new findings surfaced. **Open in this ledger on 2026-12-23: 1 Low.** **Phase 12** filed the 4 LOW findings and attached the Phase 3 SHA-pinning patch draft to SEC-061.
 
 **Phase 11** added 5 new findings (SEC-057 through SEC-061) plus 3 info-only notes (NEW-SEC-04, NEW-SEC-05, NEW-SEC-08). As of 2026-04-18, 4 of the 5 new findings (SEC-057, SEC-058, SEC-059, SEC-060) are closed by in-branch remediation; SEC-061 remains open under its 180-day SLA.
 

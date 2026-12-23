@@ -170,7 +170,8 @@ fn connect(allocator: std.mem.Allocator, transport_params: []const u8) !void {
 ```
 
 The client needs a trust anchor: set `Config.trusted_ca_der` or install a
-callback with `tls.x509.setTrustStore`.
+callback with `tls.x509.setTrustStore`. The callback sees only keys, so it must
+trust only unconstrained roots.
 
 ## Architecture
 

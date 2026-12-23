@@ -355,8 +355,9 @@ try ztls.x509.validateChain(
 const matches = ztls.x509.matchDnsName(&cert, "www.example.com");
 ```
 
-An IP address matches only iPAddress entries of the SAN. The Common Name is used
-only if the certificate has no SAN extension.
+One trailing dot of the name is ignored. An IP address matches only iPAddress
+entries of the SAN. The Common Name is used only if the certificate has no SAN
+extension.
 
 ### Trust Store
 
@@ -371,8 +372,9 @@ fn myTrustCallback(spki_der: []const u8) bool {
 }
 ```
 
-The callback sees only the key. Trust only keys of roots without constraints,
-never a sub-CA's: its holder could sign itself again without them. Prefer
+The callback decides about a key only. It must trust only the keys of roots
+without name constraints or a path length: the holder of a trusted key can sign
+a new root with it, without the limits of the original. For everything else, use
 `Config.trusted_ca_der`, which compares whole certificates.
 
 ### Name Constraints
