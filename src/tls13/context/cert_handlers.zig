@@ -800,6 +800,69 @@ test "an anchor whose name has another string type ends the path" {
     try cross.check(&.{ @embedFile("renamed_leaf.der"), @embedFile("renamed_cross.der") }, &.{@embedFile("renamed_anchor.der")});
 }
 
+// RFC 5280 §6.1.1(d): a trust anchor is a name and a key. Fixtures:
+// tests/test_certs/gen_anchor_identity.sh.
+const identity = struct {
+    const root = @embedFile("anchor_root.der");
+    const sub = @embedFile("anchor_sub.der"); // may only issue for good.test
+    const rogue = @embedFile("anchor_rogue.der"); // the key of `sub`, another name
+    const leaf_good = @embedFile("anchor_leaf_good.der");
+    const leaf_evil = @embedFile("anchor_leaf_evil.der");
+    const leaf_rogue = @embedFile("anchor_leaf_rogue.der");
+    const solo = @embedFile("anchor_solo.der");
+    const solo_renewed = @embedFile("anchor_solo_renewed.der");
+    const now: i64 = 1812585600; // 2027-06-10
+
+    /// Validate as a client does for `host`, then as a server does for mTLS.
+    fn accept(host: []const u8, chain: []const []const u8, anchors: []const []const u8) !void {
+        const a = std.testing.allocator;
+        var buf: [4][]const u8 = undefined;
+        @memcpy(buf[0..chain.len], chain);
+        var server = try validateChainLeafAndIssuer(a, buf[0..chain.len], now, host, .secure, null, anchors);
+        server.deinit(a);
+        var client = try validateClientChainLeafAndIssuer(a, buf[0..chain.len], now, anchors);
+        client.deinit(a);
+    }
+
+    fn refuse(host: []const u8, chain: []const []const u8, anchors: []const []const u8) !void {
+        const a = std.testing.allocator;
+        var buf: [4][]const u8 = undefined;
+        @memcpy(buf[0..chain.len], chain);
+        const expected = HandshakeError.CertificateValidationFailed;
+        try std.testing.expectError(expected, validateChainLeafAndIssuer(a, buf[0..chain.len], now, host, .secure, null, anchors));
+        try std.testing.expectError(expected, validateClientChainLeafAndIssuer(a, buf[0..chain.len], now, anchors));
+    }
+};
+
+test "an anchor's key under another name is not the anchor" {
+    const both = [_][]const u8{ identity.root, identity.sub };
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue }, &both);
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue }, &.{identity.sub});
+    try identity.refuse("evil.test", &.{ identity.leaf_rogue, identity.rogue, identity.root }, &both);
+}
+
+test "a sub-CA configured with its root: the constraints of both apply" {
+    for ([_][]const []const u8{ &.{ identity.root, identity.sub }, &.{ identity.sub, identity.root } }) |anchors| {
+        try identity.accept("good.test", &.{identity.leaf_good}, anchors);
+        try identity.accept("good.test", &.{ identity.leaf_good, identity.sub }, anchors);
+        try identity.accept("good.test", &.{ identity.leaf_good, identity.sub, identity.root }, anchors);
+        try identity.refuse("evil.test", &.{identity.leaf_evil}, anchors);
+        try identity.refuse("evil.test", &.{ identity.leaf_evil, identity.sub }, anchors);
+    }
+    try identity.accept("good.test", &.{ identity.leaf_good, identity.sub }, &.{identity.root});
+}
+
+test "a sub-CA configured without its root ends no path" {
+    try identity.refuse("good.test", &.{identity.leaf_good}, &.{identity.sub});
+    try identity.refuse("good.test", &.{ identity.leaf_good, identity.sub, identity.root }, &.{identity.sub});
+}
+
+test "a self-signed peer must send the configured certificate itself" {
+    try identity.accept("solo.test", &.{identity.solo}, &.{ identity.root, identity.solo });
+    try identity.accept("solo.test", &.{identity.solo_renewed}, &.{ identity.solo, identity.solo_renewed });
+    try identity.refuse("solo.test", &.{identity.solo_renewed}, &.{identity.solo});
+}
+
 test "NEWGAP-10: certificateRequestContextLen reads the §4.4.2 length prefix" {
     // Empty context (server-auth Certificate).
     try testing.expectEqual(@as(usize, 0), try certificateRequestContextLen(&[_]u8{ 0x00, 0x00, 0x00, 0x00 }));
