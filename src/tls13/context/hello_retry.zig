@@ -87,8 +87,9 @@ pub const HrrMessage = struct {
 /// Parse the body of a HelloRetryRequest handshake message (RFC 8446 §4.1.4).
 ///
 /// Extracts the `key_share` extension's selected_group (RFC 8446 §4.2.8) and
-/// the optional `cookie` extension (RFC 8446 §4.2.2). All other extensions
-/// are ignored (parser is strict only on bounds).
+/// the optional `cookie` extension (RFC 8446 §4.2.2). Refuses what
+/// `parseHrrMessage` refuses, and a message without a key_share. Which
+/// extensions and which version an HRR may carry is checked by Context.
 ///
 /// Does NOT allocate — cookie is a borrow into `body`.
 pub fn parseHelloRetryRequest(body: []const u8) !HrrParsed {
