@@ -830,7 +830,33 @@ fn schemeEntry(alg: SigAlg) SchemeEntry {
     unreachable;
 }
 
-// --- Per-scheme verifiers (bodies lifted verbatim from pre-refactor switch) ---
+// --- Per-scheme verifiers ------------------------------------------------------
+
+/// What the SPKI parsers fail with.
+const PeerKeyError = error{
+    OutOfMemory,
+    Truncated,
+    IndefiniteLength,
+    LengthTooLarge,
+    UnexpectedTag,
+    IntegerOverflow,
+    InvalidBitString,
+    UnexpectedAlgorithm,
+    UnsupportedCurve,
+    InvalidEcPoint,
+    InvalidPublicKey,
+};
+
+/// The answer of a verifier that cannot use the peer's key. The peer chose both
+/// the key and the scheme, so a key that is malformed or of another type makes
+/// the signature invalid, as in the FIPS build. The parameter's error set is
+/// written out so that a new error of a parser does not compile unnoticed.
+fn withoutUsableKey(err: PeerKeyError) error{OutOfMemory}!bool {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => false,
+    };
+}
 
 fn verifyEd25519(
     pubkey_spki_der: []const u8,
@@ -841,8 +867,8 @@ fn verifyEd25519(
 ) anyerror!bool {
     _ = alloc;
     // Parse Ed25519 public key from SPKI
-    const pubkey_bytes = try parseEd25519Spki(pubkey_spki_der);
-    const pubkey = try Ed25519.PublicKey.fromBytes(pubkey_bytes);
+    const pubkey_bytes = parseEd25519Spki(pubkey_spki_der) catch |err| return withoutUsableKey(err);
+    const pubkey = Ed25519.PublicKey.fromBytes(pubkey_bytes) catch return false;
     // Build TLS 1.3 signed content
     var sc_buf: [512]u8 = undefined;
     const sc = try tls13_build_context_and_hash(.ed25519, context, transcript_hash, &sc_buf);
@@ -863,7 +889,7 @@ fn verifyRsaPssSha256(
     // Build TLS 1.3 signed content: 64 spaces || context || 0x00 || transcript_hash
     var sc_buf: [512]u8 = undefined;
     const sc = try tls13_build_context_and_hash(.rsa_pss_sha256, context, transcript_hash, &sc_buf);
-    return rsa_pss_verify_sha256(pubkey_spki_der, sc, sig, 32, alloc);
+    return rsa_pss_verify_sha256(pubkey_spki_der, sc, sig, 32, alloc) catch |err| withoutUsableKey(err);
 }
 
 fn verifyEcdsaP256Sha256(
@@ -874,7 +900,7 @@ fn verifyEcdsaP256Sha256(
     alloc: std.mem.Allocator,
 ) anyerror!bool {
     // Parse SPKI and use std.crypto ECDSA (P-256/SHA-256)
-    var spki = try parseEcdsaSpki(pubkey_spki_der, alloc);
+    var spki = parseEcdsaSpki(pubkey_spki_der, alloc) catch |err| return withoutUsableKey(err);
     defer spki.deinit();
     if (!spki.curve_p256) return false;
     const Ecdsa = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, Sha256); // fips-exempt: consumer-owned escape hatch — non-fips ECDSA P-256 (fips path uses cb.Sig)
@@ -894,7 +920,7 @@ fn verifyEcdsaP384Sha384(
     alloc: std.mem.Allocator,
 ) anyerror!bool {
     // Parse SPKI and use std.crypto ECDSA (P-384/SHA-384)
-    var spki = try parseEcdsaSpki(pubkey_spki_der, alloc);
+    var spki = parseEcdsaSpki(pubkey_spki_der, alloc) catch |err| return withoutUsableKey(err);
     defer spki.deinit();
     if (spki.curve_p256) return false; // expect P-384
     const Ecdsa384 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, Sha384); // fips-exempt: consumer-owned escape hatch — non-fips ECDSA P-384 (fips path uses cb.Sig)
