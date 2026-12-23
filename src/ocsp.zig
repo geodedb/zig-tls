@@ -72,10 +72,10 @@ pub const OcspError = error{
 pub const HashAlg = enum { sha1, sha256, sha384, sha512 };
 
 /// Issuer certificate information for OCSP validation.
-/// Contains both the parsed certificate and its DER encoding.
 pub const IssuerInfo = struct {
     cert: *const x509.Certificate,
-    der: []const u8,
+    /// Not used by the validation; may be left empty.
+    der: []const u8 = &.{},
 };
 
 pub fn hashAlgFromOid(oid: []const u8) OcspError!HashAlg {

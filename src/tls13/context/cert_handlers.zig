@@ -453,9 +453,7 @@ fn validateWithAnchors(
 ///   - `ocsp_bytes == null` + `require_ocsp == false` → ok (no-op)
 ///   - Validation failure (for non-null bytes)        → OcspValidationFailed
 ///
-/// RFC 6960 + RFC 8446 §4.4.2.1: OCSP stapling validation. When a chain of
-/// length >= 2 is provided, the issuer cert is parsed and passed to the
-/// validator so the OCSP response's issuer key hash can be verified.
+/// RFC 6960 + RFC 8446 §4.4.2.1: OCSP stapling validation.
 pub fn validateOcspStaple(
     alloc: std.mem.Allocator,
     ocsp_bytes: ?[]const u8,
@@ -463,9 +461,9 @@ pub fn validateOcspStaple(
     chain: [][]const u8,
     now_unix: i64,
     require_ocsp: bool,
-    /// PERF-262: pre-parsed issuer (`chain[1]`) from the chain-validation pass.
-    /// When non-null and the chain has >= 2 certs, it is reused instead of
-    /// re-parsing `chain[1]` here.
+    /// The leaf's issuer as chosen by chain validation. It need not be
+    /// `chain[1]`: a server may send only its leaf, and the path then
+    /// continues with a configured anchor.
     issuer_parsed: ?*x509.Certificate,
 ) !void {
     if (ocsp_bytes == null) {
@@ -473,20 +471,8 @@ pub fn validateOcspStaple(
         return;
     }
 
-    // PERF-262: reuse the issuer parsed during chain validation when available;
-    // only fall back to a fresh parse if the caller did not supply it.
-    var owned_issuer: x509.Certificate = undefined;
-    var owns_issuer = false;
-    defer if (owns_issuer) owned_issuer.deinit(alloc);
-
-    const issuer_info: ?ocsp.IssuerInfo = if (chain.len >= 2) blk: {
-        const issuer_ptr: *x509.Certificate = if (issuer_parsed) |iss| iss else inner: {
-            owned_issuer = try x509.parseCert(alloc, chain[1]);
-            owns_issuer = true;
-            break :inner &owned_issuer;
-        };
-        break :blk ocsp.IssuerInfo{ .cert = issuer_ptr, .der = chain[1] };
-    } else null;
+    // Without an issuer the validator fails with MissingIssuer.
+    const issuer_info: ?ocsp.IssuerInfo = if (issuer_parsed) |iss| .{ .cert = iss } else null;
 
     ocsp.validateStapledResponse(
         alloc,
