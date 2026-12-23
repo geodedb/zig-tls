@@ -154,11 +154,13 @@ pub fn ensureResponseTypeBasic(oid: []const u8) OcspError!void {
     }
 }
 
+/// The first certificate in the content of a `SEQUENCE OF Certificate`, as
+/// complete DER (header included), ready for `x509.parseCert`.
 pub fn extractCertFromSequence(seq: []const u8) OcspError!?[]const u8 {
     var dec = asn1.Decoder.init(seq);
     const cert_tlv = dec.readTLV() catch return OcspError.MalformedResponse;
     if (asn1.tagClass(cert_tlv.tag) != .universal or asn1.tagNumber(cert_tlv.tag) != 16) return OcspError.MalformedResponse;
-    return cert_tlv.val[0..cert_tlv.val.len]; // value already sequence content
+    return seq[0..dec.off];
 }
 
 /// SEC-026: Defense-in-depth constant-time comparison for OCSP data matching.
