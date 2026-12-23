@@ -66,6 +66,8 @@ pub const PskInput = struct {
     external_psk: ?[]const u8,
     /// Identity associated with `external_psk`.
     external_psk_identity: ?[]const u8,
+    /// Hash `external_psk` is tied to.
+    external_psk_hash: Hash = .sha256,
     /// Type-erased ticket lookup callback (used for resumption PSKs).
     /// Caller wraps production `on_ticket_lookup` to cast `ctx` back to
     /// `*Context`. Pass null to disable resumption PSK lookup.
@@ -133,8 +135,8 @@ fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, trunc
 /// Returns null when:
 ///   - `offered_identities` is empty (no PSK offered)
 ///   - both `external_psk` is unset AND `ticket_lookup` is null (nothing to match)
-///   - no offered identity matches either the external PSK or a resumption
-///     ticket of the hash `hash_kind`
+///   - no offered identity matches an external PSK or a resumption ticket of
+///     the hash `hash_kind`
 ///
 /// Returns an error when:
 ///   - `psk_key_exchange_modes` is null → MissingPskKeyExchangeModes
@@ -196,6 +198,8 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             input.external_psk_identity != null and
             ident.identity.len == input.external_psk_identity.?.len and
             timing_safe.compare(u8, ident.identity, input.external_psk_identity.?, .big) == .eq;
+        // RFC 8446 §4.2.11: this PSK is not for the chosen suite.
+        if (is_external_psk and input.external_psk_hash != input.hash_kind) continue;
         const psk_bytes_opt: ?[]const u8 = if (is_external_psk)
             input.external_psk
         else if (input.ticket_lookup) |cb|
