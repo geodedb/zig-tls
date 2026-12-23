@@ -171,13 +171,16 @@ pub const Config = struct {
     /// emission (no 0x0039 extension is sent) and a peer that omits it is accepted.
     transport_mode: TransportMode = .quic,
 
-    /// Enable receipt and processing of 0-RTT early data (RFC 8446 §4.2.10).
-    /// When true, server accepts early_data extension and processes 0-RTT packets.
+    /// Enable 0-RTT early data (RFC 8446 §4.2.10). A server accepts it, a client
+    /// offers it with its ticket.
     ///
-    /// **Role:** Server only (client 0-RTT is controlled by resumption_psk presence).
+    /// **Role:** Both.
     ///
-    /// **Requires:**
-    /// - PSK resumption with compatible cipher suite (resumption_psk on client)
+    /// **Requires (client):** `resumption_psk` and `resumption_ticket`. Set
+    /// `resumption_cipher_suite` too: `Context.earlyDataCipherSuite` is the suite
+    /// to encrypt with.
+    ///
+    /// **Requires (server):**
     /// - `persistent_anti_replay_store` and `Callbacks.on_ticket_info`;
     ///   without either, 0-RTT is refused in favour of 1-RTT
     /// - Application-level replay safety
@@ -577,16 +580,18 @@ pub const Config = struct {
     /// When set, the client will offer this PSK in the ClientHello using the "ext binder" label.
     /// External PSKs are provisioned out-of-band (not via NewSessionTicket).
     ///
-    /// **Role:** Client only.
+    /// **Role:** Both.
     ///
-    /// **Requires:** `external_psk_identity` must also be set.
+    /// **Requires:** `external_psk_identity` must also be set, and
+    /// `external_psk_hash` unless the PSK is for SHA-256.
     ///
-    /// **Valid values:** Arbitrary byte slice (typically 32 bytes for SHA-256 based suites).
+    /// **Valid values:** Arbitrary byte slice. The length says nothing about the hash.
     /// RFC 8446 §7.1: External PSKs use "ext binder" label for binder key derivation,
     /// while resumption PSKs use "res binder". This distinction is critical for security.
     ///
     /// **Interactions:** If both `external_psk` and `resumption_psk` are set,
-    /// `resumption_psk` takes priority (resumption is preferred over external PSK).
+    /// `resumption_psk` takes priority (resumption is preferred over external PSK),
+    /// unless no configured cipher suite has the hash of the ticket.
     ///
     /// **Default:** null (no external PSK configured).
     external_psk: ?[]const u8 = null,
@@ -595,7 +600,7 @@ pub const Config = struct {
     /// This is the opaque identity sent in the PskIdentity structure in
     /// the ClientHello pre_shared_key extension.
     ///
-    /// **Role:** Client only.
+    /// **Role:** Both.
     ///
     /// **Requires:** `external_psk` must also be set.
     /// For external PSKs, the identity format is application-defined (not a ticket).
@@ -625,8 +630,8 @@ pub const Config = struct {
     ///
     /// **Valid values:** The PSK derived from NewSessionTicket's nonce and resumption_master_secret:
     /// 32 bytes if the ticket came from a connection with a SHA-256 suite, 48 bytes for SHA-384.
-    /// The length tells which hash the PSK belongs to; `supported_cipher_suites` has to contain a
-    /// suite with that hash.
+    /// The length tells which hash the PSK belongs to, unless `resumption_cipher_suite` is set.
+    /// Without a suite of that hash in `supported_cipher_suites` it is not offered.
     ///
     /// **Interactions:** Takes priority over `external_psk` if both are set.
     ///

@@ -380,6 +380,9 @@ test "SONNY-4794 hybrid PSK and certificate handshakes agree for SHA256 SHA384 a
                     client_cfg.external_psk_identity = "hybrid-psk";
                     server_cfg.external_psk = &psk;
                     server_cfg.external_psk_identity = "hybrid-psk";
+                    const psk_hash: tls.Hash = if (suite == .TLS_AES_256_GCM_SHA384) .sha384 else .sha256;
+                    client_cfg.external_psk_hash = psk_hash;
+                    server_cfg.external_psk_hash = psk_hash;
                     server_cfg.server_cert_der = null;
                     server_cfg.server_key_der = null;
                 }

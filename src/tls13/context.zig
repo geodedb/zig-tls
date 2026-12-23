@@ -1236,8 +1236,17 @@ pub const Context = struct {
     /// Null if there is no early data, or on a client that did not set
     /// `Config.resumption_cipher_suite` and has several suites the PSK fits.
     pub fn earlyDataCipherSuite(self: *const Context) ?tls13_full.CipherSuite {
-        _ = self;
-        return null;
+        if (self.config.role == .Server) return if (self.early_data == .accepted) self.negotiated_cipher_suite else null;
+        if (self.early_data == .not_offered) return null;
+        if (self.config.resumption_cipher_suite) |suite| return suite;
+        const hash = self.resumptionHash(self.config.resumption_psk orelse return null);
+        var only: ?tls13_full.CipherSuite = null;
+        for (self.config.supported_cipher_suites) |suite| {
+            if (cipherSuiteHash(suite) != hash) continue;
+            if (only != null) return null;
+            only = suite;
+        }
+        return only;
     }
 
     /// Account for `len` bytes of early data the record layer has decrypted
@@ -2233,6 +2242,7 @@ pub const Context = struct {
             .hash_kind = self.hash_kind,
             .external_psk = self.config.external_psk,
             .external_psk_identity = self.config.external_psk_identity,
+            .external_psk_hash = self.config.external_psk_hash,
             .ticket_lookup = if (has_lookup_cb) Shim.lookup else null,
             .ticket_lookup_ctx = @ptrCast(self),
             .ticket_info = Shim.info,
@@ -2864,7 +2874,12 @@ pub const Context = struct {
             return types.ConfigError.MismatchedCertificateAndKey;
         }
         errdefer self.abortHandshake();
-        self.hash_kind = self.offeredPskHash();
+        const suites = self.config.supported_cipher_suites;
+        if (try self.offeredPsk()) |psk| {
+            self.hash_kind = psk.hash;
+        } else if (suites.len != 0) {
+            self.hash_kind = cipherSuiteHash(suites[0]);
+        }
         var client_share: [client_share_len]u8 = undefined;
         try self.generateClientKeyShare(&client_share);
 
@@ -2876,17 +2891,48 @@ pub const Context = struct {
         try self.emitClientHello(rnd, &client_share, null, false);
     }
 
-    /// The hash the PSK this client is configured with belongs to (RFC 8446
-    /// §4.2.11). A PSK from a ticket is as long as its hash (§4.6.1); one with
-    /// another length and an external PSK go with the first suite.
-    fn offeredPskHash(self: *const Context) Hash {
-        const suites = self.config.supported_cipher_suites;
-        if (self.config.resumption_psk) |psk| {
-            for (suites) |suite| {
-                if (ks.digestLength(cipherSuiteHash(suite)) == psk.len) return cipherSuiteHash(suite);
-            }
+    const OfferedPsk = struct { key: []const u8, identity: []const u8, hash: Hash, external: bool };
+
+    /// The PSK this client offers in its first ClientHello, if any: the one of
+    /// the ticket, else the external one. Neither without a cipher suite of its
+    /// hash (RFC 8446 §4.2.11).
+    fn offeredPsk(self: *const Context) !?OfferedPsk {
+        const config = &self.config;
+        if (config.resumption_psk) |key| {
+            const identity = config.resumption_ticket orelse return HandshakeError.MissingResumptionTicket;
+            const hash = self.resumptionHash(key);
+            if (self.hasSuiteOf(hash)) return .{ .key = key, .identity = identity, .hash = hash, .external = false };
         }
-        return if (suites.len != 0) cipherSuiteHash(suites[0]) else self.hash_kind;
+        const key = config.external_psk orelse return null;
+        const identity = config.external_psk_identity orelse return null;
+        if (!self.hasSuiteOf(config.external_psk_hash)) return null;
+        return .{ .key = key, .identity = identity, .hash = config.external_psk_hash, .external = true };
+    }
+
+    /// The hash of the ticket's connection. A PSK from a ticket is as long as
+    /// its hash (RFC 8446 §4.6.1); any other length goes with the first suite.
+    fn resumptionHash(self: *const Context, key: []const u8) Hash {
+        if (self.config.resumption_cipher_suite) |suite| return cipherSuiteHash(suite);
+        for ([_]Hash{ .sha256, .sha384 }) |hash| {
+            if (ks.digestLength(hash) == key.len) return hash;
+        }
+        const suites = self.config.supported_cipher_suites;
+        return if (suites.len != 0) cipherSuiteHash(suites[0]) else .sha256;
+    }
+
+    fn hasSuiteOf(self: *const Context, hash: Hash) bool {
+        for (self.config.supported_cipher_suites) |suite| {
+            if (cipherSuiteHash(suite) == hash) return true;
+        }
+        return false;
+    }
+
+    /// RFC 8446 §4.2.10: early data takes the suite of the ticket, so the client
+    /// has to offer that suite.
+    fn mayOfferEarlyData(self: *const Context) bool {
+        if (!self.config.enable_early_data) return false;
+        const suite = self.config.resumption_cipher_suite orelse return true;
+        return std.mem.indexOfScalar(tls13_full.CipherSuite, self.config.supported_cipher_suites, suite) != null;
     }
 
     /// Whether the client asks for a staple. `trusted_ct_logs` also reads the
@@ -2901,31 +2947,18 @@ pub const Context = struct {
     }
 
     fn emitClientHello(self: *Context, rnd: [32]u8, client_share: []const u8, cookie: ?[]const u8, retry: bool) !void {
-        // Determine PSK parameters
-        const has_resumption_psk = self.config.resumption_psk != null;
-        const has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
         // RFC 8446 §4.1.4: after a retry, offer no PSK whose hash is not that of
         // the suite the server chose (`hash_kind`).
-        const has_any_psk = (has_resumption_psk or has_external_psk) and
-            (!retry or self.offeredPskHash() == self.hash_kind);
-        self.psk_offered = has_any_psk;
-        const using_external_psk = has_external_psk and !has_resumption_psk;
+        const offered: ?OfferedPsk = if (try self.offeredPsk()) |psk| (if (psk.hash == self.hash_kind) psk else null) else null;
+        self.psk_offered = offered != null;
+        const using_external_psk = if (offered) |psk| psk.external else false;
         // RFC 8446 §4.2.10: a client MUST NOT offer 0-RTT again after a retry.
-        const offers_early_data = !retry and has_resumption_psk and self.config.enable_early_data;
+        const offers_early_data = !retry and offered != null and !using_external_psk and self.mayOfferEarlyData();
         if (offers_early_data) {
             self.early_data = .offered;
         } else if (self.early_data == .offered) {
             self.early_data = .rejected;
         }
-
-        // SAFETY: .? on external_psk_identity is guarded by has_external_psk which
-        // checks external_psk_identity != null; using_external_psk implies has_external_psk.
-        const psk_identity: ?[]const u8 = if (has_any_psk) blk: {
-            break :blk if (using_external_psk)
-                self.config.external_psk_identity.?
-            else
-                (self.config.resumption_ticket orelse return HandshakeError.MissingResumptionTicket);
-        } else null;
 
         // QUAL-096: Use shared ClientHello builder.
         // PERF-208: Request a framed ClientHello so the 4-byte handshake
@@ -2949,11 +2982,11 @@ pub const Context = struct {
             .request_scts = self.requestsScts(),
             .cookie = cookie,
             .include_early_data = offers_early_data,
-            .include_psk = has_any_psk,
-            .psk_identity = psk_identity,
+            .include_psk = offered != null,
+            .psk_identity = if (offered) |psk| psk.identity else null,
             // RFC 8446 §4.2.11.1: age in milliseconds plus ticket_age_add, mod 2^32.
             .psk_ticket_age = if (using_external_psk) 0 else self.config.resumption_ticket_age_ms +% self.config.resumption_ticket_age_add,
-            .psk_binder_len = if (has_any_psk) @intCast(ks.digestLength(self.hash_kind)) else 0,
+            .psk_binder_len = if (offered != null) @intCast(ks.digestLength(self.hash_kind)) else 0,
             .prepend_handshake_header = true,
         });
 
@@ -2981,10 +3014,9 @@ pub const Context = struct {
             const binder_len = ch_result.binder_len;
             if (binder_len == 0) return HandshakeError.CryptoError;
 
-            // SAFETY: using_external_psk implies external_psk != null (checked via has_external_psk);
-            // otherwise has_any_psk implies resumption_psk != null (has_resumption_psk).
-            const psk = if (using_external_psk) self.config.external_psk.? else self.config.resumption_psk.?;
-            var early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
+            // Only a ClientHello with a PSK has a binder.
+            const psk = offered orelse return HandshakeError.InternalError;
+            var early_secret = key_derivation_mod.deriveEarlySecret(self.hash_kind, psk.key);
             defer secureZero(u8, &early_secret.bytes);
             var binder_key = key_derivation_mod.deriveBinderKey(self.hash_kind, &early_secret, using_external_psk);
             defer secureZero(u8, &binder_key.bytes);
@@ -3169,28 +3201,16 @@ pub const Context = struct {
 
         // RFC 8446 §4.2.11: Validate pre_shared_key extension from server
         var early_secret = if (server_selected_psk_index) |psk_idx| blk: {
-            // Server selected a PSK -- validate and use it
-            // Check for external PSK first, then resumption PSK
-            const client_has_external_psk = self.config.external_psk != null and self.config.external_psk_identity != null;
-            const client_has_resumption_psk = self.config.resumption_psk != null;
-            // SAFETY: .? unwraps are guarded by the != null checks directly above.
-            const psk = if (client_has_resumption_psk)
-                self.config.resumption_psk.?
-            else if (client_has_external_psk)
-                self.config.external_psk.?
-            else {
-                // Server sent pre_shared_key but client didn't offer PSK
-                return HandshakeError.UnexpectedPskExtension;
-            };
-            // Dropped after a HelloRetryRequest for the other hash.
+            // Never offered, or dropped after a HelloRetryRequest.
             if (!self.psk_offered) return HandshakeError.UnexpectedPskExtension;
+            const psk = try self.offeredPsk() orelse return HandshakeError.InternalError;
             // We only offer one PSK identity, so index must be 0
             if (psk_idx != 0) {
                 return HandshakeError.PskIndexOutOfRange;
             }
             // RFC 8446 §4.2.11: the suite must have the hash of the PSK.
-            if (self.offeredPskHash() != self.hash_kind) return HandshakeError.IllegalCipherSuiteSelected;
-            break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, psk);
+            if (psk.hash != self.hash_kind) return HandshakeError.IllegalCipherSuiteSelected;
+            break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, psk.key);
         } else blk: {
             // No PSK selected by server -- use zero early secret
             break :blk key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
@@ -3901,6 +3921,11 @@ pub const Context = struct {
         if (parsed.early_data) {
             if (self.early_data != .offered) return HandshakeError.UnsolicitedExtension;
             if (self.peer_authentication != .psk) return HandshakeError.ForbiddenExtension;
+            // It is encrypted for the ticket's suite: with another one the
+            // server had to refuse it.
+            if (self.config.resumption_cipher_suite) |suite| {
+                if (suite != self.negotiated_cipher_suite) return HandshakeError.ForbiddenExtension;
+            }
             self.early_data = .accepted;
         } else if (self.early_data == .offered) {
             self.early_data = .rejected;
