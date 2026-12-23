@@ -656,3 +656,22 @@ test "requireNotRevoked: a revoking CRL is not skipped for its name encoding" {
         hs_now,
     ));
 }
+
+test "requireNotRevoked: another issuer's CRL is skipped before its entries are read" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, test_certs.crl_hs_leaf);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, test_certs.crl_hs_ca);
+    defer ca.deinit(a);
+    // An entry whose serial is a BOOLEAN. It matters only from the leaf's CA.
+    var foreign = test_certs.crl_with_revoked.*;
+    foreign[std.mem.indexOf(u8, &foreign, &.{ 0x02, 0x02, 0x10, 0x00 }).?] = 0x01;
+    var own = test_certs.crl_hs_revoked.*;
+    own[std.mem.indexOf(u8, &own, &.{ 0x02, 0x02, 0x10, 0x00 }).?] = 0x01;
+
+    // No list is built, neither for the skipped CRL nor for the leaf's own.
+    const none = testing.failing_allocator;
+    try requireNotRevoked(none, &leaf, &ca, &.{ &foreign, test_certs.crl_hs_good }, hs_now);
+    try testing.expectError(error.CrlMalformed, requireNotRevoked(none, &leaf, &ca, &.{&own}, hs_now));
+    try testing.expectError(error.CertificateRevoked, requireNotRevoked(none, &leaf, &ca, &.{test_certs.crl_hs_revoked}, hs_now));
+}
