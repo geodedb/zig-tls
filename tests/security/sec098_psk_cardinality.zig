@@ -106,6 +106,32 @@ test "SEC-098: a list is checked to its end, however long it is" {
     }
 }
 
+test "SEC-172: nothing may follow the binders" {
+    const alloc = std.testing.allocator;
+    // Up to and past the number of entries that are kept.
+    for ([_]usize{ 1, 16, 17 }) |offered| for ([_]usize{ 0, 1, 33 }) |extra| {
+        var psk = std.ArrayList(u8).empty;
+        defer psk.deinit(alloc);
+        const honest = try pskExtension(alloc, offered, offered);
+        defer alloc.free(honest);
+        try psk.appendSlice(alloc, honest);
+        try psk.appendNTimes(alloc, 0, extra);
+        // The length of the extension covers the extra bytes.
+        std.mem.writeInt(u16, psk.items[2..4], @intCast(psk.items.len - 4), .big);
+        const body = try buildClientHelloWithExtensions(alloc, psk.items);
+        defer alloc.free(body);
+        const ch = tls13_full.parseClientHello(alloc, body) catch |err| {
+            try std.testing.expect(extra != 0);
+            try std.testing.expectEqual(error.TooShort, err); // alert decode_error
+            continue;
+        };
+        alloc.free(ch.cipher_suites);
+        alloc.free(ch.pre_shared_key.?.identities);
+        alloc.free(ch.pre_shared_key.?.binders);
+        try std.testing.expectEqual(0, extra);
+    };
+}
+
 test "PERF-265: the parser keeps 16 identities and the length of all binders" {
     const alloc = std.testing.allocator;
     var used: [2]usize = undefined;

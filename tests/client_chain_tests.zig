@@ -305,11 +305,20 @@ test "intermediates: a peer with a trust store callback needs the root as well" 
             .global_anchor = pki.root,
         };
         try testing.expectEqual(accepted, try handshake(testing.allocator, by_server));
+        // The last certificate must verify with its own key, so trusting the key
+        // of an intermediate does not replace the root.
+        var by_intermediate = by_client;
+        by_intermediate.server_intermediates = &pki.intermediates;
+        by_intermediate.global_anchor = pki.intermediates[1];
+        try testing.expect(!try handshake(testing.allocator, by_intermediate));
         // With a list of anchors, both are fine.
         var by_list = by_client;
         by_list.client_server_anchors = &.{pki.root};
         try testing.expect(try handshake(testing.allocator, by_list));
     }
+    // Here every key is trusted.
+    const without_root: []const []const u8 = &.{ pki.leaf, pki.intermediates[0], pki.intermediates[1] };
+    try testing.expectError(error.BadSignature, builder.validate(without_root, "ed25519.example.com"));
 }
 
 test "out of memory while checking a chain is reported as such" {
