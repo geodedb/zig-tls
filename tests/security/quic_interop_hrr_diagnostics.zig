@@ -46,9 +46,11 @@ const quic_logger = @import("quic_logger");
 /// concurrent access is not a concern.
 var captured_buf: [16 * 1024]u8 = undefined;
 var captured_len: usize = 0;
+/// Lines logged as errors.
+var captured_errors: usize = 0;
 
 fn captureSink(level: quic_logger.Level, message: []const u8) void {
-    _ = level;
+    if (level == .err) captured_errors += 1;
     if (captured_len + message.len + 1 > captured_buf.len) return;
     @memcpy(captured_buf[captured_len .. captured_len + message.len], message);
     captured_buf[captured_len + message.len] = '\n';
@@ -57,6 +59,7 @@ fn captureSink(level: quic_logger.Level, message: []const u8) void {
 
 fn beginCapture() void {
     captured_len = 0;
+    captured_errors = 0;
     quic_logger.setTestSink(captureSink);
 }
 
@@ -279,6 +282,21 @@ test "[TLS-HRR] CH1 parse-state dump fires after setClientHello succeeds" {
     try testing.expect(captureContains("[TLS-HRR] ClientHello"));
     try testing.expect(captureContains("raw_group_code=0x0017"));
     try testing.expect(captureContains("level=Initial"));
+}
+
+test "[TLS-HRR] a well-formed ClientHello is not logged as an error" {
+    // Anyone can send one, so it must not fill an operator's error log.
+    beginCapture();
+    defer endCapture();
+    var server_ctx = try makeServerCtx();
+    defer server_ctx.deinit();
+    const key = [_]u8{0x09} ++ [_]u8{0} ** 31;
+    const ch1 = try buildFramedClientHello(testing.allocator, .{ .group_code = 0x001d, .key_bytes = &key });
+    defer testing.allocator.free(ch1);
+    if (active_group != .x25519) return error.SkipZigTest;
+    try server_ctx.processCrypto(.Initial, ch1);
+    try testing.expect(captureContains("[TLS-HRR] ClientHello#1 parsed"));
+    try testing.expectEqual(@as(usize, 0), captured_errors);
 }
 
 test "[TLS-HRR] CH1 parse-state dump records PQ-hybrid raw codepoint (quic-go path)" {
