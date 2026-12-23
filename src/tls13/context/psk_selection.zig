@@ -101,10 +101,10 @@ pub const PskOutput = struct {
 /// Ported verbatim from src/tls13/context.zig (pre-QUAL-317): the original
 /// was already pure (no `self` references), so no renames were required.
 pub fn computeBinderTranscriptHash(hash: Hash, header: *const [4]u8, truncated_body: []const u8) Secret {
-    return computeBinderTranscriptHashWithPrefix(hash, header, truncated_body, null);
+    return computeBinderTranscriptHashWithPrefix(hash, header, truncated_body, null) catch @panic("TLS crypto backend failed");
 }
 
-fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, truncated_body: []const u8, prefix: ?HrrPrefix) Secret {
+fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, truncated_body: []const u8, prefix: ?HrrPrefix) !Secret {
     // Incremental Transcript-Hash(header || truncated_body) routed through the
     // seam's streaming Hash API (byte-identical to the prior std init/update/
     // final under -Dfips=false; validated provider under -Dfips=true).
@@ -112,18 +112,18 @@ fn computeBinderTranscriptHashWithPrefix(hash: Hash, header: *const [4]u8, trunc
         .sha256 => .sha256,
         .sha384 => .sha384,
     };
-    var hasher = backend.HashStream.init(alg) catch unreachable;
+    var hasher = try backend.HashStream.init(alg);
     defer hasher.deinit();
     if (prefix) |hrr| {
         const message_hash_header = [_]u8{ 0xfe, 0, 0, @intCast(hrr.ch1_hash.len) };
-        hasher.update(&message_hash_header) catch unreachable;
-        hasher.update(hrr.ch1_hash.slice()) catch unreachable;
-        hasher.update(hrr.hrr_framed) catch unreachable;
+        try hasher.update(&message_hash_header);
+        try hasher.update(hrr.ch1_hash.slice());
+        try hasher.update(hrr.hrr_framed);
     }
-    hasher.update(header) catch unreachable;
-    hasher.update(truncated_body) catch unreachable;
+    try hasher.update(header);
+    try hasher.update(truncated_body);
     var digest: [ks.max_digest_length]u8 = undefined;
-    const n = hasher.final(digest[0..]) catch unreachable;
+    const n = try hasher.final(digest[0..]);
     return ks.Secret.fromSlice(hash, digest[0..n]);
 }
 
@@ -253,7 +253,8 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             header[2] = @intCast((input.ch_raw.len >> 8) & 0xFF);
             header[3] = @intCast(input.ch_raw.len & 0xFF);
 
-            const transcript_hash = computeBinderTranscriptHashWithPrefix(input.hash_kind, &header, truncated_ch, input.hrr_prefix);
+            const transcript_hash = computeBinderTranscriptHashWithPrefix(input.hash_kind, &header, truncated_ch, input.hrr_prefix) catch
+                return HandshakeError.CryptoError;
 
             // 4. Compute expected binder (RFC 8446 §4.2.11.2)
             // finished_key = HKDF-Expand-Label(binder_key, "finished", "", Hash.length)
@@ -341,7 +342,7 @@ fn computeExpectedBinder(
     const digest_len = ks.digestLength(hash);
     var finished_key_buf: [ks.max_digest_length]u8 = undefined;
     const finished_key = finished_key_buf[0..digest_len];
-    ks.expandLabelHash(hash, &binder_key, "finished", &[_]u8{}, finished_key) catch unreachable;
+    ks.expandLabelHash(hash, &binder_key, "finished", &[_]u8{}, finished_key) catch @panic("TLS crypto backend failed");
 
     // Transcript = header || truncated_ch where truncated_ch = ch_raw[0 .. len - binders_len - 2]
     const truncated_len = ch_raw.len - (binders_len + 2);
