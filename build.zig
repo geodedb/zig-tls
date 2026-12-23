@@ -469,7 +469,19 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "varint", .module = varint_mod },
             },
         },
-        .{ .name = "tls13_full", .source = "src/tls13_full.zig", .imports = &.{} },
+        .{
+            // Rooted here, not at src/tls13_full.zig: that file only
+            // re-exports the message modules and does not collect their tests.
+            .name = "tls13_messages",
+            .source = "src/tls13/messages/server_hello.zig",
+            .imports = &.{
+                .{ .name = "crypto_backend", .module = crypto_backend_mod },
+            },
+        },
+        // Also collects src/policy.zig. No binary that reaches std_shim as the
+        // named module runs its tests.
+        .{ .name = "std_shim", .source = "src/std_shim.zig", .imports = &.{} },
+        .{ .name = "test_utils", .source = "tests/test_utils.zig", .imports = &.{} },
         .{
             .name = "sig",
             .source = "src/sig.zig",
@@ -2125,6 +2137,18 @@ pub fn build(b: *std.Build) void {
     }
     const run_observability_enabled_tests = b.addRunArtifact(observability_enabled_tests);
     test_step.dependOn(&run_observability_enabled_tests.step);
+
+    // Compile-only: the examples need neither the network nor OpenSSL, but
+    // running them would only print.
+    const examples_test = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/compile_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ztls", .module = zig_tls_mod }},
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(examples_test).step);
 
     // ========================================================================
     // Test reachability
