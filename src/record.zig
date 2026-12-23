@@ -60,6 +60,7 @@ pub const LegacyVersion = record_mod.LegacyVersion;
 pub const default_legacy_version = record_mod.default_legacy_version;
 pub const ContentType = record_mod.ContentType;
 pub const max_plaintext_fragment = record_mod.max_plaintext_fragment;
+pub const max_ciphertext_fragment = record_mod.max_ciphertext_fragment;
 pub const max_inner_padding = record_mod.max_inner_padding;
 pub const RecordError = record_mod.RecordError;
 pub const PlaintextView = record_mod.PlaintextView;
