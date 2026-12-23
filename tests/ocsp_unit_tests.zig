@@ -474,6 +474,10 @@ test "validateStapledResponse - no nextUpdate: stale after a day" {
 
 /// Validate one of the gen_ocsp_delegated.sh responses, which all say "good".
 fn validateDelegated(comptime name: []const u8) !void {
+    return validateDelegatedDer(@embedFile("test_certs/ocsp_dg_" ++ name ++ ".der"));
+}
+
+fn validateDelegatedDer(response: []const u8) !void {
     const a = testing.allocator;
     const leaf_der = @embedFile("test_certs/ocsp_dg_leaf.der");
     const ca_der = @embedFile("test_certs/ocsp_dg_ca.der");
@@ -484,7 +488,7 @@ fn validateDelegated(comptime name: []const u8) !void {
     const now: i64 = 1812585600; // 2027-06-10
     return ocsp.validateStapledResponse(
         a,
-        @embedFile("test_certs/ocsp_dg_" ++ name ++ ".der"),
+        response,
         &leaf,
         leaf_der,
         .{ .cert = &ca, .der = ca_der },
@@ -507,6 +511,24 @@ test "validateStapledResponse - responder from a CA that only shares the issuer'
 
 test "validateStapledResponse - expired responder is refused" {
     try testing.expectError(error.ResponderCertInvalid, validateDelegated("expired"));
+}
+
+test "validateStapledResponse - issuer that includes its own certificate signs directly" {
+    try validateDelegated("direct_cert");
+}
+
+test "validateStapledResponse - included certificate that only shares the issuer's name is refused" {
+    try testing.expectError(error.ResponderMissingEku, validateDelegated("imposter_cert"));
+}
+
+test "validateStapledResponse - including the issuer's certificate does not replace its signature" {
+    const issuer_signed = @embedFile("test_certs/ocsp_dg_direct_cert.der");
+    const ca_der = @embedFile("test_certs/ocsp_dg_ca.der");
+    // The certs [0] field follows the signature: [0]{ SEQUENCE { cert } }.
+    const cert_at = std.mem.indexOf(u8, issuer_signed, ca_der).?;
+    var tampered = issuer_signed.*;
+    tampered[cert_at - 9] ^= 1; // before the two 4-byte headers: last signature byte
+    try testing.expectError(error.SignatureInvalid, validateDelegatedDer(&tampered));
 }
 
 test "extractCertFromSequence - returns the complete certificate, header included" {
