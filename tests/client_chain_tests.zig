@@ -30,6 +30,9 @@ const other_ca = @embedFile("test_certs/client_chain_other_ca.der");
 const client_leaf = @embedFile("test_certs/client_chain_leaf.der");
 const client_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
 
+/// The key exchange that the build supports.
+const group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
+
 /// Process-global trust store holding only the server's self-signed
 /// certificate: used by the client unless it configures trusted_ca_der.
 const Global = struct {
@@ -88,7 +91,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .allocator = alloc,
         .role = .Server,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{.x25519},
+        .supported_groups = &.{group},
         .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
         .server_cert_der = server_cert,
         .server_key_der = server_key,
@@ -101,7 +104,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
         .allocator = alloc,
         .role = .Client,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
-        .supported_groups = &.{.x25519},
+        .supported_groups = &.{group},
         .supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 },
         .server_name = "ed25519.example.com",
         .client_cert_der = if (setup.mtls) setup.client_cert else null,
@@ -191,13 +194,11 @@ test "client chain: an anchor whose name has another encoding" {
 
 // Only null means the global store, which trusts the server's certificate.
 test "server chain: an empty trusted_ca_der trusts nothing" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     try testing.expect(try handshake(testing.allocator, .{ .mtls = false }));
     try testing.expect(!try handshake(testing.allocator, .{ .mtls = false, .client_server_anchors = &.{} }));
 }
 
 test "client chain: an empty trusted_ca_der trusts nothing" {
-    if (comptime tls13.fips_enabled) return error.SkipZigTest;
     // The client presents the globally trusted certificate as well.
     const with_global_store: Setup = .{ .client_cert = server_cert, .client_key = server_key };
     try testing.expect(try handshake(testing.allocator, with_global_store));
