@@ -40,3 +40,8 @@ test "hexToBytes: empty input -> empty output" {
     var out: [0]u8 = undefined;
     hexToBytes("", &out);
 }
+
+test {
+    // The reachability tool's own tests share this binary.
+    _ = @import("tools/check_test_reachability.zig");
+}
