@@ -637,7 +637,10 @@ pub fn buildClientHello(allocator: std.mem.Allocator, params: ClientHelloParams)
     };
 
     // Patch extensions length
-    const exts_total: u16 = @intCast(buf.items.len - exts_start);
+    // The server chooses the cookie, so the total can exceed the u16 length
+    // field even though each extension fits on its own.
+    const exts_total = std.math.cast(u16, buf.items.len - exts_start) orelse
+        return if (params.cookie != null) error.CookieTooLarge else error.ExtensionsTooLarge;
     buf.items[exts_len_offset] = @intCast(exts_total >> 8);
     buf.items[exts_len_offset + 1] = @intCast(exts_total & 0xff);
 
