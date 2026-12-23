@@ -1182,3 +1182,19 @@ test "RSA-PSS certificate: malformed and unsupported parameters are refused" {
         try std.testing.expect(!x509.verifySignedData(cert.spki, cert.tbs, algorithm, cert.sig_value, alloc));
     }
 }
+
+// A peer chooses its own keys, and verification time grows with their size.
+// Fixtures: tests/test_certs/gen_rsa8192.sh, all genuine signatures.
+test "RSA keys above 4096 bits are refused in both builds" {
+    const pkcs1 = @embedFile("test_certs/rsa8192_pkcs1.der");
+    try std.testing.expect(!try selfSigned(pkcs1, pkcs1));
+    const pss = @embedFile("test_certs/rsa8192_pss.der");
+    try std.testing.expect(!try selfSigned(pss, pss));
+
+    const alloc = std.testing.allocator;
+    const cert = try x509.parseCert(alloc, pkcs1);
+    defer cert.deinit(alloc);
+    const signature = @embedFile("test_certs/rsa8192_verify.sig");
+    const transcript_hash = [_]u8{0x11} ** 32;
+    try std.testing.expect(!try sigmod.verifyCertificateVerify(.rsa_pss_sha256, cert.spki, signature, "TLS 1.3, server CertificateVerify", &transcript_hash, alloc));
+}

@@ -326,8 +326,13 @@ pub fn parseEcdsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !EcdsaSpki
     return .{ .curve_p256 = is_p256, .sec1_uncompressed = out, .allocator = alloc };
 }
 
-/// Parse a DER-encoded SubjectPublicKeyInfo into RSA components.
-pub fn parseRsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !RsaSpki {
+/// Largest RSA modulus accepted in either build. A peer chooses its own keys,
+/// and the time to verify a signature grows with their size.
+const max_rsa_modulus_bytes = 512;
+
+const RsaKey = struct { modulus: []const u8, exponent: u64 };
+
+fn decodeRsaSpki(spki_der: []const u8) !RsaKey {
     var d = asn1.Decoder.init(spki_der);
     const seq = try d.readSequence();
     var s1 = asn1.Decoder.init(seq);
@@ -347,10 +352,20 @@ pub fn parseRsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !RsaSpki {
     // Read modulus as raw bytes via TLV to preserve leading 0x00
     const mod_tlv = try r.readTLV();
     if (asn1.tagClass(mod_tlv.tag) != .universal or asn1.tagNumber(mod_tlv.tag) != 2) return error.UnexpectedTag;
-    const modulus = try alloc.dupe(u8, mod_tlv.val);
-    errdefer alloc.free(modulus);
-    const e_val = try r.readInteger();
-    return .{ .modulus = modulus, .exponent = e_val, .allocator = alloc };
+    return .{ .modulus = mod_tlv.val, .exponent = try r.readInteger() };
+}
+
+/// Parse a DER-encoded SubjectPublicKeyInfo into RSA components.
+pub fn parseRsaSpki(spki_der: []const u8, alloc: std.mem.Allocator) !RsaSpki {
+    const key = try decodeRsaSpki(spki_der);
+    return .{ .modulus = try alloc.dupe(u8, key.modulus), .exponent = key.exponent, .allocator = alloc };
+}
+
+/// Whether `spki_der` is an RSA key of at most 4096 bits. Ask before handing a
+/// peer's key to the FIPS provider, which accepts up to 16384 bits.
+pub fn rsaKeySizeAccepted(spki_der: []const u8) bool {
+    const key = decodeRsaSpki(spki_der) catch return false;
+    return std.mem.trimStart(u8, key.modulus, &.{0}).len <= max_rsa_modulus_bytes;
 }
 
 fn tls13_build_context_and_hash(alg: SigAlg, context: []const u8, th: []const u8, buf: *[512]u8) error{InvalidLength}![]u8 {
@@ -672,7 +687,10 @@ pub fn verifyCertificateVerify(alg: SigAlg, pubkey_spki_der: []const u8, sig: []
             // Bound by verifyEcdsa (EC key, matching curve) below.
             .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false,
             // fromPublicBytes requires an RSA key for RSA algorithms.
-            .rsa_pss_sha256 => cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false,
+            .rsa_pss_sha256 => blk: {
+                if (!rsaKeySizeAccepted(pubkey_spki_der)) return false;
+                break :blk cb.Sig.KeyPair.fromPublicBytes(policy_alg, pubkey_spki_der) catch return false;
+            },
             // Pass the whole SPKI, not the raw key: fromPublicBytes would
             // first try to decode raw key bytes as an SPKI of any type.
             .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => blk: {

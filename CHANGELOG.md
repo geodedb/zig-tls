@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ClientHello instead of ignoring them.
 - Every error alert from the peer is fatal, whatever its level.
 - A server looks up at most 16 of the PSK identities a client offers.
+- With `-Dfips=true`, RSA keys above 4096 bits are refused, as in the standard
+  build. A peer could use larger ones to make verification expensive.
 - Key schedule and handshake secrets, including `finished_key`, no longer stay
   behind on the stack.
 
