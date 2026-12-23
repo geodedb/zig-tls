@@ -19,16 +19,17 @@ pub fn build(b: *std.Build) void {
         "Enable insecure test-only cert validation bypass (SEC-077; never use in production)",
     ) orelse false;
 
-    // -Dwith_otel: compile in otel instrumentation. OFF by default;
-    // when off the otel dependency is never resolved and the seam
-    // collapses to a comptime-known no-op (verified by
-    // otel/scripts/verify-consumer-noop.sh).
-    const with_otel = false; // 2026-05-02: hardcoded after removing the lazy otel dep — see build.zig.zon header note.
+    // otel instrumentation: not an option since 2026-05-02, when the lazy otel
+    // dependency was removed (see the header note in build.zig.zon). The seam
+    // collapses to a comptime-known no-op. Whoever restores the dependency also
+    // has to test the enabled mode; that test was removed because it could not
+    // run.
+    const with_otel = false;
 
     // -Dfips: route security crypto through the linked OpenSSL FIPS-140-3
     // provider. OFF by default; when off the fips dependency is never
     // resolved and the seam collapses to the std_shim backend (zero
-    // OpenSSL link, zero overhead). Mirrors -Dwith_otel.
+    // OpenSSL link, zero overhead).
     const fips = b.option(bool, "fips", "Route security crypto through the linked FIPS-140-3 provider (off by default; zero overhead when off)") orelse false;
     const openssl_path = b.option([]const u8, "openssl_path", "OpenSSL install prefix for non-standard installs (e.g. /usr/local/ssl)");
     const link = @import("src/link.zig");
@@ -2210,37 +2211,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_observability_disabled_tests = b.addRunArtifact(observability_disabled_tests);
     test_step.dependOn(&run_observability_disabled_tests.step);
-
-    // Enabled-mode smoke test. Skips under -Dwith_otel=false; under
-    // -Dwith_otel=true it installs an in-memory recorder, drives one
-    // `startHandshakeSpan(.client)` -> `endHandshakeSpan` round-trip,
-    // and asserts exactly one span with name "TLS handshake" and the
-    // expected `tls.role`, `tls.protocol.version`, `tls.cipher_suite`
-    // attributes.
-    const observability_enabled_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/observability_enabled_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "ztls", .module = zig_tls_mod },
-                .{ .name = "build_options", .module = build_options_mod },
-            },
-        }),
-    });
-    if (with_otel) {
-        // Re-resolve the otel module under the same `with_otel` guard
-        // so the test root can call into the otel SDK directly. The
-        // module identity matches the one wired onto observability_mod
-        // earlier in this branch.
-        const otel_dep = b.lazyDependency("otel", .{
-            .target = target,
-            .optimize = optimize,
-        }) orelse return;
-        observability_enabled_tests.root_module.addImport("otel", otel_dep.module("otel"));
-    }
-    const run_observability_enabled_tests = b.addRunArtifact(observability_enabled_tests);
-    test_step.dependOn(&run_observability_enabled_tests.step);
 
     // Compile-only: the examples need neither the network nor OpenSSL, but
     // running them would only print. The published package has no `examples`.
