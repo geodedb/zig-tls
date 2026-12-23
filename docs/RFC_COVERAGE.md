@@ -84,9 +84,11 @@ Notes on `[p]` rows:
 
 - **RFC 8446 §4.6.1:** `src/tls13/messages.zig` builds and parses the message,
   and a client delivers it through `on_session_ticket`. A server `Context` does
-  not send tickets itself; the application builds and sends them. The limit of
-  seven days on `ticket_lifetime` is applied when a server decides on early
-  data, not when the message is built or parsed, and the extensions of the
+  not send tickets itself; the application builds and sends them. A server
+  applies the limit of seven days on `ticket_lifetime` when it selects a ticket
+  that `on_ticket_info` describes, for 1-RTT resumption as well as for early
+  data. Without that callback, `on_ticket_lookup` has to apply it. The limit is
+  not checked when the message is built or parsed, and the extensions of the
   message, such as `max_early_data_size`, reach the application unparsed.
 - **RFC 8446 §4.4.2.1:** a stapled OCSP response is verified, except that one
   which identifies the certificate by SHA-1 counts as absent. SCTs from the TLS
