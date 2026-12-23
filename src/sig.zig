@@ -1628,3 +1628,24 @@ test "ECDSA P-384: a P-384 private key signs, a P-256 key does not" {
     try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp384r1_sha384, &spki, signature, context, &([_]u8{0xab} ** 32), std.testing.allocator));
     try std.testing.expectError(error.UnexpectedAlgorithm, signCertificateVerify(.ecdsa_secp384r1_sha384, P256TestKey.pkcs8, context, &([_]u8{0xab} ** 32), std.testing.allocator));
 }
+
+test "Ed25519: a PKCS#8 private key of version 0 or 1 is read, and nothing around it" {
+    const seed = ed25519_test_pkcs8[16..48];
+    // RFC 5958: version 1 also carries the public key, as [1].
+    const v1 = "\x30\x51\x02\x01\x01" ++ ed25519_test_pkcs8[5..48] ++ "\x81\x21\x00" ++ [_]u8{0x5a} ** 32;
+    try std.testing.expectEqualSlices(u8, seed, &try parsePkcs8Ed25519PrivateKey(&ed25519_test_pkcs8));
+    try std.testing.expectEqualSlices(u8, seed, &try parsePkcs8Ed25519PrivateKey(v1));
+
+    for ([_][]const u8{
+        "\x30\x2e\x02\x01\x02" ++ ed25519_test_pkcs8[5..48], // version 2
+        &(ed25519_test_pkcs8 ++ [_]u8{0}), // after the key
+        "\x30\x2f\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x23\x04\x20" ++ seed ++ "\x00", // after the seed
+        P256TestKey.pkcs8,
+        P256TestKey.sec1,
+    }) |der| try expectNoEd25519Key(der);
+    for (0..v1.len) |len| try expectNoEd25519Key(v1[0..len]);
+}
+
+fn expectNoEd25519Key(der: []const u8) !void {
+    if (parsePkcs8Ed25519PrivateKey(der)) |_| return error.TestAcceptedAnotherKey else |_| {}
+}
