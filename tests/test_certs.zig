@@ -44,6 +44,15 @@ pub const ocsp_dg_imposter = @embedFile("test_certs/ocsp_dg_imposter.der");
 // Unusual OCSP responses and CRLs (gen_revocation_cases.py).
 pub const rv_ca = @embedFile("test_certs/rv_ca.der");
 pub const rv_leaf = @embedFile("test_certs/rv_leaf.der");
+pub const rv_leaf_key = @embedFile("test_certs/rv_leaf_key.der");
+pub const rv_ms_leaf = @embedFile("test_certs/rv_ms_leaf.der");
+pub const rv_ms_leaf_key = @embedFile("test_certs/rv_ms_leaf_key.der");
+pub const rv_other_first = @embedFile("test_certs/rv_other_first.der");
+pub const rv_sha1 = @embedFile("test_certs/rv_sha1.der");
+pub const rv_sha1_revoked = @embedFile("test_certs/rv_sha1_revoked.der");
+pub const rv_sha1_serial = @embedFile("test_certs/rv_sha1_serial.der");
+pub const rv_sha1_forged = @embedFile("test_certs/rv_sha1_forged.der");
+pub const rv_ms_sha1 = @embedFile("test_certs/rv_ms_sha1.der");
 pub const rv_crl_delta = @embedFile("test_certs/rv_crl_delta.der");
 pub const rv_crl_idp = @embedFile("test_certs/rv_crl_idp.der");
 pub const rv_crl_ext_first = @embedFile("test_certs/rv_crl_ext_first.der");

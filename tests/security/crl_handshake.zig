@@ -87,32 +87,46 @@ test "crls_der: no usable CRL ends the handshake" {
     }
 }
 
-/// A client that requires OCSP and trusts `anchors`, against a server that
-/// sends its leaf with `staple`, then the certificates in `rest`.
-fn staple(ocsp_response: []const u8, rest: []const []const u8, anchors: []const []const u8) !void {
+const Stapled = struct {
+    host: []const u8 = "ocsp-dg.example.com",
+    leaf: []const u8 = certs.ocsp_dg_leaf,
+    leaf_key: []const u8 = certs.ocsp_dg_leaf_key,
+    ocsp_response: []const u8,
+    /// Sent after the leaf.
+    rest: []const []const u8 = &.{},
+    anchors: []const []const u8,
+    require_ocsp: bool = true,
+};
+
+/// Handshake of a client that trusts `case.anchors` with a server that staples.
+fn connect(case: Stapled) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var config = fixtures.clientConfig();
-    config.server_name = "ocsp-dg.example.com";
-    config.trusted_ca_der = anchors;
-    config.require_ocsp = true;
+    config.server_name = case.host;
+    config.trusted_ca_der = case.anchors;
+    config.require_ocsp = case.require_ocsp;
     var client = try tls13.Context.init(config, .{});
     defer client.deinit();
     try client.startClientHandshake();
 
     var entries: std.ArrayList(tls13_full.CertificateEntryData) = .empty;
-    try entries.append(arena, .{ .cert = certs.ocsp_dg_leaf, .ocsp_response = ocsp_response });
-    for (rest) |der| try entries.append(arena, .{ .cert = der });
+    try entries.append(arena, .{ .cert = case.leaf, .ocsp_response = case.ocsp_response });
+    for (case.rest) |der| try entries.append(arena, .{ .cert = der });
 
     var server = hostile.Server.init(arena);
     try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
     try server.encryptedExtensions();
     try server.flight.send(.certificate, try tls13_full.buildCertificate(arena, &.{}, entries.items));
-    try server.certificateVerify(certs.ocsp_dg_leaf_key);
+    try server.certificateVerify(case.leaf_key);
     try server.flight.finished();
     try client.processCrypto(.Handshake, try server.flight.take());
     try testing.expect(client.handshakeComplete());
+}
+
+fn staple(ocsp_response: []const u8, rest: []const []const u8, anchors: []const []const u8) !void {
+    return connect(.{ .ocsp_response = ocsp_response, .rest = rest, .anchors = anchors });
 }
 
 test "OCSP staple: the issuer is found when the server sends it" {
@@ -129,4 +143,37 @@ test "OCSP staple: a CA that only shares the issuer's name cannot vouch" {
     const anchors: []const []const u8 = &.{ certs.ocsp_dg_ca, certs.ocsp_dg_imposter_ca };
     try testing.expectError(error.OcspValidationFailed, staple(certs.ocsp_dg_imposter, &.{}, anchors));
     try testing.expectError(error.OcspValidationFailed, staple(certs.ocsp_dg_imposter, &.{certs.ocsp_dg_ca}, anchors));
+}
+
+/// The rv leaf with this staple.
+fn unusual(ocsp_response: []const u8, require_ocsp: bool) !void {
+    return connect(.{
+        .host = "rv.example.com",
+        .leaf = certs.rv_leaf,
+        .leaf_key = certs.rv_leaf_key,
+        .ocsp_response = ocsp_response,
+        .anchors = &.{certs.rv_ca},
+        .require_ocsp = require_ocsp,
+    });
+}
+
+test "OCSP staple: a SHA-1 CertID counts as no staple" {
+    try unusual(certs.rv_sha1, false);
+    try testing.expectError(error.OcspValidationFailed, unusual(certs.rv_sha1, true));
+    // The certificate itself demands a staple.
+    try testing.expectError(error.OcspValidationFailed, connect(.{
+        .host = "rv.example.com",
+        .leaf = certs.rv_ms_leaf,
+        .leaf_key = certs.rv_ms_leaf_key,
+        .ocsp_response = certs.rv_ms_sha1,
+        .anchors = &.{certs.rv_ca},
+        .require_ocsp = false,
+    }));
+}
+
+test "OCSP staple: any other failure ends the handshake, required or not" {
+    try unusual(certs.rv_other_first, false); // control: a good staple
+    inline for (.{ certs.rv_sha1_revoked, certs.rv_sha1_serial, certs.rv_sha1_forged, "junk" }) |bad| {
+        try testing.expectError(error.OcspValidationFailed, unusual(bad, false));
+    }
 }
