@@ -892,6 +892,9 @@ pub fn build(b: *std.Build) void {
 
         const run_test = b.addRunArtifact(unit_test);
         test_step.dependOn(&run_test.step);
+        if (std.mem.eql(u8, test_info.name, "record")) {
+            b.step("test-record", "Run the inline tests of the record module").dependOn(&run_test.step);
+        }
 
         // QUAL-315: shadow the test executable under kcov so line-level
         // coverage spans the full src/ tree on every invocation. Writes
