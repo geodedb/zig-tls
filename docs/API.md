@@ -53,6 +53,8 @@ TLS 1.3 configuration parameters.
 | `server_key_der` | `?[]const u8` | PKCS#8 DER private key (server); see [Signing keys](#signing-keys) |
 | `allow_insecure` | `x509.InsecureValidation` | Default `.secure`. `.testing_only_i_know_what_i_am_doing` skips certificate validation and needs a `-Dtls-insecure-testing=true` build |
 | `enable_early_data` | `bool` | Enable 0-RTT |
+| `resumption_cipher_suite` | `?CipherSuite` | Client: suite of the ticket's connection; needed for 0-RTT |
+| `external_psk_hash` | `Hash` | Hash the external PSK is tied to; default SHA-256 |
 | `request_client_cert` | `bool` | Server: request client cert (mTLS); a client may decline |
 | `require_client_cert` | `bool` | Server: refuse a client that declines |
 | `client_cert_der` | `?[]const u8` | Client: DER cert for mTLS |
@@ -531,6 +533,14 @@ defer rsa_spki.deinit();
 ## Zero-RTT Module
 
 0-RTT session resumption support (RFC 8446 Section 8).
+
+### Cipher Suite
+
+Early data is protected with the cipher suite of the ticket's connection. A
+client stores the suite with the ticket and sets `Config.resumption_cipher_suite`.
+`Context.earlyDataCipherSuite()` returns the suite for the secret that
+`on_secret_available` announces at Initial. If the server chooses another suite,
+it refuses the early data and the handshake goes on.
 
 ### Anti-Replay Store
 

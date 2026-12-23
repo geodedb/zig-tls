@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It worked from `on_secret_available`, before our Finished was sent.
 - A client refuses handshake input until its ClientHello is queued.
 - Parsed ClientHellos are logged at debug level, not as errors.
+- An external PSK is used with SHA-256 unless the new `Config.external_psk_hash`
+  says otherwise (RFC 8446 section 4.2.11). It used to take the hash of the
+  negotiated or first configured cipher suite. **If you use an external PSK with
+  a SHA-384 suite**, set `external_psk_hash = .sha384` on client and server.
+  Otherwise the PSK is not used: the handshake needs a certificate or fails. A
+  server uses the PSK only if the first suite it shares with the client has that
+  hash.
+- A client no longer offers a ticket whose hash fits none of its cipher suites.
+- With `Config.resumption_cipher_suite` set, a client offers 0-RTT only if it
+  still has that suite, and refuses a server that accepts 0-RTT with another.
 - The client asks for a stapled OCSP response (`status_request`) with
   `require_ocsp` or `trusted_ct_logs`, and for SCTs
   (`signed_certificate_timestamp`) with `require_scts`, `trusted_ct_logs` or
@@ -152,6 +162,8 @@ These accept valid peers that were refused:
 - `zero_rtt.AntiReplayStore` and `replay_period_ms`: an anti-replay store for
   all connections of a server.
 - `ClientHello.key_share_empty`.
+- `Config.external_psk_hash`, `Config.resumption_cipher_suite`, and
+  `Context.earlyDataCipherSuite`: the suite that protects early data.
 
 ## [0.1.32] - 2026-12-22
 
