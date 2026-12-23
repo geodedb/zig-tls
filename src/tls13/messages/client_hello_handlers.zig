@@ -446,8 +446,10 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     const identities_len: usize = helpers.readU16(data[0..2]);
     if (identities_len + 2 > data.len) return error.TooShort;
 
-    var identities = try std.ArrayList(PskIdentity).initCapacity(ctx.alloc, 2);
-    defer identities.deinit(ctx.alloc);
+    // Both lists are checked to the end; only the first entries are kept.
+    const max_kept = PreSharedKey.max_psk_identities;
+    var identities: [max_kept]PskIdentity = undefined;
+    var identity_count: usize = 0;
 
     var id_pos: usize = 2;
     const identities_end = 2 + identities_len;
@@ -461,10 +463,11 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
         if (id_pos + 4 > identities_end) return error.TooShort;
         const ticket_age = helpers.readU32(data[id_pos .. id_pos + 4]);
         id_pos += 4;
-        try identities.append(ctx.alloc, .{
+        if (identity_count < max_kept) identities[identity_count] = .{
             .identity = identity_bytes,
             .obfuscated_ticket_age = ticket_age,
-        });
+        };
+        identity_count += 1;
     }
     if (id_pos != identities_end) return error.TooShort;
 
@@ -473,33 +476,34 @@ fn parsePreSharedKey(ctx: *ParseCtx, data: []const u8) anyerror!void {
     id_pos += 2;
     if (id_pos + binders_len > data.len) return error.TooShort;
 
-    var binders = try std.ArrayList([]const u8).initCapacity(ctx.alloc, 2);
-    defer binders.deinit(ctx.alloc);
+    var binders: [max_kept][]const u8 = undefined;
+    var binder_count: usize = 0;
 
     var binder_pos: usize = 0;
     while (binder_pos < binders_len) {
-        if (binder_pos >= binders_len) return error.TooShort;
         const binder_len: usize = data[id_pos + binder_pos];
         binder_pos += 1;
         if (binder_pos + binder_len > binders_len) return error.TooShort;
         const binder_slice = data[id_pos + binder_pos .. id_pos + binder_pos + binder_len];
         binder_pos += binder_len;
-        try binders.append(ctx.alloc, binder_slice);
+        if (binder_count < max_kept) binders[binder_count] = binder_slice;
+        binder_count += 1;
     }
     if (binder_pos != binders_len) return error.TooShort;
 
     // SEC-098 / RFC 8446 §4.2.11: identities and binders MUST be equal-length
     // lists. Downstream PSK selection (e.g. validatePskBinder) indexes binders
     // by the negotiated identity index, so a length mismatch here translates
-    // to an out-of-bounds read post-handshake (CWE-345). Reject before owning
-    // the slices so the temporary ArrayList `defer deinit` path runs cleanly.
-    if (identities.items.len != binders.items.len) return error.PskBinderMismatch;
+    // to an out-of-bounds read post-handshake (CWE-345).
+    if (identity_count != binder_count) return error.PskBinderMismatch;
 
-    const owned_identities = try identities.toOwnedSlice(ctx.alloc);
+    const kept = @min(identity_count, max_kept);
+    const owned_identities = try ctx.alloc.dupe(PskIdentity, identities[0..kept]);
     errdefer ctx.alloc.free(owned_identities);
     ctx.ch.pre_shared_key = PreSharedKey{
         .identities = owned_identities,
-        .binders = try binders.toOwnedSlice(ctx.alloc),
+        .binders = try ctx.alloc.dupe([]const u8, binders[0..kept]),
+        .binders_len = binders_len,
     };
     // NOTE: the outer parse loop sets `psk_seen = true` immediately after
     // dispatch returns when `tag == .pre_shared_key` (CWE-345 sentinel stays

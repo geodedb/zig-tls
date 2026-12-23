@@ -168,6 +168,9 @@ pub const PskIdentity = struct {
 /// Contains PSK identities and corresponding binders. The binder is an HMAC
 /// over the partial ClientHello transcript, proving the client possesses the PSK.
 ///
+/// The parser checks both lists to their end, but keeps only the first
+/// `max_psk_identities` of each: a server uses no others (SEC-100, PERF-265).
+///
 /// ## Structure
 ///
 /// ```
@@ -191,9 +194,15 @@ pub const PskIdentity = struct {
 /// - pre_shared_key extension MUST be last in ClientHello (RFC 8446 §4.2.11)
 /// - Binder covers all preceding extensions (prevents tampering)
 pub const PreSharedKey = struct {
+    /// How many identities and binders a parsed ClientHello keeps. Clients offer
+    /// one or two.
+    pub const max_psk_identities = 16;
+
     identities: []PskIdentity, // RFC 8446 §4.2.11: List of offered PSK identities
     binders: [][]const u8, // RFC 8446 §4.2.11: HMAC binders for each identity
-    /// Length of all binders the client sent, each with its length byte.
+    /// Length of all binders the client sent, each with its length byte, also of
+    /// those not kept. The signed part of the ClientHello ends before them and
+    /// the two length bytes of their list (RFC 8446 §4.2.11.2).
     binders_len: usize = 0,
 };
 

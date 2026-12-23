@@ -220,10 +220,13 @@ pub const ClientHelloPskIdentityView = struct {
     obfuscated_ticket_age: u32,
 };
 
-/// View of the pre_shared_key extension contents.
+/// View of the pre_shared_key extension contents: the first 16 identities and
+/// binders, the only ones a server uses.
 pub const ClientHelloPreSharedKeyView = struct {
     identities: []const ClientHelloPskIdentityView,
     binders: []const []const u8,
+    /// Length of all binders the client sent, as in `tls13_full.PreSharedKey`.
+    binders_len: usize = 0,
 };
 
 /// Immutable view returned by `Context.clientHello()` describing the parsed ClientHello.
@@ -250,6 +253,7 @@ pub const ClientHelloView = struct {
 const PreSharedKeyInfo = struct {
     identities: []OwnedPskIdentity,
     binders: [][]u8,
+    binders_len: usize,
 };
 
 /// Internal owned version of PSK identity (mutable slices for proper freeing).
@@ -380,7 +384,7 @@ pub const ClientHelloInfo = struct {
                 binders[binders_filled] = try allocator.dupe(u8, psk_ext.binders[binders_filled]);
             }
 
-            psk_owned = .{ .identities = ids, .binders = binders };
+            psk_owned = .{ .identities = ids, .binders = binders, .binders_len = psk_ext.binders_len };
         }
 
         var psk_modes_ref: ?[]u8 = null;
@@ -553,6 +557,7 @@ pub const HandshakeState = struct {
                     .identities = self.psk_identity_views orelse &.{},
                     // SEC-045: [][]u8 coerces to []const []const u8 without @ptrCast.
                     .binders = psk.binders,
+                    .binders_len = psk.binders_len,
                 } else null,
                 .psk_key_exchange_modes = info.psk_key_exchange_modes,
                 .cookie = info.cookie,
