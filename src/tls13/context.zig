@@ -1144,6 +1144,8 @@ pub const Context = struct {
             }
 
             stream.consume(parsed.n);
+            // GAP-0140: RFC 8446 §4.6 messages follow a completed handshake.
+            if (level == .Application and self.phase == .application_ready) self.phase = .post_handshake;
         }
     }
 
