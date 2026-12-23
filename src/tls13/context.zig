@@ -3273,8 +3273,9 @@ pub const Context = struct {
     /// for long-lived connections and allows recovery from AEAD usage limits.
     ///
     /// # RFC 9001 §6: QUIC Key Update
-    /// QUIC implementations must ensure that key updates are coordinated with
-    /// the QUIC packet number space to avoid decryption failures.
+    /// QUIC endpoints MUST NOT send a TLS KeyUpdate; they update packet
+    /// protection keys with the Key Phase bit. In `.quic` mode this is an
+    /// error that changes nothing.
     ///
     /// # Parameters
     /// - request_peer_update: If true, requests peer to also perform key update
@@ -3287,8 +3288,8 @@ pub const Context = struct {
     ///    which may call `sendKeyUpdate` again
     ///
     /// # Errors
-    /// - HandshakeError.UnexpectedMessage: Called before handshake complete, or
-    ///   on a terminated context
+    /// - HandshakeError.UnexpectedMessage: Called in `.quic` mode, before
+    ///   handshake complete, or on a terminated context
     /// - OutOfMemory: Failed to allocate KeyUpdate message
     ///
     /// # Example
@@ -3302,10 +3303,11 @@ pub const Context = struct {
     ///
     /// # Notes
     /// - Can only be called after handshake complete (Application secrets installed)
-    /// - QUIC layer must handle packet number coordination
     /// - New keys take effect immediately for outgoing packets
     pub fn sendKeyUpdate(self: *Context, request_peer_update: bool) !void {
         defer secrets_mod.clearUsedStack();
+        // RFC 9001 §6: the peer would have to close the connection.
+        if (self.config.transport_mode == .quic) return HandshakeError.UnexpectedMessage;
         // RFC 8446 §4.6.3: KeyUpdate only valid at Application encryption level
         // Handshake must be complete and application secrets must be installed
         const send_slot = self.secrets.slot(.Application, .send);
@@ -3362,8 +3364,9 @@ pub const Context = struct {
     /// - ChaCha20-Poly1305: 2^32 records
     ///
     /// ## RFC 9001 §6: QUIC Key Update
-    /// QUIC implementations should proactively update keys before hitting limits
-    /// to maintain forward secrecy and avoid connection errors.
+    /// Not for QUIC, which updates its keys without a TLS message. In `.quic`
+    /// mode reaching the threshold is an error, so that the limit cannot pass
+    /// unnoticed.
     ///
     /// ## Parameters
     /// - `encrypted_count`: Number of records encrypted with current send key
@@ -3376,14 +3379,14 @@ pub const Context = struct {
     /// `true` if key update was triggered, `false` otherwise
     ///
     /// ## Errors
-    /// - HandshakeError.UnexpectedMessage: Handshake not complete
+    /// - HandshakeError.UnexpectedMessage: Handshake not complete, or `.quic` mode
     /// - OutOfMemory: Failed to allocate KeyUpdate message
     ///
     /// ## Usage Pattern
-    /// QUIC layer should call this periodically during packet encryption:
+    /// The record layer should call this periodically during encryption:
     ///
     /// ```zig
-    /// // After encrypting a packet
+    /// // After encrypting a record
     /// const stats = aead_cipher.getUsageStats();
     /// const triggered = try tls_ctx.checkAndTriggerKeyUpdate(
     ///     stats.encrypted,
@@ -3398,7 +3401,7 @@ pub const Context = struct {
     /// ## Design Rationale
     /// - Proactive updates at 90% prevent connection failures
     /// - Gives time for KeyUpdate handshake before limit reached
-    /// - Separates limit tracking (QUIC) from update decision (TLS)
+    /// - Separates limit tracking (record layer) from update decision (TLS)
     /// - Non-blocking: Returns immediately after queuing KeyUpdate
     ///
     /// ## RFC References
