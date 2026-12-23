@@ -14,36 +14,38 @@
 //! precedent, this module exposes the *algorithmic* pieces as pure functions
 //! and Context keeps thin adapters that glue those pieces to its state:
 //!
-//! - `parseHelloRetryRequest` — byte parsing of the HRR body (no allocator).
+//! - `parseHrrMessage`       — byte parsing of the HRR body (no allocator).
+//!                             `parseHelloRetryRequest` is the public variant
+//!                             that refuses an HRR without a key_share.
 //! - `applyHrrTranscript`    — transcript replay-prefix transformation
 //!                             (RFC 8446 §4.4.1); mutable `*Transcript` is
 //!                             the documented escape hatch in the QUAL-317
 //!                             spec since the transformation is in-place.
-//! - `buildClientHello2Body` — CH2 body encoding via `tls13_full.buildClientHello`.
 //! - `buildHrrBody`          — server-side HRR body encoding via
 //!                             `tls13_full.buildHelloRetryRequest` +
 //!                             `cookie.generateCookie`.
 //!
 //! Context retains three thin `Context` methods:
 //!   `handleHelloRetryRequest`  → parses + transcript-updates + triggers CH2
-//!   `sendClientHello2`         → does SEC-036/SEC-050 zeroize + getrandom +
-//!                                stores priv/pub in Context, then delegates
-//!                                to `buildClientHello2Body` + outbound frame
+//!   `sendClientHello2`         → new key share if the HRR selected a group,
+//!                                then `Context.emitClientHello`, as for the
+//!                                first ClientHello
 //!   `sendHelloRetryRequest`    → sets hrr_sent + outbound frame + delegates
 //!                                body build to `buildHrrBody`
 //!
 //! ## Security Invariants (preserved verbatim)
 //!
 //! - RFC 8446 §4.1.4: double-HRR rejection — caller consults
-//!   `Context.hrr_received` before invoking `parseHelloRetryRequest`; on first
+//!   `Context.hrr_received` before invoking `parseHrrMessage`; on first
 //!   success, caller (Context) sets `hrr_received = true`.
 //! - RFC 8446 §4.4.1: on HRR, the transcript's original ClientHello1 message
 //!   is replaced with a `message_hash` wrapper, followed by the HRR replay.
 //!   Implemented inside `applyHrrTranscript`.
 //! - Cookie pass-through (RFC 8446 §4.2.2): opaque cookie bytes borrowed from
 //!   HRR body are returned unchanged for CH2 re-emission.
-//! - RFC 8446 §4.2.8: missing / malformed key_share selected_group ⇒
-//!   `HandshakeError.MissingKeyShare`.
+//! - RFC 8446 §4.2.8: malformed key_share selected_group ⇒
+//!   `HandshakeError.MissingKeyShare`. An HRR may do without one if it has a
+//!   cookie.
 //! - SEC-036 + SEC-050 (secureZero of stack + Context-stored ephemeral priv):
 //!   remains in the Context adapter for `sendClientHello2` since it depends on
 //!   Context-owned `client_priv`.
@@ -228,54 +230,6 @@ pub fn applyHrrTranscript(
     hrr_hdr[3] = @intCast(hrr_len & 0xff);
     transcript.update(&hrr_hdr);
     transcript.update(hrr_body);
-}
-
-/// Inputs to `buildClientHello2Body`. Caller supplies the ephemeral X25519
-/// public key (generated + stored on Context side to keep SEC-036 zeroize of
-/// old priv in the Context adapter).
-///
-/// RFC 8446 §4.1.4: CH2 MUST reuse the exact ClientHello1 random, selected_group
-/// MUST match the HRR selection, cookie MUST be echoed unchanged.
-pub const ClientHello2Input = struct {
-    /// Client random from CH1 — MUST be byte-for-byte identical (RFC 8446 §4.1.4).
-    client_random: [32]u8,
-    /// Ephemeral public key for the HRR-selected group.
-    client_pub: [32]u8,
-    /// Group the server requested in HRR's key_share (RFC 8446 §4.2.8).
-    selected_group: tls13_full.NamedGroup,
-    /// Cipher suites to re-offer (normally the same list as CH1).
-    cipher_suites: []const tls13_full.CipherSuite,
-    /// Named groups we support (same list as CH1).
-    supported_groups: []const tls13_full.NamedGroup,
-    /// Signature schemes (same list as CH1).
-    signature_algorithms: []const tls13_full.SignatureScheme,
-    /// ALPN protocols (same list as CH1).
-    alpn_protocols: ?[]const []const u8,
-    /// QUIC transport parameters (either Context-local dup or config).
-    quic_transport_parameters: ?[]const u8,
-    /// Cookie bytes echoed from HRR (RFC 8446 §4.2.2).
-    cookie: ?[]const u8,
-};
-
-/// Build the CH2 body (no handshake header) per RFC 8446 §4.1.4.
-///
-/// Delegates to `tls13_full.buildClientHello`. Caller owns the returned
-/// `ClientHelloResult.body`.
-pub fn buildClientHello2Body(
-    alloc: std.mem.Allocator,
-    input: ClientHello2Input,
-) !tls13_full.ClientHelloResult {
-    return try tls13_full.buildClientHello(alloc, .{
-        .random = input.client_random,
-        .client_pub = input.client_pub,
-        .key_share_group = input.selected_group,
-        .cipher_suites = input.cipher_suites,
-        .supported_groups = input.supported_groups,
-        .signature_algorithms = input.signature_algorithms,
-        .alpn_protocols = input.alpn_protocols,
-        .quic_transport_parameters = input.quic_transport_parameters,
-        .cookie = input.cookie,
-    });
 }
 
 /// Inputs to `buildHrrBody` (server-side). All slices / bytes are borrowed;
@@ -501,73 +455,4 @@ test "hello_retry: buildHrrBody — body parse-round-trips to same selected_grou
     // Cookie must be present in a server-built HRR (cookie is always generated).
     try testing.expect(parsed.cookie != null);
     try testing.expectEqual(result.cookie_len, parsed.cookie.?.len);
-}
-
-test "hello_retry: buildClientHello2Body — echoes cookie + selected_group" {
-    const alloc = testing.allocator;
-
-    const client_random = [_]u8{0xab} ** 32;
-    const client_pub = [_]u8{0xcd} ** 32;
-    const cookie_bytes = "servercookie42";
-
-    const ciphers = [_]tls13_full.CipherSuite{.TLS_AES_128_GCM_SHA256};
-    const groups = [_]tls13_full.NamedGroup{.x25519};
-    const sigs = [_]tls13_full.SignatureScheme{.rsa_pss_rsae_sha256};
-
-    const result = try buildClientHello2Body(alloc, .{
-        .client_random = client_random,
-        .client_pub = client_pub,
-        .selected_group = .x25519,
-        .cipher_suites = &ciphers,
-        .supported_groups = &groups,
-        .signature_algorithms = &sigs,
-        .alpn_protocols = null,
-        .quic_transport_parameters = null,
-        .cookie = cookie_bytes,
-    });
-    defer alloc.free(result.body);
-
-    // Sanity: the cookie bytes appear verbatim somewhere in the CH2 body.
-    try testing.expect(std.mem.indexOf(u8, result.body, cookie_bytes) != null);
-
-    // And the client_random is the 32 bytes immediately after legacy_version (2).
-    try testing.expectEqualSlices(u8, &client_random, result.body[2 .. 2 + 32]);
-}
-
-test "hello_retry: buildClientHello2Body — different cookie produces different body (not a constant)" {
-    const alloc = testing.allocator;
-    const rnd = [_]u8{0x01} ** 32;
-    const cpub = [_]u8{0x02} ** 32;
-    const ciphers = [_]tls13_full.CipherSuite{.TLS_AES_128_GCM_SHA256};
-    const groups = [_]tls13_full.NamedGroup{.x25519};
-    const sigs = [_]tls13_full.SignatureScheme{.rsa_pss_rsae_sha256};
-
-    const base = try buildClientHello2Body(alloc, .{
-        .client_random = rnd,
-        .client_pub = cpub,
-        .selected_group = .x25519,
-        .cipher_suites = &ciphers,
-        .supported_groups = &groups,
-        .signature_algorithms = &sigs,
-        .alpn_protocols = null,
-        .quic_transport_parameters = null,
-        .cookie = "cookieA",
-    });
-    defer alloc.free(base.body);
-
-    const other = try buildClientHello2Body(alloc, .{
-        .client_random = rnd,
-        .client_pub = cpub,
-        .selected_group = .x25519,
-        .cipher_suites = &ciphers,
-        .supported_groups = &groups,
-        .signature_algorithms = &sigs,
-        .alpn_protocols = null,
-        .quic_transport_parameters = null,
-        .cookie = "cookieBBBBB",
-    });
-    defer alloc.free(other.body);
-
-    // Different cookie ⇒ different body length at minimum.
-    try testing.expect(base.body.len != other.body.len);
 }

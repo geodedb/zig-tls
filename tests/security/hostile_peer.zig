@@ -408,7 +408,7 @@ pub fn withServerExtensions(arena: Allocator, msg: []const u8, extra: []const u8
 }
 
 /// Data of extension `kind` in a ServerHello-shaped body.
-fn findExtension(body: []const u8, kind: u16) ?[]const u8 {
+pub fn findExtension(body: []const u8, kind: u16) ?[]const u8 {
     var pos = serverExtensionsOffset(body) + 2;
     while (pos + 4 <= body.len) {
         const len: usize = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);

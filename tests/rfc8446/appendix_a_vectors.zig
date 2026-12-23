@@ -29,6 +29,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ks = @import("quic_tls");
+const tls13 = @import("tls13");
 
 // ============================================================================
 // RFC 8448 Section 3 Test Vector Constants
@@ -466,52 +467,21 @@ test "RFC 8448 §3: Full key schedule (end-to-end)" {
 }
 
 // ============================================================================
-// Test for key_derivation.zig high-level API consistency
+// The functions that a handshake derives its secrets with
 // ============================================================================
 
-// This test validates that the key_schedule primitives used by key_derivation.zig
-// produce correct results for the full handshake flow. Since key_derivation.zig
-// wraps these primitives, correctness here guarantees correctness of the
-// higher-level API.
-test "RFC 8448 §3: Key schedule primitives match key_derivation.zig flow" {
-    // This mirrors exactly what deriveHandshakeTraffic() does internally:
-    // 1. empty_hash = Hash("")
-    // 2. derived = Derive-Secret(early_secret, "derived", empty_hash)
-    // 3. handshake_secret = HKDF-Extract(derived, ecdhe_secret)
-    // 4. client_hs = Derive-Secret(handshake_secret, "c hs traffic", transcript)
-    // 5. server_hs = Derive-Secret(handshake_secret, "s hs traffic", transcript)
+test "RFC 8448 §3: handshake and application traffic secrets of a full handshake" {
+    const early = tls13.deriveEarlySecret(.sha256, null);
+    const hs = tls13.deriveHandshakeTraffic(.sha256, &dhe_shared_secret, tls13.Secret.fromSlice(.sha256, &transcript_hash_ch_sh), &early);
+    try testing.expectEqualSlices(u8, &expected_early_secret, early.slice());
+    try testing.expectEqualSlices(u8, &expected_handshake_secret, hs.handshake.slice());
+    try testing.expectEqualSlices(u8, &expected_client_hs_traffic_secret, hs.client_hs.slice());
+    try testing.expectEqualSlices(u8, &expected_server_hs_traffic_secret, hs.server_hs.slice());
 
-    const early_secret = ks.Secret.fromSlice(.sha256, &expected_early_secret);
-    const empty_hash = ks.hashBytes(.sha256, &[_]u8{});
-    const derived = ks.deriveSecretHash(.sha256, &early_secret, "derived", empty_hash.slice());
-    const handshake_secret = ks.extractHash(.sha256, derived.slice(), &dhe_shared_secret);
-    const client_hs = ks.deriveSecretHash(.sha256, &handshake_secret, "c hs traffic", &transcript_hash_ch_sh);
-    const server_hs = ks.deriveSecretHash(.sha256, &handshake_secret, "s hs traffic", &transcript_hash_ch_sh);
-
-    try testing.expectEqualSlices(u8, &expected_handshake_secret, handshake_secret.slice());
-    try testing.expectEqualSlices(u8, &expected_client_hs_traffic_secret, client_hs.slice());
-    try testing.expectEqualSlices(u8, &expected_server_hs_traffic_secret, server_hs.slice());
-
-    // This mirrors exactly what deriveApplicationTraffic() does internally:
-    // 1. empty_hash = Hash("")
-    // 2. derived = Derive-Secret(handshake_secret, "derived", empty_hash)
-    // 3. zero_ikm = zeros(32)
-    // 4. master = HKDF-Extract(derived, zero_ikm)
-    // 5. client_app = Derive-Secret(master, "c ap traffic", transcript)
-    // 6. server_app = Derive-Secret(master, "s ap traffic", transcript)
-    // 7. exporter = Derive-Secret(master, "exp master", transcript)
-
-    const derived2 = ks.deriveSecretHash(.sha256, &handshake_secret, "derived", empty_hash.slice());
-    const zero32 = [_]u8{0} ** 32;
-    const master = ks.extractHash(.sha256, derived2.slice(), &zero32);
-    const client_app = ks.deriveSecretHash(.sha256, &master, "c ap traffic", &transcript_hash_ch_sf);
-    const server_app = ks.deriveSecretHash(.sha256, &master, "s ap traffic", &transcript_hash_ch_sf);
-    const exporter = ks.deriveSecretHash(.sha256, &master, "exp master", &transcript_hash_ch_sf);
-
-    try testing.expectEqualSlices(u8, &expected_master_secret, master.slice());
-    try testing.expectEqualSlices(u8, &expected_client_app_traffic_secret, client_app.slice());
-    try testing.expectEqualSlices(u8, &expected_server_app_traffic_secret, server_app.slice());
-    try testing.expectEqualSlices(u8, &expected_exporter_master_secret, exporter.slice());
+    const app = tls13.deriveApplicationTraffic(.sha256, &hs.handshake, tls13.Secret.fromSlice(.sha256, &transcript_hash_ch_sf));
+    try testing.expectEqualSlices(u8, &expected_client_app_traffic_secret, app.client_app.slice());
+    try testing.expectEqualSlices(u8, &expected_server_app_traffic_secret, app.server_app.slice());
+    try testing.expectEqualSlices(u8, &expected_exporter_master_secret, app.exporter_master.slice());
 }
 
 // ============================================================================

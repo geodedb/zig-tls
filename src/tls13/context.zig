@@ -21,7 +21,6 @@
 //! - cipher_negotiation.zig     cipher-suite + sig-scheme selection
 //! - alpn_selection.zig         ALPN match (PERF-218 borrow semantics)
 //! - psk_selection.zig          PSK identity + binder hash + timing_safe
-//! - server_hello_parsers.zig   ServerHello extension parsers
 //! - server_flight_builders.zig ServerHello → Finished emission
 //! - hello_retry.zig            HRR emit + handle + CH2 rebuild
 //! - cert_handlers.zig          Cert chain + CertificateVerify
@@ -111,7 +110,6 @@ const cipher_negotiation = @import("context/cipher_negotiation.zig");
 // QUAL-317: pure server-side ALPN selection helper.
 const alpn_selection = @import("context/alpn_selection.zig");
 // QUAL-317: pure ServerHello byte parsers (supported_versions, pre_shared_key).
-const server_hello_parsers = @import("context/server_hello_parsers.zig");
 // QUAL-317: pure PSK selection + binder transcript hashing (state-slice module).
 const psk_selection_mod = @import("context/psk_selection.zig");
 // QUAL-317: certificate chain parsing + CertificateVerify signature helpers.
@@ -2132,10 +2130,10 @@ pub const Context = struct {
 
     /// Handle HelloRetryRequest from server (client-side).
     /// RFC 8446 §4.1.4: Parse HRR, extract cookie and selected_group, send ClientHello2.
-    /// QUAL-317: thin adapter around `hello_retry_mod.parseHelloRetryRequest`
+    /// QUAL-317: thin adapter around `hello_retry_mod.parseHrrMessage`
     /// + `applyHrrTranscript`. All security invariants (RFC 8446 §4.1.4
-    /// double-HRR rejection, §4.4.1 transcript transformation, §4.2.8 missing
-    /// key_share rejection) are preserved verbatim; the pure module owns the
+    /// double-HRR rejection, §4.4.1 transcript transformation, §4.2.8 key_share
+    /// checks) are preserved verbatim; the pure module owns the
     /// algorithm while Context retains the `hrr_received = true` write after
     /// successful parse (handshake-ordering state stays in the shell).
     fn handleHelloRetryRequest(self: *Context, body: []const u8) !void {
@@ -3302,7 +3300,7 @@ pub const Context = struct {
         // SEC-092 (subsumes SEC-078) / NEWGAP-07 (= QUAL-387): track raw u16
         // extension types so duplicates are rejected per RFC 8446 §4.2 —
         // including duplicate UNKNOWN types (a known-types-only EnumSet let
-        // those bypass the gate). Matches server_hello_parsers.zig.
+        // those bypass the gate).
         var sh_seen: [tls13_full.MAX_EXTENSION_TYPES]u16 = undefined;
         var sh_seen_count: usize = 0;
         while (pos + 4 <= exts_end) {
@@ -3484,11 +3482,10 @@ pub const Context = struct {
     fn notifyMetadata(self: *Context) !void {
         if (self.flags.metadata_notified) return;
         if (self.callbacks.on_handshake_metadata) |cb| {
-            // QUAL-110 (by-design): Metadata callback errors are intentionally logged
-            // and not propagated. The on_handshake_metadata callback is informational --
-            // a failure to process metadata (e.g., ALPN logging) should not abort a
-            // valid handshake. This differs from security-critical callbacks like
-            // on_sct_list which correctly propagate errors.
+            // QUAL-110: an error of this callback does not end the handshake, unlike
+            // one of on_sct_list. It only informs. Without a log sink
+            // (quic_logger.setTestSink) nobody learns of the error, so a callback
+            // that wants to refuse the connection has to close it.
             cb(self, self.metadataView()) catch |err| {
                 logger.debugPrint("[TLS] on_handshake_metadata callback error: {}\n", .{err});
             };
@@ -4175,63 +4172,8 @@ pub const Context = struct {
 };
 
 // ============================================================================
-// PSK Extension Round-Trip Tests (GAP-001/GAP-002)
+// Early secret (RFC 8446 §7.1)
 // ============================================================================
-//
-// QUAL-317: supported_versions / PSK pure-byte parsers moved to
-// src/tls13/context/server_hello_parsers.zig. The integration tests below
-// still live here because they exercise tls13_full.buildServerHello end-to-end.
-
-test "RFC 8446 §4.2.11: ServerHello with PSK extension round-trip" {
-    // Build a ServerHello WITH PSK extension, then parse it back
-    const allocator = std.testing.allocator;
-    var server_random: [32]u8 = undefined;
-    // SEC-074: fail-closed entropy (replaces unchecked getrandom).
-    entropy.fillRandom(&server_random);
-    const key_data = &[_]u8{0x42} ** 32;
-
-    const sh = try tls13_full.buildServerHello(
-        allocator,
-        server_random,
-        .TLS_AES_128_GCM_SHA256,
-        .x25519,
-        key_data,
-        null,
-        null,
-        0, // PSK index 0
-    );
-    defer allocator.free(sh);
-
-    // Parse and verify PSK extension is present with correct index
-    const psk_idx = try server_hello_parsers.parsePskExtension(sh);
-    try std.testing.expect(psk_idx != null);
-    try std.testing.expectEqual(@as(u16, 0), psk_idx.?);
-}
-
-test "RFC 8446 §4.2.11: ServerHello without PSK extension returns null" {
-    // Build a ServerHello WITHOUT PSK extension, then parse it back
-    const allocator = std.testing.allocator;
-    var server_random: [32]u8 = undefined;
-    // SEC-074: fail-closed entropy (replaces unchecked getrandom).
-    entropy.fillRandom(&server_random);
-    const key_data = &[_]u8{0x42} ** 32;
-
-    const sh = try tls13_full.buildServerHello(
-        allocator,
-        server_random,
-        .TLS_AES_128_GCM_SHA256,
-        .x25519,
-        key_data,
-        null,
-        null,
-        null, // No PSK
-    );
-    defer allocator.free(sh);
-
-    // Parse and verify PSK extension is NOT present
-    const psk_idx = try server_hello_parsers.parsePskExtension(sh);
-    try std.testing.expect(psk_idx == null);
-}
 
 test "RFC 8446 §4.2.11: PSK early_secret derived from PSK when server selects it" {
     // Verify that deriving early_secret with a PSK produces a different result
@@ -4259,31 +4201,6 @@ test "RFC 8446 §4.2.11: Non-PSK handshake early_secret unchanged (regression)" 
         0xe1, 0xb2, 0x2e, 0x10, 0xf1, 0x70, 0xf9, 0x2a,
     };
     try std.testing.expectEqualSlices(u8, &expected, early.slice());
-}
-
-test "RFC 8446 §4.2.11: ServerHello PSK index non-zero round-trip" {
-    // Verify PSK index 5 round-trips correctly through build+parse
-    const allocator = std.testing.allocator;
-    var server_random: [32]u8 = undefined;
-    // SEC-074: fail-closed entropy (replaces unchecked getrandom).
-    entropy.fillRandom(&server_random);
-    const key_data = &[_]u8{0x42} ** 32;
-
-    const sh = try tls13_full.buildServerHello(
-        allocator,
-        server_random,
-        .TLS_AES_128_GCM_SHA256,
-        .x25519,
-        key_data,
-        null,
-        null,
-        5, // PSK index 5
-    );
-    defer allocator.free(sh);
-
-    const psk_idx = try server_hello_parsers.parsePskExtension(sh);
-    try std.testing.expect(psk_idx != null);
-    try std.testing.expectEqual(@as(u16, 5), psk_idx.?);
 }
 
 // ============================================================================

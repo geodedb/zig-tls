@@ -1,6 +1,6 @@
 //! RFC 8446 §4.2.1: a server negotiates TLS 1.3 only with a client that offers
-//! it in supported_versions. A client's own check of the ServerHello: the
-//! inline tests of src/tls13/context/server_hello_parsers.zig.
+//! it in supported_versions. A client's own check of the ServerHello:
+//! tests/security/server_hello_rules.zig.
 
 const std = @import("std");
 const testing = std.testing;

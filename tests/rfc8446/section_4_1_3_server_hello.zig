@@ -1,8 +1,8 @@
 //! RFC 8446 §4.1.3: the ServerHello that a server sends, read from its bytes,
 //! and the client's downgrade check.
 //!
-//! What else a client refuses in one: src/tls13/context/server_hello_parsers.zig,
-//! tests/tls13_handshake_tests.zig and tests/security.
+//! What else a client refuses in one: tests/security/server_hello_rules.zig and
+//! tests/tls13_handshake_tests.zig.
 
 const std = @import("std");
 const testing = std.testing;
