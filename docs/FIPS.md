@@ -49,21 +49,11 @@ module-dedup bug.
 
 ### Lazy `fips` dependency wiring
 
-In this workspace the `fips` package has **no git remote yet**, so it is wired
-as a LOCAL PATH dependency in `build.zig.zon`:
-
-```zig
-.fips = .{ .path = "../../../../../devnw/zig/fips", .lazy = true },
-```
-
-(`.path` is relative to the realpath build root.) `.lazy = true` keeps it out of
-the `-Dfips=false` build entirely — `b.lazyDependency("fips", ...)` only resolves
-it under `-Dfips=true`. The eventual production form (once the repo has a remote
-plus a tag) is the git+https lazy dep documented inline in `build.zig.zon`:
-
-```zig
-.fips = .{ .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.0#<commit-sha>", .hash = "<zig-package-hash>", .lazy = true }
-```
+`fips` is a lazy git dependency in `build.zig.zon`, pinned by tag, commit and
+hash (currently v0.1.4). `.lazy = true` keeps it out of the `-Dfips=false`
+build entirely: `b.lazyDependency("fips", ...)` only resolves it under
+`-Dfips=true`. Keep the pin aligned with `quic`, so that both share one provider
+module.
 
 ## 3. Behavior changes forced under `-Dfips=true`
 
@@ -150,9 +140,10 @@ provider via its `make deps` target (always-latest OpenSSL + `enable-fips` +
 FIPS provider must be loaded and self-tested at runtime; `fips.assertActive()`
 hard-fails otherwise. `tls` invokes this self-test from `Context.init` (the
 library entry point every consumer reaches), so a `-Dfips=true` consumer
-triggers the mandated provider self-test through normal library use. CI wires
-`make deps` through the ci-catalog `zig-fips-build` component before the
-`test-fips` job (see `.gitlab-ci.yml`).
+triggers the mandated provider self-test through normal library use. In CI the
+`test-fips` job runs `zig build provision-fips -Dfips=true`, which builds the
+provider from the pinned dependency with OpenSSL 3.6.5 (`OPENSSL_VERSION` in
+`.gitlab-ci.yml`), and then `make test-dual`.
 
 ## 8. Classical certificate-CHAIN signature verification under `-Dfips=true`
 

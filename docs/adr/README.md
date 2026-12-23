@@ -55,4 +55,6 @@ rejected.
 | ADR  | Title                                                               | Status                |
 |------|---------------------------------------------------------------------|-----------------------|
 | 0001 | Engine module deprecation                                           | Accepted              |
-| 0002 | [ECDSA-P256 performance strategy](./0002-ecdsa-p256-performance.md) | Proposed (2026-04-21) |
+| 0002 | [ECDSA-P256 performance strategy](./0002-ecdsa-p256-performance.md) | Accepted (2026-04-27) |
+| 0003 | [Coverage instrumentation tooling](./0003-coverage-tooling.md)       | Accepted (2026-04-27) |
+| 0004 | [Context decomposition](./0004-context-decomposition.md)            | Accepted (2026-04-20) |
