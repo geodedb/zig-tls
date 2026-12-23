@@ -1653,18 +1653,24 @@ pub const Context = struct {
 
         // RFC 8446 §4.4.3: Client selects a signature scheme from the
         // CertificateRequest's signature_algorithms that it supports.
-        self.negotiated_signature = null;
-        for (self.config.supported_signature_schemes) |ours| {
-            for (cr_parsed.signature_algorithms) |theirs| {
-                if (ours == theirs) {
-                    self.negotiated_signature = ours;
-                    break;
-                }
-            }
-            if (self.negotiated_signature != null) break;
-        }
+        self.negotiated_signature = self.chooseSigningScheme(self.config.client_cert_der, cr_parsed.signature_algorithms);
 
         traceHandshake("Client: Received CertificateRequest from server\n", .{});
+    }
+
+    /// The scheme to sign with, given our certificate and what the peer accepts
+    /// (RFC 8446 §4.4.3): one that fits the certificate's key. For a certificate
+    /// whose key type is unknown it is the first shared scheme.
+    fn chooseSigningScheme(
+        self: *Context,
+        cert_der: ?[]const u8,
+        accepted: []const tls13_full.SignatureScheme,
+    ) ?tls13_full.SignatureScheme {
+        const ours = self.config.supported_signature_schemes;
+        const der = cert_der orelse return cipher_negotiation.chooseSignatureScheme(accepted, ours);
+        const fitting = cert_handlers.schemeForCertificate(self.allocator, der) orelse
+            return cipher_negotiation.chooseSignatureScheme(accepted, ours);
+        return cipher_negotiation.chooseSignatureScheme(accepted, if (std.mem.indexOfScalar(tls13_full.SignatureScheme, ours, fitting) != null) &.{fitting} else &.{});
     }
 
     /// KeyUpdate handler. RFC 8446 §4.6.3 — only at Application level, and
@@ -2363,6 +2369,13 @@ pub const Context = struct {
         var psk_selection = try self.selectPsk(ch_view);
         defer if (psk_selection) |*sel| secureZero(u8, &sel.early_secret.bytes);
         const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
+        // Only a server that authenticates with its certificate has to sign.
+        if (psk_selection == null) {
+            self.negotiated_signature = self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
+                logger.err("[TLS-HRR] negotiate NoSignatureScheme (key_type): no scheme the client accepts fits the server certificate", .{});
+                return HandshakeError.NoSignatureScheme;
+            };
+        }
         const selected_psk_index: ?u16 = if (psk_selection) |sel| sel.selected_index else null;
 
         return .{
@@ -3134,7 +3147,10 @@ pub const Context = struct {
         if (self.client_cert_requested) {
             const request_context = if (self.client_cert_request_context) |ctx| ctx else &[_]u8{};
 
-            if (self.config.client_cert_der) |cert_der| {
+            // RFC 8446 §4.4.2: without a suitable certificate, send none. That
+            // includes one whose key fits no scheme the server accepts.
+            const suitable = if (self.negotiated_signature != null) self.config.client_cert_der else null;
+            if (suitable) |cert_der| {
                 // Client has a certificate: send Certificate with the cert
                 const cert_entries = [_]tls13_full.CertificateEntryData{.{ .cert = cert_der }};
                 const cert_body = try tls13_full.buildCertificate(self.scratch_arena.allocator(), request_context, &cert_entries);
@@ -3178,13 +3194,13 @@ pub const Context = struct {
                     traceHandshake("Client: Sent CertificateVerify for mTLS\n", .{});
                 }
             } else {
-                // No client certificate configured: send empty Certificate (RFC 8446 §4.4.2)
+                // No suitable client certificate: send empty Certificate (RFC 8446 §4.4.2)
                 const cert_body = try tls13_full.buildCertificate(self.scratch_arena.allocator(), request_context, &[_]tls13_full.CertificateEntryData{});
 
                 // PERF-038: Use appendOutboundFramed instead of encodeHandshake.
                 try self.appendOutboundFramed(.Handshake, .certificate, cert_body, true);
 
-                traceHandshake("Client: Sent empty Certificate (no client cert configured)\n", .{});
+                traceHandshake("Client: Sent empty Certificate (no suitable client cert)\n", .{});
             }
         }
 
