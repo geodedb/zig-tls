@@ -203,6 +203,11 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
         else
             null;
         if (psk_bytes_opt) |psk_bytes| {
+            // Derive early secret (RFC 8446 §7.1), HKDF-Extract(0, psk), now: the
+            // embedder may reuse the memory of the PSK in its next callback.
+            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
+            defer secureZero(u8, &early_secret.bytes);
+
             // RFC 8446 §4.2.11.1: the wire age only means something together
             // with the ticket's age_add; §4.2.11: it is ignored for external PSKs.
             const ticket: ?early_data.TicketInfo = if (is_external_psk)
@@ -217,10 +222,7 @@ pub fn selectPsk(input: PskInput) !?PskOutput {
             // RFC 8446 §4.2.11: Binder validation
             // NOTE: Without ticket_info, the lookup callback MUST have validated the ticket lifetime itself
 
-            // 1. Derive early secret and binder key (RFC 8446 §7.1)
-            // early_secret = HKDF-Extract(0, psk)
-            var early_secret = key_derivation_mod.deriveEarlySecret(input.hash_kind, psk_bytes);
-            defer secureZero(u8, &early_secret.bytes);
+            // 1. Derive binder key (RFC 8446 §7.1)
             // binder_key = Derive-Secret(early_secret, "ext binder" | "res binder", "")
             // RFC 8446 §7.1: Use "ext binder" for external PSKs, "res binder" for resumption PSKs.
             var binder_key = key_derivation_mod.deriveBinderKey(input.hash_kind, &early_secret, is_external_psk);
