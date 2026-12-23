@@ -323,7 +323,10 @@ pub fn validateChainLeafAndIssuer(
             insecure,
             .server_auth,
             trust_store_override,
-        ) catch return HandshakeError.CertificateValidationFailed;
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => return HandshakeError.CertificateValidationFailed,
+        };
     };
 
     return validateWithAnchors(alloc, chain, now_unix, server_name, insecure, .server_auth, anchors) catch |e| switch (e) {
