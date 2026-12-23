@@ -1415,3 +1415,50 @@ test "a FIPS backend failure is an error, not undefined behaviour" {
         try testing.expectEqualSlices(u8, &([_]u8{0} ** 4), &opened);
     }
 }
+
+// Key copies in dead stack frames survive `wipe()`. The key and the scan range
+// are chosen so that only `init` can have put the key bytes there: the caller's
+// own result is wiped before the scan.
+var residue_key: [32]u8 = undefined;
+const residue_depth = 32 * 1024;
+
+noinline fn clearDeadStack() void {
+    var filler: [residue_depth]u8 = undefined;
+    crypto.secureZero(u8, &filler);
+}
+
+noinline fn initAndDiscard(suite: CipherSuite, key: []const u8, iv: []const u8) bool {
+    var result: RecordError!AeadCipher = AeadCipher.init(suite, key, iv, null);
+    const ok = if (result) |*cipher| cipher.usage.encrypted == 0 else |_| false;
+    crypto.secureZero(u8, std.mem.asBytes(&result));
+    return ok;
+}
+
+test "init leaves no copy of the key on the stack" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    for (&residue_key, 0..) |*byte, i| byte.* = @truncate(0xA7 +% i *% 0x3B);
+    const iv = [_]u8{0x22} ** 12;
+
+    inline for (.{ .{ CipherSuite.TLS_AES_128_GCM_SHA256, 16 }, .{ CipherSuite.TLS_AES_256_GCM_SHA384, 32 }, .{ CipherSuite.TLS_CHACHA20_POLY1305_SHA256, 32 } }) |case| {
+        if (comptime !(cb.fips_enabled and case[0] == .TLS_CHACHA20_POLY1305_SHA256)) {
+            clearDeadStack();
+            const ok = initAndDiscard(case[0], residue_key[0..case[1]], &iv);
+            // Scan the dead frames below this one. No calls in between, since
+            // a call would overwrite them.
+            var copies: usize = 0;
+            const top = asm (""
+                : [sp] "={rsp}" (-> usize),
+            );
+            var address = top - residue_depth / 2;
+            while (address < top) : (address += 1) {
+                const bytes: [*]const volatile u8 = @ptrFromInt(address);
+                var matched: usize = 0;
+                while (matched < 16 and bytes[matched] == residue_key[matched]) matched += 1;
+                if (matched == 16) copies += 1;
+            }
+            try testing.expect(ok);
+            try testing.expectEqual(@as(usize, 0), copies);
+        }
+    }
+}
