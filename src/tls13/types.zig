@@ -207,7 +207,8 @@ pub const HandshakeError = error{
     CertificateValidationFailed,
 
     /// OCSP response required but not provided by server.
-    /// RFC 6960 + RFC 8446 §4.4.2.1: OCSP stapling when require_ocsp=true.
+    /// RFC 6960 + RFC 8446 §4.4.2.1: OCSP stapling when require_ocsp=true, or
+    /// when the client asked for a staple and the certificate is must-staple.
     MissingOcspResponse,
 
     /// OCSP response validation failed (status revoked, bad signature, etc.).
@@ -333,7 +334,8 @@ pub const HandshakeError = error{
     /// RFC 8446 §4.2 MUST abort with `illegal_parameter`.
     ForbiddenExtension,
 
-    /// The server answered an extension the client did not send. RFC 8446 §4.2
+    /// The peer answered an extension we did not send, for example with a
+    /// staple or SCT list nobody asked for. RFC 8446 §4.2
     /// MUST abort with `unsupported_extension`.
     UnsolicitedExtension,
 

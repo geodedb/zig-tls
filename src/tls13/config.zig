@@ -310,8 +310,15 @@ pub const Config = struct {
     /// SHA-1 hash of its issuer, which the library does not accept. If that is
     /// all that is wrong with a staple, it counts as absent. The handshake then
     /// aborts only with `require_ocsp`, or if the certificate demands a staple
-    /// (must-staple, RFC 7633). A must-staple certificate without any staple is
-    /// accepted unless `require_ocsp` is set.
+    /// (must-staple, RFC 7633).
+    ///
+    /// The client asks for a staple (status_request, RFC 6066 §8) if this field
+    /// or `trusted_ct_logs` is set. Then a must-staple certificate without a
+    /// staple is refused. Otherwise the server had no chance to staple: such a
+    /// certificate is accepted, and a staple sent all the same ends the
+    /// handshake with `UnsolicitedExtension` (RFC 8446 §4.2). A server never
+    /// asks, so it refuses a staple with a client certificate and does not
+    /// enforce must-staple.
     require_ocsp: bool = false,
 
     /// Check the peer's leaf certificate against these DER CRLs (RFC 5280 §6.3).
@@ -342,6 +349,13 @@ pub const Config = struct {
     /// With `trusted_ct_logs`, the handshake aborts unless at least one SCT
     /// verifies.
     ///
+    /// The client asks for SCTs (signed_certificate_timestamp, RFC 6962 §3.3.1)
+    /// if this field, `trusted_ct_logs` or `on_sct_list` is set. Otherwise an
+    /// SCT list ends the handshake with `UnsolicitedExtension` (RFC 8446 §4.2).
+    ///
+    /// SCTs embedded in the certificate never count, and most public CAs
+    /// deliver them only that way: this field refuses such servers.
+    ///
     /// **Role:** Client only (validates server certificate transparency).
     ///
     /// **Interactions:** When `on_sct_list` is also set, the callback is invoked
@@ -363,10 +377,11 @@ pub const Config = struct {
     /// Most public CAs deliver SCTs only that way, so with `require_scts` such
     /// servers are refused.
     ///
-    /// On its own this field refuses nothing but a malformed list: set
+    /// On its own this field does not demand an SCT: set
     /// `require_scts`, which demands one SCT, or a stricter policy in
-    /// `on_sct_list` as well. A resumed (PSK) handshake has no certificate and
-    /// checks no SCTs.
+    /// `on_sct_list` as well. It also makes the client ask for a staple, with
+    /// the effects described at `require_ocsp`. A resumed (PSK) handshake has no
+    /// certificate and checks no SCTs.
     ///
     /// The library does not fetch or update log lists. The slices are borrowed
     /// and must outlive the Context.
