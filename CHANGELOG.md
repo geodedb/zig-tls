@@ -152,7 +152,19 @@ Each of these can refuse a peer that was accepted before:
   curve of the scheme (SEC1 may leave it out). Until now, the default build
   signed with the 32 bytes after the first `04 20` it found when it could not
   parse a P-256 key, for example with the seed of an Ed25519 key. The peer
-  refused that signature.
+  refused that signature. After the key only what the format allows may follow:
+  curve and public key in SEC1; attributes and, in version 1, a public key in
+  PKCS#8.
+- An endpoint whose own private key is malformed, or of another type or curve
+  than its certificate, fails with `BadKey` and the alert `internal_error` in
+  every build. The error was often one of the DER decoder, and the alert
+  `decode_error` blamed the peer.
+- A CertificateVerify whose scheme does not fit the certificate's key fails with
+  `InvalidSignature` (alert `decrypt_error`) in the standard build too. It was
+  `UnexpectedAlgorithm`, `UnsupportedCurve` or `InvalidEcPoint` with
+  `internal_error`.
+- A malformed NewSessionTicket fails with the parser's error, such as
+  `TrailingBytes`, and the alert `decode_error`. It was `UnexpectedMessage`.
 - Ed25519 private keys may be PKCS#8 version 1, which also carries the public
   key (RFC 5958). Bytes after the key are refused.
 - An OCSP response with a truncated `nextUpdate`, `certs` or hash algorithm is
@@ -213,6 +225,15 @@ Each of these can refuse a peer that was accepted before:
   `unsupported_extension` instead of `illegal_parameter`. For ALPN and early
   data the error is the new `HandshakeError.UnsolicitedExtension`.
 
+### Removed
+
+- **The parameter `salt_len` of `sig.rsa_pss_verify_sha256`.** It was ignored: the
+  salt always had to have 32 bytes, as in TLS 1.3. Delete the argument. For
+  another salt length use `x509.verifySignedData`.
+- `key_schedule.HkdfSha256` and `key_schedule.HkdfSha384`, aliases of standard
+  library types. Use `std.crypto.kdf.hkdf`, or `extractHash` and
+  `expandLabelHash`, which honor `-Dfips=true`.
+
 ### Fixed
 
 - A server resumes with a client that sends no `signature_algorithms`, or none
@@ -271,7 +292,8 @@ These valid peers were refused:
   sent, and peers that know only the root refused a certificate issued by an
   intermediate. An unusable list makes `Context.init` return the new
   `ConfigError.InvalidIntermediates`.
-- `x509.verifySignedData`, `Certificate.sig_algo` and `crl.CertificateList.algo`.
+- `x509.verifySignedData`, `Certificate.sig_algo`, `Certificate.tls_feature` and
+  `crl.CertificateList.algo`.
   Prefer `verifySignedData` to `verifyCertSig` and `verifySignatureWithSpki`,
   which see only the algorithm's OID and take RSA-PSS to mean SHA-256 with a
   32-byte salt.

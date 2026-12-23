@@ -76,6 +76,8 @@ SEC-093/094/095/096/097 → **SEC-098/099/100/101/102**. The cross-ref rows use
 | SEC-172 | Info | `src/tls13/messages/client_hello_handlers.zig` | The parser accepted bytes after the binders inside `pre_shared_key`. The handshake failed only at the binder. RFC 8446 §4.2.11. CWE-1286. | **Closed** 2026-12-23 — refused while parsing. |
 | SEC-173 | Low | `src/sig.zig` | If a P-256 private key could not be parsed, the default build signed with 32 bytes found by a pattern search, for example an Ed25519 seed. Up to v0.1.32 a client could cause that at a server with an Ed25519 certificate whose configuration also lists `ecdsa_secp256r1_sha256`. The peer refused the signature. CWE-1287. | **Closed** 2026-12-23 — only complete PKCS#8 and SEC1 keys of the right curve are accepted. |
 | SEC-174 | Info | `src/ocsp.zig` | A truncated optional field of an OCSP response counted as missing. Without `nextUpdate` the response is accepted for 24 hours. The responder signs the field, so only the CA could cause this. CWE-703. | **Closed** 2026-12-23 — refused as `MalformedResponse`. |
+| SEC-175 | Info | `src/ocsp.zig`, `src/x509.zig` | `mustStaple` searched the whole certificate for the bytes of the TLS feature OID. It missed an extension whose OID has a length in long form, and took the same bytes in another field for it. The CA signs all of them, so only the CA could cause this. RFC 7633. CWE-20. | **Closed** 2026-12-23 — `parseCert` records the extension, whatever it contains. |
+| SEC-176 | Info | `src/sig.zig` | The reader of our own ECDSA keys ignored what followed the fields it knows, even a misplaced second curve. Only a damaged or odd key file could cause this. CWE-1286. | **Closed** 2026-12-23 — only the optional fields of RFC 5915 and RFC 5958 may follow, in order. |
 
 ### SEC-079 / SEC-080 bundled rollups
 
@@ -304,8 +306,8 @@ forward-looking v0.3 hardening, not v0.2.0 vulnerabilities.
 | High      | 0    | 13     | 0        | 0               | 13    |
 | Medium    | 0    | 29     | 0        | 0               | 29    |
 | Low       | 1    | 43     | 4        | 1               | 49    |
-| Info      | 0    | 7      | 2        | 3               | 12    |
-| **Total** | **1** | **92** | **6**   | **4**           | **103** |
+| Info      | 0    | 9      | 2        | 3               | 14    |
+| **Total** | **1** | **94** | **6**   | **4**           | **105** |
 
 *Counts reflect Cycle 8 / Phase 22 follow-up sweep (2026-04-27):* **+5 SEC issues filed** (SEC-098 Medium, SEC-099 Medium [confidential, PoC-confirmed], SEC-100 Low, SEC-101 Low, SEC-102 Info → GitLab #334, #340, #345, #347, #349); **+2 cross-ref pointer rows** (SEC-103 → GAP-0143 Low, SEC-104 → GAP-0144 Medium; canonical = GAP-* per SEC-082/GAP-0135 precedent — counted as Open but no separate GitLab issue). Phase 22 prior: +2 Closed in same cycle (SEC-088, SEC-092). Cycle 7 / Phase 20 prior: +1 Closed (SEC-065 / SEC-085 — Config.persistent_anti_replay_store wired into 0-RTT accept path with fail-closed semantics). Cycle 6 / Phase 19 prior: +8 Closed (SEC-066, SEC-067, SEC-068, SEC-069, SEC-070, SEC-071, SEC-072, SEC-073).
 
