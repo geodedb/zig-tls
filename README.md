@@ -1,6 +1,6 @@
 # ztls
 
-A **TLS 1.3** implementation for QUIC written in Zig, strictly adhering to RFC 8446 (TLS 1.3) and RFC 9001 (QUIC-TLS).
+A **TLS 1.3** implementation for QUIC and TCP written in Zig, strictly adhering to RFC 8446 (TLS 1.3) and RFC 9001 (QUIC-TLS).
 
 ## Status
 
@@ -24,7 +24,7 @@ record.
 ✅ **RFC Compliant** - Implements TLS 1.3 (RFC 8446) and QUIC-TLS (RFC 9001)
 ✅ **Few Dependencies** - The Zig standard library plus the `thread_pool` package; `-Dfips=true` also needs the `fips` package and OpenSSL
 ✅ **Interop Tested** - Conformance tests against BoringSSL and OpenSSL
-✅ **QUIC Native** - Designed for QUIC integration, no traditional record layer
+✅ **QUIC Native** - Designed for QUIC integration; `Config.transport_mode = .tls` runs the handshake over TCP records
 ✅ **Tested** - Unit tests, RFC test vectors and conformance tests
 
 ## Quick Start
@@ -173,6 +173,10 @@ The client needs a trust anchor: set `Config.trusted_ca_der` or install a
 callback with `tls.x509.setTrustStore`. The callback sees only keys, so it must
 trust only unconstrained roots.
 
+Revoked certificates are accepted unless you set `Config.crls_der` or
+`Config.require_ocsp`. See [docs/API.md](docs/API.md) for plain TLS, mTLS,
+session resumption and 0-RTT.
+
 ## Architecture
 
 ### Design Principles
@@ -262,10 +266,10 @@ make clean build
 - HKDF key schedule, including HKDF-Expand-Label (RFC 8446 §7, RFC 9001 §5.1)
 - AEAD record protection (AES-GCM, ChaCha20-Poly1305)
 - X.509 certificate parsing and chain validation
-- OCSP staple validation and SCT list parsing
+- OCSP staple validation, SCT signature verification and CRL checks of the leaf, all off by default
 - Signature verification (ECDSA, RSA-PSS, Ed25519)
 - Alert protocol
-- 0-RTT anti-replay
+- 0-RTT with an anti-replay store, off by default
 - QUIC integration interfaces
 
 ### 🚧 Future Work

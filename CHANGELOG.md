@@ -39,8 +39,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The handshake secret is wiped once the application secrets exist.
 - A server keeps at most 64 ALPN names of a ClientHello.
 
+#### Certificate validation
+
+Each of these can refuse a peer that was accepted before:
+
+- With `Config.trusted_ca_der`, the path must end in one of the listed
+  certificates. Any certificate with the key of a listed one was trusted, so a
+  listed sub-CA could sign itself under another name and escape its name
+  constraints and those of its root.
+- A self-signed peer must send the listed certificate itself. If it renews its
+  certificate, even with the same key, add the new one to `trusted_ca_der`
+  before the peer starts to use it, and remove the old one afterwards.
+- Name constraints also cover names with a trailing dot, which match no server
+  name, and IPv4-mapped IPv6 addresses, which must be allowed as IPv4 too.
+- A BIT STRING whose unused bits are not zero is malformed. In a key usage they
+  counted as granted.
+- An IP address as server name must be in an iPAddress SAN. DNS names and the
+  CN no longer match it; `*.0.2.1` matched 192.0.2.1.
+- The CN is used only if the certificate has no SAN extension at all.
+- Each certificate's issuer must be the next one's subject. Names compare by
+  RFC 5280 section 7.1, ignoring ASCII case, extra spaces and the string type,
+  also for trust anchors.
+- Name constraints cover IP addresses, directory names, wildcard names and every
+  SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
+  not evaluated, such as an email address, is refused.
+- An intermediate's extended key usage limits what it can issue, and the root's
+  path length is enforced. Self-issued CAs do not count toward a path length.
+- `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
+  policy tree is not computed. So are policy mappings to or from anyPolicy
+  (`InvalidPolicyMapping`).
+- An RSA-PSS signature whose parameters are missing, malformed or name something
+  other than what was signed is refused. The parameters were ignored.
+- A certificate or CRL whose inner and outer signature algorithms differ does
+  not parse, nor does a certificate with a malformed extension that the library
+  reads or without a readable signature.
+- In FIPS mode an ML-DSA issuer key must hold a key of that algorithm.
+
 ### Changed
 
+- New errors. An exhaustive `switch` over these sets no longer compiles until it
+  handles them:
+  - `HandshakeError`: `UnsolicitedExtension`, `CertificateRevoked`,
+    `CrlValidationFailed` and `SctVerificationFailed`.
+  - Functions of `record.AeadCipher`: `CryptoBackendFailure`. It is in the set in
+    every build, but only a FIPS provider can cause it.
+  - `ocsp.OcspError` and `ocsp.ComputeDigestError`: `DigestFailed`.
+  - `ocsp.OcspError`: `Sha1CertId`.
+  - `crl.CheckError`: `CrlIssuerNotAuthorized` and `CrlUnsupported`.
+  - `sct.SctError`: `OutOfMemory`.
+- `x509.parseCertSignature` also returns `algo`, the whole AlgorithmIdentifier.
+- Two promises for later versions: the mapping from errors to alerts
+  (`alert.fromHandshakeError`) stays public, and the callback
+  `on_ticket_info` stays optional.
 - Decoding transport parameters fails if one appears twice or if bytes follow an
   integer value (RFC 9000 section 7.4).
 - `sendKeyUpdate` fails with `UnexpectedMessage` until the handshake is complete.
@@ -89,43 +139,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `expandLabelHash` returns an error for more than 65535 bytes of output. It
   panicked, or used a wrong length in ReleaseFast.
 
-### Certificate validation
-
-Each of these can refuse a peer that was accepted before:
-
-- With `Config.trusted_ca_der`, the path must end in one of the listed
-  certificates. Any certificate with the key of a listed one was trusted, so a
-  listed sub-CA could sign itself under another name and escape its name
-  constraints and those of its root.
-- A self-signed peer must send the listed certificate itself. If it renews its
-  certificate, even with the same key, add the new one to `trusted_ca_der`
-  before the peer starts to use it, and remove the old one afterwards.
-- Name constraints also cover names with a trailing dot, which match no server
-  name, and IPv4-mapped IPv6 addresses, which must be allowed as IPv4 too.
-- A BIT STRING whose unused bits are not zero is malformed. In a key usage they
-  counted as granted.
-- An IP address as server name must be in an iPAddress SAN. DNS names and the
-  CN no longer match it; `*.0.2.1` matched 192.0.2.1.
-- The CN is used only if the certificate has no SAN extension at all.
-- Each certificate's issuer must be the next one's subject. Names compare by
-  RFC 5280 section 7.1, ignoring ASCII case, extra spaces and the string type,
-  also for trust anchors.
-- Name constraints cover IP addresses, directory names, wildcard names and every
-  SAN entry. A sub-CA cannot widen them. A name of a constrained form that is
-  not evaluated, such as an email address, is refused.
-- An intermediate's extended key usage limits what it can issue, and the root's
-  path length is enforced. Self-issued CAs do not count toward a path length.
-- `requireExplicitPolicy` is refused (`ExplicitPolicyUnsupported`), because the
-  policy tree is not computed. So are policy mappings to or from anyPolicy
-  (`InvalidPolicyMapping`).
-- An RSA-PSS signature whose parameters are missing, malformed or name something
-  other than what was signed is refused. The parameters were ignored.
-- A certificate or CRL whose inner and outer signature algorithms differ does
-  not parse, nor does a certificate with a malformed extension that the library
-  reads or without a readable signature.
-- In FIPS mode an ML-DSA issuer key must hold a key of that algorithm.
-
-These accept valid peers that were refused:
+These valid peers were refused:
 
 - RSA-PSS signatures on certificates, CRLs and OCSP responses may use SHA-384 or
   SHA-512, or a salt shorter than the digest. The FIPS build still needs a salt
@@ -152,6 +166,12 @@ These accept valid peers that were refused:
 - `zero_rtt.AntiReplayStore` and `replay_period_ms`: an anti-replay store for
   all connections of a server.
 - `ClientHello.key_share_empty`.
+- `record.AeadCipher.initInPlace`: like `init`, without another copy of the key.
+- `crl.requireNotRevoked`: the CRL check of the handshake.
+- `sct.verify` with `sct.LogKey` and `sct.SignedEntry`, `ocsp.findSctList` and
+  `ocsp.mustStaple`.
+- `x509.namesMatch`, `x509.checkIpNameConstraints`,
+  `x509.NameConstraints.deinit` and `sig.rsaKeySizeAccepted`.
 
 ## [0.1.32] - 2026-12-22
 
@@ -389,6 +409,14 @@ These accept valid peers that were refused:
 - Replace `ztls.parallel.verifyRsaPssWithHash(Sha256, in, alloc)` with `ztls.sig.rsaPssVerifyGeneric(Sha256, spki, msg, sig, alloc)` (single-shot) or hand-roll a thread pool driver around the same call.
 - Replace `ztls.parallel.parallelCertificateValidate` with serial `ztls.x509.validateChain` calls or your own pool driver.
 - `getPool` / `deinitPool` callers should remove the calls; there is no global pool to free anymore.
+
+## [0.1.2] - 2026-04-21
+
+### Removed (BREAKING)
+
+- `tls13.Engine`, `TicketStore`, `TicketEntry`, `encodeMinimalClientHello` and
+  `encodeMinimalServerHello`. Use `tls13.Context`; see
+  `docs/ENGINE_TO_CONTEXT_MIGRATION.md`.
 
 ## [0.1.1] - 2026-04-27
 

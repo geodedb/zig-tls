@@ -21,7 +21,7 @@ This guide covers how to migrate from Engine to Context.
 | `Engine.init(allocator, role)` | `Context.init(config, callbacks)` | Context uses Config struct instead of individual setters |
 | `Engine.deinit()` | `Context.deinit()` | Same lifecycle semantics |
 | `Engine.onCryptoRecv(data)` | `Context.processCrypto(level, data)` | Context requires encryption level |
-| `Engine.flushCrypto(allocator)` | Read from `Context.streams` outbound buffers | Context does not copy; caller reads outbound directly |
+| `Engine.flushCrypto(allocator)` | `Context.pollCrypto(allocator, level)` | One call per encryption level; `error.NothingToRead` when empty; the allocator must be `Config.allocator` |
 | `Engine.handshakeComplete()` | `Context.handshakeComplete()` | Same semantics |
 | `Engine.setServerName(name)` | `config.server_name = name` | Set at construction via Config |
 | `Engine.setServerCertificate(cert, key, alg)` | `config.server_cert_der = cert; config.server_key_der = key` | Algorithm inferred from key type |
@@ -29,7 +29,7 @@ This guide covers how to migrate from Engine to Context.
 | `Engine.setTransportParameters(tp)` | `config.quic_transport_parameters = tp` | Or call `Context.setTransportParameters()` |
 | `engine.peer_tp` (direct field access) | `Callbacks.on_handshake_metadata` | Peer transport params delivered via callback |
 | `engine.alpn` (direct field access) | `Callbacks.on_handshake_metadata` | Negotiated ALPN delivered via callback |
-| `engine.tickets` (TicketStore) | `Callbacks.on_session_ticket` | Tickets delivered via callback (WIP) |
+| `engine.tickets` (TicketStore) | `Callbacks.on_session_ticket` | Tickets delivered via callback; storing them is up to the application |
 | `engine.peer_finished_cb` | `Callbacks.on_peer_finished` | Same concept, different registration |
 
 ## Key Behavioral Differences
@@ -77,7 +77,8 @@ const callbacks = Callbacks{
 };
 var ctx = try Context.init(config, callbacks);
 try ctx.processCrypto(.Initial, data);
-// Results delivered via callbacks automatically
+// Secrets and events arrive via callbacks; fetch the bytes to send yourself
+const out = try ctx.pollCrypto(allocator, .Handshake);
 ```
 
 ### 3. Encryption Levels
@@ -96,13 +97,13 @@ Engine uses boolean flags (`peer_cert_ok`, `handshake_failed`) and some errors a
 
 ### 5. Message Format
 
-Engine supports both "minimal" (testing) and "standard" (real TLS) message formats. Context auto-detects the format but is designed primarily for standard RFC 8446 messages.
+Engine supports both "minimal" (testing) and "standard" (real TLS) message formats. Context supports only standard RFC 8446 messages.
 
 ## What's Only in Engine
 
-These features exist only in Engine and have no direct Context equivalent:
+These features existed only in Engine and have no direct Context equivalent:
 
-- **NewSessionTicket with full PSK derivation**: Engine processes NewSessionTicket messages and derives resumption PSK internally via `TicketStore`. Context has partial support (`on_session_ticket` callback is defined but not fully wired).
+- **NewSessionTicket with full PSK derivation**: Engine processes NewSessionTicket messages and derives resumption PSK internally via `TicketStore`. Context passes the parsed ticket to `on_session_ticket` and derives no PSK from it.
 
 - **Minimal message format**: Engine supports a simplified message encoding used by early tests. Context focuses on standard RFC 8446 encoding.
 
@@ -115,9 +116,9 @@ These features exist only in Context:
 - **Callback-based API**: Event-driven integration with QUIC stack via `Callbacks`.
 - **mTLS support**: Full mutual TLS with `request_client_cert`, `client_cert_der`, `client_key_der` configuration.
 - **OCSP stapling validation**: `require_ocsp` in Config, with OCSP response parsing.
-- **SCT validation**: `require_scts` and `on_sct_list` callback for Certificate Transparency.
+- **SCT validation**: `require_scts`, `trusted_ct_logs` and the `on_sct_list` callback for Certificate Transparency.
 - **HelloRetryRequest (HRR)**: Full server-side HRR with cookie generation and client-side HRR handling.
-- **0-RTT anti-replay**: Lazy-allocated `AntiReplayWindow` with `zero_rtt_limits` configuration.
+- **0-RTT anti-replay**: `persistent_anti_replay_store` and `zero_rtt_limits` configuration.
 - **PSK/resumption support**: External PSK and ticket-based resumption via Config fields.
 - **QUIC transport parameter validation**: Per-role validation rejecting invalid transport parameters.
 - **Encryption level tracking**: Per-level CRYPTO buffers for proper QUIC integration.
@@ -130,7 +131,7 @@ These features exist only in Context:
    - `on_handshake_metadata` for ALPN and transport parameters
    - `on_handshake_complete` for handshake completion
 3. Replace `engine.onCryptoRecv(data)` with `ctx.processCrypto(level, data)`, passing the correct encryption level.
-4. Replace `engine.flushCrypto(allocator)` with reading from Context's outbound CRYPTO buffers.
+4. Replace `engine.flushCrypto(allocator)` with `ctx.pollCrypto(allocator, level)`, for each level.
 5. Move `setServerName`, `setServerCertificate`, `setAllowInsecure` calls into Config fields.
 6. Replace direct field access (`engine.peer_tp`, `engine.alpn`) with callback-based delivery.
 7. Add mTLS, OCSP, SCT configuration if needed (new capabilities).
@@ -138,4 +139,4 @@ These features exist only in Context:
 
 ## Recommendation
 
-Use Context for all new code. Engine remains available for existing tests that rely on its simplified interface, but should not be used for production QUIC integration.
+Use Context. Engine no longer exists.
