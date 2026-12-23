@@ -8,8 +8,10 @@
 //! subset of RFC 6960 required for TLS 1.3 server authentication:
 //! - Parses OCSPResponse and BasicOCSPResponse structures (ASN.1 DER)
 //! - Validates response status (successful) and SingleResponse certStatus
-//! - Matches CertID against the leaf certificate (issuer name/key hash, serial)
-//! - Enforces freshness via producedAt / thisUpdate / nextUpdate
+//! - Matches CertID against the leaf certificate (issuer name/key hash, serial).
+//!   A SHA-1 CertID is not checked and gives `Sha1CertId`
+//! - Enforces freshness via producedAt / thisUpdate / nextUpdate; a response
+//!   without nextUpdate expires 24 hours after thisUpdate
 //! - Verifies BasicOCSPResponse signature with issuer or delegated responder
 //! - Validates delegated responder certificate EKU (id-kp-OCSPSigning)
 //!
@@ -41,6 +43,16 @@ const max_clock_skew: i64 = 300; // 5 minutes
 /// Maximum tolerated age past nextUpdate before considering response stale.
 const max_stale: i64 = 900; // 15 minutes grace period beyond nextUpdate
 
+/// Maximum age (seconds since thisUpdate) of a response without nextUpdate.
+/// RFC 6960 §4.2.2.1: an absent nextUpdate means newer status is available all
+/// the time. It does not mean the response never expires; without a limit, a
+/// "good" response saved before a revocation could be stapled forever.
+pub const max_age_without_next_update: i64 = 24 * 60 * 60;
+
+/// How many certificates in a response may be tried as its signer. Each costs up
+/// to two signature checks, and the peer chooses how many it sends.
+const max_signer_candidates = 4;
+
 /// Errors that can arise during OCSP validation.
 pub const OcspError = error{
     MalformedResponse,
@@ -60,15 +72,21 @@ pub const OcspError = error{
     ResponderCertInvalid,
     ResponderMissingEku,
     ResponderSignatureInvalid,
+    /// The crypto backend could not compute a CertID hash.
+    DigestFailed,
+    /// The response is fine, but identifies the certificate only by a SHA-1
+    /// CertID, which this module does not check. It says nothing about the
+    /// certificate: treat it as if there were no response.
+    Sha1CertId,
 };
 
 pub const HashAlg = enum { sha1, sha256, sha384, sha512 };
 
 /// Issuer certificate information for OCSP validation.
-/// Contains both the parsed certificate and its DER encoding.
 pub const IssuerInfo = struct {
     cert: *const x509.Certificate,
-    der: []const u8,
+    /// Not used by the validation; may be left empty.
+    der: []const u8 = &.{},
 };
 
 pub fn hashAlgFromOid(oid: []const u8) OcspError!HashAlg {
@@ -90,6 +108,8 @@ pub fn hashAlgFromOid(oid: []const u8) OcspError!HashAlg {
 /// SHA-1 is deprecated (CWE-328) and removed from std.crypto.
 pub const ComputeDigestError = error{
     Sha1NotSupported,
+    /// The crypto backend failed, which a FIPS provider can do.
+    DigestFailed,
 };
 
 pub fn computeDigest(alg: HashAlg, data: []const u8, out: *[64]u8) ComputeDigestError![]const u8 {
@@ -108,15 +128,15 @@ pub fn computeDigest(alg: HashAlg, data: []const u8, out: *[64]u8) ComputeDigest
         // validated provider under -Dfips=true. The seam's one-shot returns
         // the digest length, which equals the output-slice length we return.
         .sha256 => {
-            const n = backend.Hash.digest(.sha256, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha256, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
         .sha384 => {
-            const n = backend.Hash.digest(.sha384, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha384, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
         .sha512 => {
-            const n = backend.Hash.digest(.sha512, data, out[0..]) catch unreachable;
+            const n = backend.Hash.digest(.sha512, data, out[0..]) catch return ComputeDigestError.DigestFailed;
             return out[0..n];
         },
     }
@@ -147,11 +167,13 @@ pub fn ensureResponseTypeBasic(oid: []const u8) OcspError!void {
     }
 }
 
+/// The first certificate in the content of a `SEQUENCE OF Certificate`, as
+/// complete DER (header included), ready for `x509.parseCert`.
 pub fn extractCertFromSequence(seq: []const u8) OcspError!?[]const u8 {
     var dec = asn1.Decoder.init(seq);
     const cert_tlv = dec.readTLV() catch return OcspError.MalformedResponse;
     if (asn1.tagClass(cert_tlv.tag) != .universal or asn1.tagNumber(cert_tlv.tag) != 16) return OcspError.MalformedResponse;
-    return cert_tlv.val[0..cert_tlv.val.len]; // value already sequence content
+    return seq[0..dec.off];
 }
 
 /// SEC-026: Defense-in-depth constant-time comparison for OCSP data matching.
@@ -188,8 +210,76 @@ pub fn validateStapledResponse(
 
     const decoded = try decodeResponseBytes(response);
     const parsed = try parseResponseData(decoded.response_data_der, now_unix);
-    try matchSingleResponse(parsed.responses_seq, leaf, issuer, now_unix);
+    matchSingleResponse(parsed.responses_seq, leaf, issuer, now_unix) catch |err| {
+        // A caller may let `Sha1CertId` pass, so nothing else may be wrong.
+        if (err == OcspError.Sha1CertId) try verifySignerChain(allocator, decoded, issuer, now_unix);
+        return err;
+    };
     try verifySignerChain(allocator, decoded, issuer, now_unix);
+}
+
+/// Whether the certificate demands a staple (RFC 7633, "must-staple").
+///
+/// Looks for the TLS feature extension without reading its contents, so any
+/// feature counts. That errs on the strict side.
+pub fn mustStaple(leaf: *const x509.Certificate) bool {
+    const id_pe_tlsfeature = [_]u8{ 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
+    return std.mem.indexOf(u8, leaf.tbs, &id_pe_tlsfeature) != null;
+}
+
+/// The SCT list (RFC 6962 §3.3) that `response` carries for `leaf`, without
+/// its outer length field, as `sct.parseList` takes it. Null if there is none.
+///
+/// This only finds the list. Call `validateStapledResponse` first: nothing in
+/// the response is trustworthy before that. The SCTs are UNVERIFIED either way.
+pub fn findSctList(response: []const u8, leaf: *const x509.Certificate, now_unix: i64) OcspError!?[]const u8 {
+    const decoded = try decodeResponseBytes(response);
+    const parsed = try parseResponseData(decoded.response_data_der, now_unix);
+    var responses = asn1.Decoder.init(parsed.responses_seq);
+    while (responses.off < parsed.responses_seq.len) {
+        const single = responses.readSequence() catch return OcspError.MalformedResponse;
+        if (try sctListOfSingleResponse(single, leaf)) |list| return list;
+    }
+    return null;
+}
+
+/// The SCT list in the singleExtensions of one SingleResponse for `leaf`.
+fn sctListOfSingleResponse(single: []const u8, leaf: *const x509.Certificate) OcspError!?[]const u8 {
+    var dec = asn1.Decoder.init(single);
+    const cert_id = dec.readSequence() catch return OcspError.MalformedResponse;
+    var id_dec = asn1.Decoder.init(cert_id);
+    for (0..3) |_| _ = id_dec.readTLV() catch return OcspError.MalformedResponse; // hashes
+    const serial = id_dec.readTLV() catch return OcspError.MalformedResponse;
+    if (!compareSlices(normalizeInteger(leaf.serial_number), normalizeInteger(serial.val))) return null;
+
+    for (0..2) |_| _ = dec.readTLV() catch return OcspError.MalformedResponse; // status, thisUpdate
+    while (dec.off < single.len) {
+        const field = dec.readTLV() catch return OcspError.MalformedResponse;
+        if (asn1.tagClass(field.tag) != .context or asn1.tagNumber(field.tag) != 1) continue; // nextUpdate
+        var explicit = asn1.Decoder.init(field.val);
+        return sctListOfExtensions(explicit.readSequence() catch return OcspError.MalformedResponse);
+    }
+    return null;
+}
+
+fn sctListOfExtensions(extensions: []const u8) OcspError!?[]const u8 {
+    const id_sct_list = [_]u8{ 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x05 }; // 1.3.6.1.4.1.11129.2.4.5
+    var dec = asn1.Decoder.init(extensions);
+    while (dec.off < extensions.len) {
+        const extension = dec.readSequence() catch return OcspError.MalformedResponse;
+        var ext_dec = asn1.Decoder.init(extension);
+        const oid = ext_dec.readOID() catch return OcspError.MalformedResponse;
+        if (!asn1.oidEqual(oid, &id_sct_list)) continue;
+
+        var value = ext_dec.readTLV() catch return OcspError.MalformedResponse;
+        if (value.tag == 0x01) value = ext_dec.readTLV() catch return OcspError.MalformedResponse; // critical
+        if (value.tag != 0x04) return OcspError.MalformedResponse;
+        var inner = asn1.Decoder.init(value.val);
+        const list = inner.readOctetString() catch return OcspError.MalformedResponse;
+        if (list.len < 2 or std.mem.readInt(u16, list[0..2], .big) != list.len - 2) return OcspError.MalformedResponse;
+        return list[2..];
+    }
+    return null;
 }
 
 /// QUAL-340 helper: bundle of BasicOCSPResponse fields produced by
@@ -202,8 +292,8 @@ const DecodedResponse = struct {
     sig_algo_oid: []const u8,
     /// Raw signature bit string value.
     signature_bits: []const u8,
-    /// Optional delegated responder certificate DER (first cert in [0] `certs`).
-    responder_cert_der: ?[]const u8,
+    /// Content of the optional [0] `certs`: a SEQUENCE OF Certificate.
+    certs: ?[]const u8,
 };
 
 /// QUAL-340 helper: fields extracted from `tbsResponseData` needed downstream.
@@ -216,7 +306,7 @@ const ParsedResponseData = struct {
 /// QUAL-340 validator 1: decode the outer OCSPResponse/responseBytes wrapper
 /// and inner BasicOCSPResponse. Returns the `tbsResponseData` bytes, the
 /// signature algorithm OID, the signature bit string, and the optional
-/// embedded responder certificate DER. Preserves RFC 6960 §4.2.1 parsing
+/// embedded certificates. Preserves RFC 6960 §4.2.1 parsing
 /// order and the universal/context tag assertions from the pre-refactor body.
 fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
     var ocsp_dec = asn1.Decoder.init(response);
@@ -274,19 +364,18 @@ fn decodeResponseBytes(response: []const u8) OcspError!DecodedResponse {
 
     const signature_bits = basic_inner.readBitString() catch return OcspError.MalformedResponse;
 
-    var responder_cert_der_opt: ?[]const u8 = null;
+    var certs: ?[]const u8 = null;
     if (basic_inner.readTLV() catch null) |certs_tlv| {
         if (asn1.tagClass(certs_tlv.tag) != .context or asn1.tagNumber(certs_tlv.tag) != 0) return OcspError.MalformedResponse;
         var certs_seq_dec = asn1.Decoder.init(certs_tlv.val);
-        const certs_seq = certs_seq_dec.readSequence() catch return OcspError.MalformedResponse;
-        responder_cert_der_opt = try extractCertFromSequence(certs_seq);
+        certs = certs_seq_dec.readSequence() catch return OcspError.MalformedResponse;
     }
 
     return .{
         .response_data_der = response_data_der,
         .sig_algo_oid = sig_algo_oid,
         .signature_bits = signature_bits,
-        .responder_cert_der = responder_cert_der_opt,
+        .certs = certs,
     };
 }
 
@@ -330,16 +419,13 @@ fn parseResponseData(response_data_der: []const u8, now_unix: i64) OcspError!Par
 }
 
 /// QUAL-340 validator 3: iterate the `responses` SEQUENCE OF SingleResponse,
-/// match one to the leaf certificate via CertID (issuerNameHash,
+/// match them to the leaf certificate via CertID (issuerNameHash,
 /// issuerKeyHash, serialNumber), and enforce status / thisUpdate / nextUpdate.
 ///
-/// CRITICAL (CWE-328): `computeDigest` returns
-/// `error.UnsupportedHashAlgorithm` when the CertID hashAlgorithm is SHA-1
-/// (or any other rejected hash). We intentionally *skip* that SingleResponse
-/// with `continue` rather than aborting; other CertIDs in the responses
-/// SEQUENCE may still match with an approved hash (SHA-256/384/512). This
-/// behaviour is preserved verbatim from the pre-refactor body (formerly at
-/// L301-303 / L307-309 of the inlined function).
+/// CRITICAL (CWE-328): a CertID hashed with SHA-1 never makes the leaf good,
+/// because its issuer hashes are not checked. Such an entry is still read, and
+/// a bad status or time in it is an error like in any other. If it is all there
+/// is for the leaf, the result is `Sha1CertId`.
 fn matchSingleResponse(
     responses_seq: []const u8,
     leaf: *const x509.Certificate,
@@ -350,12 +436,14 @@ fn matchSingleResponse(
 
     const issuer_spk = x509.subjectPublicKeyBytes(issuer.cert.spki) catch return OcspError.ResponderCertInvalid;
 
-    var found = false;
-    var status_is_good = false;
-    var single_next_update: ?i64 = null;
+    // A response may cover several certificates, and list one of them twice.
+    // Every entry is read: "revoked" anywhere wins, else the freshest counts.
+    var expires_at: ?i64 = null;
+    var sha1_expires_at: ?i64 = null;
+    var other_serial = false;
 
-    while (true) {
-        const single_seq = responses_iter.readSequence() catch break;
+    while (responses_iter.off < responses_seq.len) {
+        const single_seq = responses_iter.readSequence() catch return OcspError.MalformedResponse;
         var single_dec = asn1.Decoder.init(single_seq);
 
         const cert_id_seq = single_dec.readSequence() catch |err| {
@@ -377,48 +465,57 @@ fn matchSingleResponse(
         const serial_tlv = cert_id_dec.readTLV() catch return OcspError.MalformedResponse;
         if (asn1.tagClass(serial_tlv.tag) != .universal or asn1.tagNumber(serial_tlv.tag) != 2) return OcspError.MalformedResponse;
 
-        var name_digest_buf: [64]u8 = undefined;
-        const expected_name_hash = computeDigest(hash_alg, leaf.issuer_der, &name_digest_buf) catch {
-            // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
-            continue;
+        const hashes_match = certIdHashesMatch(hash_alg, leaf.issuer_der, issuer_spk, issuer_name_hash, issuer_key_hash) catch |err| switch (err) {
+            error.Sha1NotSupported => null,
+            error.DigestFailed => return OcspError.DigestFailed,
         };
-        if (!compareSlices(expected_name_hash, issuer_name_hash)) continue;
+        if (hashes_match == false) continue;
 
-        var key_digest_buf: [64]u8 = undefined;
-        const expected_key_hash = computeDigest(hash_alg, issuer_spk, &key_digest_buf) catch {
-            // SHA-1 not supported (CWE-328) - skip this SingleResponse and try next
+        if (!compareSlices(normalizeInteger(leaf.serial_number), normalizeInteger(serial_tlv.val))) {
+            other_serial = true;
             continue;
-        };
-        if (!compareSlices(expected_key_hash, issuer_key_hash)) continue;
-
-        if (!compareSlices(normalizeInteger(leaf.serial_number), normalizeInteger(serial_tlv.val))) return OcspError.SerialMismatch;
+        }
 
         const times = try parseSingleResponseTimes(&single_dec, now_unix);
-        status_is_good = true;
-        single_next_update = times.next_update;
-        found = true;
-        break;
+        const entry_expires_at = if (times.next_update) |nu|
+            nu + max_stale
+        else
+            times.this_update + max_age_without_next_update;
+        const latest = if (hashes_match == null) &sha1_expires_at else &expires_at;
+        latest.* = @max(latest.* orelse entry_expires_at, entry_expires_at);
     }
 
-    if (!found or !status_is_good) return OcspError.MissingSingleResponse;
+    const limit = expires_at orelse sha1_expires_at orelse
+        return if (other_serial) OcspError.SerialMismatch else OcspError.MissingSingleResponse;
+    if (now_unix > limit) return OcspError.StaleResponse;
+    if (expires_at == null) return OcspError.Sha1CertId;
+}
 
-    if (single_next_update) |nu| {
-        if (now_unix > nu + max_stale) return OcspError.StaleResponse;
-    }
+/// Whether a CertID's issuerNameHash and issuerKeyHash are those of the issuer.
+fn certIdHashesMatch(
+    alg: HashAlg,
+    issuer_name: []const u8,
+    issuer_key: []const u8,
+    name_hash: []const u8,
+    key_hash: []const u8,
+) ComputeDigestError!bool {
+    var buf: [64]u8 = undefined;
+    if (!compareSlices(try computeDigest(alg, issuer_name, &buf), name_hash)) return false;
+    return compareSlices(try computeDigest(alg, issuer_key, &buf), key_hash);
 }
 
 /// QUAL-340 helper: parse the status / thisUpdate / optional nextUpdate tail
 /// of a SingleResponse after the CertID has been matched and verified.
 /// `single_dec` is positioned immediately after the CertID SEQUENCE.
 ///
-/// Returns the nextUpdate value (if present); returns `OcspError` for
+/// Returns thisUpdate and nextUpdate (if present); returns `OcspError` for
 /// malformed encoding, bad status (revoked/unknown), or a future thisUpdate.
 /// Caller owns the "good status" bookkeeping; reaching this helper without
 /// an error implies `status == good`.
 fn parseSingleResponseTimes(
     single_dec: *asn1.Decoder,
     now_unix: i64,
-) OcspError!struct { next_update: ?i64 } {
+) OcspError!struct { this_update: i64, next_update: ?i64 } {
     const single_status_tlv = single_dec.readTLV() catch return OcspError.MalformedResponse;
     if (asn1.tagClass(single_status_tlv.tag) != .context) return OcspError.MalformedResponse;
     switch (asn1.tagNumber(single_status_tlv.tag)) {
@@ -445,31 +542,71 @@ fn parseSingleResponseTimes(
         }
     }
 
-    return .{ .next_update = next_update };
+    return .{ .this_update = single_this_update, .next_update = next_update };
 }
 
-/// QUAL-340 validator 4: resolve the signing SPKI (issuer's or a delegated
-/// responder cert's) and verify the BasicOCSPResponse signature over
-/// `tbsResponseData`. For delegated responders, enforce validity window and
-/// EKU id-kp-OCSPSigning per RFC 6960 §4.2.2.2.
+/// RFC 6960 §4.2.2.2: a delegated responder's certificate must be current,
+/// carry id-kp-OCSPSigning, and be issued by the leaf's issuer itself: under
+/// its name and with its key. The caller verifies the signature.
+fn checkDelegatedResponder(responder: *const x509.Certificate, issuer: IssuerInfo, now_unix: i64) OcspError!void {
+    x509.checkValidity(now_unix, responder) catch return OcspError.ResponderCertInvalid;
+    const eku = responder.eku orelse return OcspError.ResponderMissingEku;
+    if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
+    // A CA key may be in use under several names; the certificate must be
+    // from this one.
+    if (!x509.namesMatch(responder.issuer_der, issuer.cert.subject_der)) return OcspError.ResponderSignatureInvalid;
+}
+
+/// QUAL-340 validator 4: find the signer (the issuer or a delegated responder)
+/// and verify the BasicOCSPResponse signature over `tbsResponseData`.
+///
+/// Without `certs` the issuer must have signed. Otherwise the signer is one of
+/// the certificates, in any order: the issuer's own or one that passes
+/// `checkDelegatedResponder`. If none fits, the first one's error is returned.
 fn verifySignerChain(
     allocator: std.mem.Allocator,
     decoded: DecodedResponse,
     issuer: IssuerInfo,
     now_unix: i64,
 ) OcspError!void {
-    var signer_spki = issuer.cert.spki;
-    if (decoded.responder_cert_der) |resp_der| {
-        const responder_cert = x509.parseCert(allocator, resp_der) catch return OcspError.ResponderCertParse;
-        defer responder_cert.deinit(allocator);
-        x509.checkValidity(now_unix, &responder_cert) catch return OcspError.ResponderCertInvalid;
-        if (responder_cert.eku) |eku| {
-            if (!eku.ocsp_signing) return OcspError.ResponderMissingEku;
-        } else return OcspError.ResponderMissingEku;
-        if (!x509.verifyCertificateSignedBy(&responder_cert, resp_der, issuer.cert, allocator)) return OcspError.ResponderSignatureInvalid;
-        signer_spki = responder_cert.spki;
-    }
+    const certs = decoded.certs orelse return checkResponseSignature(allocator, decoded, issuer.cert.spki);
 
+    var failure: ?OcspError = null;
+    var candidates: usize = 0;
+    var off: usize = 0;
+    while (true) {
+        const cert_der = try extractCertFromSequence(certs[off..]) orelse return OcspError.MalformedResponse;
+        off += cert_der.len;
+        if (verifySignerCandidate(allocator, decoded, cert_der, issuer, now_unix, &candidates)) |_| return else |err| {
+            if (failure == null) failure = err;
+        }
+        if (off == certs.len or candidates == max_signer_candidates) return failure.?;
+    }
+}
+
+/// Check that the certificate `cert_der` may sign for `issuer` and did sign.
+/// Adds one to `candidates` before the first signature check.
+fn verifySignerCandidate(
+    allocator: std.mem.Allocator,
+    decoded: DecodedResponse,
+    cert_der: []const u8,
+    issuer: IssuerInfo,
+    now_unix: i64,
+    candidates: *usize,
+) OcspError!void {
+    const cert = x509.parseCert(allocator, cert_der) catch return OcspError.ResponderCertParse;
+    defer cert.deinit(allocator);
+    // A CA that signs directly may include its own certificate. Its key decides
+    // that, never its name.
+    const is_issuer = std.mem.eql(u8, cert.spki, issuer.cert.spki);
+    if (!is_issuer) try checkDelegatedResponder(&cert, issuer, now_unix);
+
+    candidates.* += 1;
+    if (!is_issuer and !x509.verifyCertificateSignedBy(&cert, cert_der, issuer.cert, allocator)) return OcspError.ResponderSignatureInvalid;
+    return checkResponseSignature(allocator, decoded, cert.spki);
+}
+
+fn checkResponseSignature(allocator: std.mem.Allocator, decoded: DecodedResponse, signer_spki: []const u8) OcspError!void {
     if (!x509.verifySignatureWithSpki(signer_spki, decoded.response_data_der, decoded.sig_algo_oid, decoded.signature_bits, allocator)) {
         return OcspError.SignatureInvalid;
     }

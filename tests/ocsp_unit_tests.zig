@@ -430,3 +430,210 @@ test "normalizeInteger - empty input" {
     const normalized = ocsp.normalizeInteger(&empty);
     try testing.expectEqualSlices(u8, &empty, normalized);
 }
+
+// ============================================================================
+// Response without nextUpdate (RFC 6960 §4.2.2.1)
+// ============================================================================
+
+/// Validate the OpenSSL-made response that has no nextUpdate at `now`.
+/// Fixtures: tests/test_certs/gen_ocsp_no_next_update.sh.
+fn validateNoNextUpdate(now: i64) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/ocsp_nnu_leaf.der");
+    const ca_der = @embedFile("test_certs/ocsp_nnu_ca.der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    return ocsp.validateStapledResponse(
+        a,
+        @embedFile("test_certs/ocsp_nnu_response.der"),
+        &leaf,
+        leaf_der,
+        .{ .cert = &ca, .der = ca_der },
+        now,
+    );
+}
+
+/// thisUpdate of ocsp_nnu_response.der: 2026-12-22T23:29:48Z.
+const nnu_this_update: i64 = 1797982188;
+
+test "validateStapledResponse - no nextUpdate: accepted for a day after thisUpdate" {
+    try validateNoNextUpdate(nnu_this_update);
+    try validateNoNextUpdate(nnu_this_update + 24 * 60 * 60);
+}
+
+test "validateStapledResponse - no nextUpdate: stale after a day" {
+    try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 24 * 60 * 60 + 1));
+    try testing.expectError(error.StaleResponse, validateNoNextUpdate(nnu_this_update + 5 * 365 * 24 * 60 * 60));
+}
+
+// ============================================================================
+// Delegated responders (RFC 6960 §4.2.2.2)
+// ============================================================================
+
+/// Validate one of the gen_ocsp_delegated.sh responses, which all say "good".
+fn validateDelegated(comptime name: []const u8) !void {
+    return validateDelegatedDer(@embedFile("test_certs/ocsp_dg_" ++ name ++ ".der"));
+}
+
+fn validateDelegatedDer(response: []const u8) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/ocsp_dg_leaf.der");
+    const ca_der = @embedFile("test_certs/ocsp_dg_ca.der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, ca_der);
+    defer ca.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    return ocsp.validateStapledResponse(
+        a,
+        response,
+        &leaf,
+        leaf_der,
+        .{ .cert = &ca, .der = ca_der },
+        now,
+    );
+}
+
+test "validateStapledResponse - delegated responder authorized by the issuer" {
+    try validateDelegated("direct"); // control: signed by the CA itself
+    try validateDelegated("ok");
+}
+
+test "validateStapledResponse - responder without OCSPSigning is refused" {
+    try testing.expectError(error.ResponderMissingEku, validateDelegated("no_eku"));
+}
+
+test "validateStapledResponse - responder from a CA that only shares the issuer's name is refused" {
+    try testing.expectError(error.ResponderSignatureInvalid, validateDelegated("foreign"));
+}
+
+test "validateStapledResponse - expired responder is refused" {
+    try testing.expectError(error.ResponderCertInvalid, validateDelegated("expired"));
+}
+
+test "validateStapledResponse - issuer that includes its own certificate signs directly" {
+    try validateDelegated("direct_cert");
+}
+
+test "validateStapledResponse - included certificate that only shares the issuer's name is refused" {
+    try testing.expectError(error.ResponderMissingEku, validateDelegated("imposter_cert"));
+}
+
+test "validateStapledResponse - including the issuer's certificate does not replace its signature" {
+    const issuer_signed = @embedFile("test_certs/ocsp_dg_direct_cert.der");
+    const ca_der = @embedFile("test_certs/ocsp_dg_ca.der");
+    // The certs [0] field follows the signature: [0]{ SEQUENCE { cert } }.
+    const cert_at = std.mem.indexOf(u8, issuer_signed, ca_der).?;
+    var tampered = issuer_signed.*;
+    tampered[cert_at - 9] ^= 1; // before the two 4-byte headers: last signature byte
+    try testing.expectError(error.SignatureInvalid, validateDelegatedDer(&tampered));
+}
+
+test "extractCertFromSequence - returns the complete certificate, header included" {
+    const cert = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x07 };
+    const second = [_]u8{ 0x30, 0x00 };
+    try testing.expectEqualSlices(u8, &cert, (try ocsp.extractCertFromSequence(&(cert ++ second))).?);
+}
+
+// ============================================================================
+// SCT lists in OCSP responses (RFC 6962 §3.3)
+// ============================================================================
+
+test "findSctList - the list in singleExtensions, without its length field" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/sct_hs_leaf.der"));
+    defer leaf.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    const found = try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_good.der"), &leaf, now);
+    try testing.expectEqualSlices(u8, @embedFile("test_certs/sct_hs_good.sct"), found.?);
+    try testing.expectEqual(null, try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_none.der"), &leaf, now));
+
+    // The response is about another certificate.
+    const other = try x509.parseCert(a, @embedFile("test_certs/sct_hs_ca.der"));
+    defer other.deinit(a);
+    try testing.expectEqual(null, try ocsp.findSctList(@embedFile("test_certs/sct_hs_ocsp_good.der"), &other, now));
+}
+
+test "findSctList - corrupt responses give an error or a list, never a crash" {
+    const a = testing.allocator;
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/sct_hs_leaf.der"));
+    defer leaf.deinit(a);
+    const good = @embedFile("test_certs/sct_hs_ocsp_good.der");
+    const now: i64 = 1812585600;
+    for (0..good.len) |i| {
+        for ([_]u8{ 0x01, 0x80, 0xff }) |mask| {
+            var bad = good.*;
+            bad[i] ^= mask;
+            _ = ocsp.findSctList(&bad, &leaf, now) catch continue;
+        }
+    }
+    // The list's own length field must match its content.
+    const list = @embedFile("test_certs/sct_hs_good.sct");
+    var short = good.*;
+    short[std.mem.indexOf(u8, &short, list).? - 1] -= 1;
+    try testing.expectError(error.MalformedResponse, ocsp.findSctList(&short, &leaf, now));
+}
+
+// ============================================================================
+// Unusual contents (gen_revocation_cases.py)
+// ============================================================================
+
+/// Validate rv_<name> for the certificate rv_<leaf_name>.
+fn validateCase(comptime name: []const u8, comptime leaf_name: []const u8) !void {
+    const a = testing.allocator;
+    const leaf_der = @embedFile("test_certs/rv_" ++ leaf_name ++ ".der");
+    const leaf = try x509.parseCert(a, leaf_der);
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, @embedFile("test_certs/rv_ca.der"));
+    defer ca.deinit(a);
+    const now: i64 = 1812585600; // 2027-06-10
+    return ocsp.validateStapledResponse(a, @embedFile("test_certs/rv_" ++ name ++ ".der"), &leaf, leaf_der, .{ .cert = &ca }, now);
+}
+
+test "validateStapledResponse - responder certificate must name the issuer" {
+    try testing.expectError(error.ResponderSignatureInvalid, validateCase("wrongname", "leaf"));
+}
+
+test "validateStapledResponse - the responder certificate need not come first" {
+    try validateCase("second", "leaf");
+}
+
+test "validateStapledResponse - signature checks are bounded" {
+    // The signer follows 20 other responders of the CA.
+    try testing.expectError(error.SignatureInvalid, validateCase("many", "leaf"));
+}
+
+test "validateStapledResponse - the leaf's entry need not come first" {
+    try validateCase("other_first", "leaf");
+    try testing.expectError(error.CertStatusRevoked, validateCase("other_revoked", "leaf"));
+}
+
+test "validateStapledResponse - no entry for the leaf" {
+    try testing.expectError(error.SerialMismatch, validateCase("other_first", "ms_leaf"));
+}
+
+test "validateStapledResponse - revoked wins over good for the same certificate" {
+    try testing.expectError(error.CertStatusRevoked, validateCase("good_revoked", "leaf"));
+}
+
+test "validateStapledResponse - a SHA-1 CertID has its own error, and hides no other failure" {
+    try testing.expectError(error.Sha1CertId, validateCase("sha1", "leaf"));
+    try testing.expectError(error.CertStatusRevoked, validateCase("sha1_revoked", "leaf"));
+    try testing.expectError(error.SerialMismatch, validateCase("sha1_serial", "leaf"));
+    try testing.expectError(error.SignatureInvalid, validateCase("sha1_forged", "leaf"));
+}
+
+test "mustStaple - reads the TLS feature extension (RFC 7633)" {
+    const a = testing.allocator;
+    inline for (.{ .{ "leaf", false }, .{ "ms_leaf", true } }) |case| {
+        const cert = try x509.parseCert(a, @embedFile("test_certs/rv_" ++ case[0] ++ ".der"));
+        defer cert.deinit(a);
+        try testing.expectEqual(case[1], ocsp.mustStaple(&cert));
+    }
+}
+
+test "validateStapledResponse - responder certificate may encode the issuer's name differently" {
+    try validateCase("recoded", "leaf");
+}
