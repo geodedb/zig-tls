@@ -514,7 +514,7 @@ open and requires a real interop run.
      [TLS-HRR] ClientHello parse failed at level=Initial: MissingKeyShare (body_len=NN, hrr_sent=false)
      ```
 
-   - On parse success, dumps a one-line snapshot of the parsed CH so
+   - On parse success, dumps (at debug level since 0.1.33) a one-line snapshot of the parsed CH so
      interop logs distinguish "client offered X25519" from "client
      offered group X classified as Y":
 
