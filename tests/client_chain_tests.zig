@@ -80,6 +80,10 @@ const Setup = struct {
     server_cert: []const u8 = server_cert,
     server_key: []const u8 = server_key,
     server_intermediates: ?[]const []const u8 = null,
+    client_allocator: ?std.mem.Allocator = null,
+    server_allocator: ?std.mem.Allocator = null,
+    /// Gets the error that ended the handshake.
+    failure: ?*?anyerror = null,
 };
 
 /// Runs one handshake; true when both sides completed it and, with mTLS,
@@ -92,7 +96,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
     defer x509.setTrustStore(null);
 
     var server = try tls13.Context.init(.{
-        .allocator = alloc,
+        .allocator = setup.server_allocator orelse alloc,
         .role = .Server,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
         .supported_groups = &.{group},
@@ -106,7 +110,7 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
     }, .{});
     defer server.deinit();
     var client = try tls13.Context.init(.{
-        .allocator = alloc,
+        .allocator = setup.client_allocator orelse alloc,
         .role = .Client,
         .supported_cipher_suites = &.{tls13_full.CipherSuite.TLS_AES_128_GCM_SHA256},
         .supported_groups = &.{group},
@@ -120,7 +124,10 @@ fn handshake(alloc: std.mem.Allocator, setup: Setup) !bool {
     }, .{});
     defer client.deinit();
 
-    loopback(alloc, &client, &server) catch return false;
+    loopback(alloc, &client, &server) catch |err| {
+        if (setup.failure) |failure| failure.* = err;
+        return false;
+    };
     if (client.phase != .application_ready) return false;
     if (!server.secrets.exporter_master.valid) return false;
     if (setup.mtls and server.peer_cert_verify_sig == null) return false;
@@ -269,6 +276,43 @@ test "client chain: a server that knows only the root accepts a leaf sent with i
     try testing.expect(try handshake(testing.allocator, setup));
     setup.client_intermediates = null;
     try testing.expect(!try handshake(testing.allocator, setup));
+}
+
+test "out of memory while checking a chain is reported as such" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const host = "ed25519.example.com";
+    const ca = try builder.cn(a, "CA");
+    // Parsing a certificate allocates only for some extensions, like the SAN.
+    const san: []const []const u8 = &.{try builder.dns(a, host)};
+    const root = try builder.cert(a, .{ .subject = ca, .issuer = ca, .key = 1, .signer = 1, .ca = true, .san = san });
+    const leaf = try builder.cert(a, .{ .subject = try builder.cn(a, host), .issuer = ca, .key = 2, .signer = 1, .san = san });
+    const leaf_key = try builder.privateKey(a, 2);
+
+    for ([_]?[]const []const u8{ null, &.{root} }) |sent| for ([_]tls13.Role{ .Client, .Server }) |verifier| {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            errdefer std.debug.print("verifier={t} root sent={} allocation {d}\n", .{ verifier, sent != null, index });
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
+            var failure: ?anyerror = null;
+            var setup: Setup = switch (verifier) {
+                .Client => .{ .mtls = false, .client_server_anchors = &.{root}, .server_cert = leaf, .server_key = leaf_key, .server_intermediates = sent },
+                .Server => .{ .server_client_anchors = &.{root}, .client_cert = leaf, .client_key = leaf_key, .client_intermediates = sent },
+            };
+            setup.failure = &failure;
+            if (verifier == .Client) setup.client_allocator = failing.allocator() else setup.server_allocator = failing.allocator();
+            const completed = handshake(testing.allocator, setup) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            if (!failing.has_induced_failure) {
+                try testing.expect(completed);
+                break;
+            }
+            try testing.expectEqual(@as(?anyerror, error.OutOfMemory), failure);
+        }
+    };
 }
 
 test "intermediates: an empty entry or a message over 2^24 - 1 bytes is a configuration error" {

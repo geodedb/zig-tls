@@ -143,6 +143,26 @@ test "trusted_ct_logs: null leaves require_scts a presence check" {
     try testing.expectError(error.MissingSctList, connect(config, .{ .ocsp = certs.sct_hs_ocsp_good }));
 }
 
+test "out of memory while checking a staple or an SCT list is reported as such" {
+    const logs = [_]sct.LogKey{trustedLog()};
+    for ([_]?[]const sct.LogKey{ null, &logs }) |trusted| {
+        var index: usize = 0;
+        while (true) : (index += 1) {
+            errdefer std.debug.print("trusted logs={} allocation {d}\n", .{ trusted != null, index });
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
+            var config = clientConfig(trusted, true);
+            config.require_ocsp = true;
+            config.allocator = failing.allocator();
+            const result = connect(config, .{ .tls = certs.sct_hs_good, .ocsp = certs.sct_hs_ocsp_good });
+            if (!failing.has_induced_failure) {
+                try result;
+                break;
+            }
+            try testing.expectError(error.OutOfMemory, result);
+        }
+    }
+}
+
 test "SEC-161: a flight costs at most 16 SCT signature checks" {
     const logs = [_]sct.LogKey{trustedLog()};
     var config = clientConfig(&logs, false);

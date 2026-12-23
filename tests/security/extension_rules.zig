@@ -243,10 +243,9 @@ test "running out of memory is not the certificate's fault" {
     x509.setTrustStore(.{ .isTrustedSpki = trustAll });
     defer x509.setTrustStore(null);
     var client_config = fixtures.clientConfig();
-    // Ed25519, because `x509` reports a failed allocation in an ECDSA or RSA
-    // check as a bad signature.
-    client_config.client_cert_der = certs.ed25519;
-    client_config.client_key_der = certs.ed25519_key;
+    // It has a SAN: parsing a certificate without one allocates nothing.
+    client_config.client_cert_der = certs.client_chain_leaf;
+    client_config.client_key_der = certs.client_chain_leaf_key;
     for ([_]bool{ true, false }) |client_fails| for ([_]bool{ true, false }) |own_anchors| {
         var index: usize = 0;
         while (true) : (index += 1) {
@@ -256,7 +255,6 @@ test "running out of memory is not the certificate's fault" {
             var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
             var ours = client_config;
             var theirs = fixtures.mtlsServerConfig();
-            theirs.trusted_ca_der = &.{certs.ed25519};
             if (!own_anchors) {
                 ours.trusted_ca_der = null;
                 theirs.trusted_ca_der = null;
