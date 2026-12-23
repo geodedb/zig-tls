@@ -57,8 +57,10 @@ pub const HandshakePhase = enum {
     /// message. Application-level traffic keys are installed and user data
     /// may be sent.
     application_ready,
-    /// RFC 8446 §4.6: Post-handshake messages (NewSessionTicket, KeyUpdate)
-    /// are being exchanged on the Application encryption level.
+    /// RFC 8446 §4.6: The peer has sent a post-handshake message
+    /// (NewSessionTicket, KeyUpdate, CertificateRequest) since the handshake
+    /// completed. Otherwise the same as `application_ready`; use
+    /// `Context.handshakeComplete()` to ask whether the connection is up.
     post_handshake,
     /// GAP-0133/0134: peer fatal alert received OR local close_notify/fatal
     /// alert sent. Terminal state: no more handshake or application progress
