@@ -323,6 +323,10 @@ pub const HandshakeError = error{
     /// RFC 8446 §4.2 MUST abort with `illegal_parameter`.
     ForbiddenExtension,
 
+    /// The server answered an extension the client did not send. RFC 8446 §4.2
+    /// MUST abort with `unsupported_extension`.
+    UnsolicitedExtension,
+
     /// NEWGAP-10: a Certificate message carried a `certificate_request_context`
     /// that violated RFC 8446 §4.4.2 — non-zero on the server-auth path, or not
     /// matching the CertificateRequest context on the mTLS path. Maps to
