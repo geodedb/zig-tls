@@ -21,19 +21,14 @@
 //!
 //! ## Integration with QUIC Implementations
 //!
-//! QUIC stacks typically have their own logging infrastructure (qlog, structured
-//! logging, tracing frameworks). To integrate this TLS library:
-//!
-//! 1. **No-op mode** (default): Logging calls compile to no-ops, zero runtime overhead
-//! 2. **Callback mode**: Replace `log()` implementation to forward to QUIC logger
-//! 3. **Build-time configuration**: Use Zig build options to enable/disable logging
-//!
-//! Example integration:
+//! By default nothing is logged. To receive the messages, register a function
+//! with `setTestSink`; it is the one hook there is:
 //! ```zig
-//! // In QUIC stack's TLS integration layer
-//! pub fn log(comptime level: Level, comptime fmt: []const u8, args: anytype) void {
-//!     quic_stack.logger.log(@tagName(level), fmt, args);
+//! fn forward(level: quic_logger.Level, message: []const u8) void {
+//!     quic_stack.logger.log(@tagName(level), message);
 //! }
+//!
+//! quic_logger.setTestSink(forward); // before the first connection
 //! ```
 //!
 //! ## Log Levels
@@ -63,12 +58,6 @@
 //! - `crypto:key_updated` - New encryption level keys installed
 //! - `security:key_discarded` - Old keys retired
 //! - `connectivity:connection_closed` - Alert-triggered closure
-//!
-//! ## Placeholder Implementation
-//!
-//! This is a no-op implementation to keep the TLS library dependency-free.
-//! All logging calls compile to nothing unless explicitly replaced by the
-//! embedding QUIC stack.
 //!
 //! See also:
 //! - RFC 9000 Appendix A (qlog event logging)
@@ -122,56 +111,36 @@ pub const Level = enum {
     err,
 };
 
-/// Test-only log sink callback. Receives the level and the already-formatted
-/// message slice (valid only for the duration of the call). Tests register a
-/// sink to assert that diagnostic logs landed; production builds leave the
-/// sink null and `log()` remains a no-op.
+/// Receives the level and the formatted message, which is valid only during the
+/// call. It runs on the thread that drives the connection.
 pub const TestSink = *const fn (level: Level, message: []const u8) void;
 
-/// Module-local sink slot. Null in all production builds; tests opt in with
-/// `setTestSink`. The single-slot design matches Zig's default
-/// single-threaded test runner (one sink per test binary at a time).
+/// The one sink of the process. Null: nothing is logged.
 var test_sink: ?TestSink = null;
 
-/// Register (or clear, by passing null) the test log sink. Test-only —
-/// production logging integration replaces `log()` itself per the module
-/// header. Always pair `setTestSink(sink)` with a deferred
-/// `setTestSink(null)` so a panicking test does not leak the sink into a
-/// later test.
+/// Register the function that receives all log messages, or null to log nothing
+/// again. Despite its name this is the supported way to connect the library to an
+/// application's logger, not only one for tests.
+///
+/// There is one sink for the whole process and no lock: set it before the first
+/// connection, not while other threads use the library. A test pairs this with a
+/// deferred `setTestSink(null)`.
 pub fn setTestSink(sink: ?TestSink) void {
     test_sink = sink;
 }
 
-/// Log a message at the specified level.
-///
-/// This is the core logging primitive. All level-specific functions (debug,
-/// info, warn, err) delegate to this function.
+/// Log a message at the specified level. All level-specific functions (debug,
+/// info, warn, err) call this one.
 ///
 /// Parameters:
 /// - `level`: Severity level of the message
 /// - `format`: Format string (std.fmt compatible)
 /// - `args`: Format arguments
 ///
-/// **Placeholder**: Currently a no-op when no test sink is registered.
-/// Replace this function to integrate with your QUIC stack's logging
-/// system in production. Tests can opt in via `setTestSink` to capture
-/// emitted lines without touching the production code path.
-///
-/// Example replacement for integration:
-/// ```zig
-/// pub fn log(comptime level: Level, comptime format: []const u8, args: anytype) void {
-///     const level_str = switch (level) {
-///         .debug => "DEBUG",
-///         .info => "INFO",
-///         .warn => "WARN",
-///         .err => "ERROR",
-///     };
-///     std.log.scoped(.ztls).log(@enumFromInt(@intFromEnum(level)), "[{s}] " ++ format, .{level_str} ++ args);
-/// }
-/// ```
+/// The message goes to the function registered with `setTestSink`, and nowhere if
+/// there is none. One that is longer than 1024 bytes is dropped.
 pub fn log(comptime level: Level, comptime format: []const u8, args: anytype) void {
-    // Production fast path: when no test sink is registered the entire
-    // call collapses to a single null-compare branch.
+    // One comparison when no sink is registered.
     const sink = test_sink orelse return;
     var buf: [1024]u8 = undefined;
     const formatted = std.fmt.bufPrint(&buf, format, args) catch return;
@@ -181,7 +150,7 @@ pub fn log(comptime level: Level, comptime format: []const u8, args: anytype) vo
 /// Log a debug-level message.
 ///
 /// Use for verbose protocol details during development and troubleshooting.
-/// Debug logs are typically disabled in production for performance.
+/// A sink that does not want them ignores this level.
 ///
 /// Parameters:
 /// - `format`: Format string
