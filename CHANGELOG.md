@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   8.1). A client accepted a server that selected no protocol, and a server
   without protocols ignored those the client offered.
 - A client refuses its PSK together with a cipher suite of another hash.
-- The handshake secret is wiped once the application secrets exist.
+- The handshake secret is wiped when the handshake ends: on a server with the
+  client's Finished, on a client when its own Finished is sent.
 - A server keeps at most 64 ALPN names of a ClientHello.
 
 #### Certificate validation
