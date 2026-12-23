@@ -97,6 +97,25 @@
   `tests/rfc8446/section_5_record_protocol.zig`
 - **Resolved date:** 2026-12-23
 
+### SEC-160: Name constraint work was not limited by length [CLOSED]
+
+- **Category:** Security / Denial of service
+- **Resolution:** Every comparison takes its length from the budget
+  (`max_name_constraint_work`), for all name forms.
+- **Evidence:** `src/x509.zig`; tests in `tests/rfc5280/name_constraints.zig`
+- **Resolved date:** 2026-12-23
+
+### SEC-161, SEC-162, SEC-163: Signature checks for an unproven peer [CLOSED]
+
+- **Category:** Security / Denial of service
+- **Resolution:** At most 16 SCT checks per handshake; CertificateVerify before OCSP, CRLs and
+  SCTs; chain signatures from the trust anchor down. Signature checks need no memory from the
+  allocator.
+- **Evidence:** `src/tls13/context/cert_handlers.zig`, `src/tls13/context.zig`, `src/x509.zig`;
+  tests in `tests/security/sct_handshake.zig`, `tests/security/crl_handshake.zig`,
+  `tests/rfc5280/name_chaining.zig`, `tests/x509_unit_tests.zig`
+- **Resolved date:** 2026-12-23
+
 ---
 
 ## Third handshake review (2026-12-23)
