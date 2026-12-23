@@ -28,14 +28,11 @@
 //!
 //! - §5.1: Packet protection key derivation
 //! - §5.2: Initial secret usage
-//! - §5.3: AEAD usage limits
-//! - §5.4: Header protection
-//! - Nonce construction for packet protection
+//! - §5.4: Header protection key derivation
 
 const std = @import("std");
 const testing = std.testing;
 const key_schedule = @import("quic_tls");
-const record = @import("record");
 
 // Helper to convert hex string to bytes
 // QUAL-205: hexToBytes moved to tests/test_utils.zig.
@@ -143,63 +140,6 @@ test "RFC 9001 §5.1: Key and IV independence" {
     // They are independently derived through HKDF-Expand-Label
     try testing.expect(key.len == 16);
     try testing.expect(iv.len == 12);
-}
-
-// RFC 9001 §5.3: QUIC AEAD Usage Limits
-//
-// Tests that QUIC enforces AEAD usage limits.
-//
-// For AEAD_AES_128_GCM and AEAD_AES_256_GCM:
-// - Confidentiality limit: 2^23 packets
-// - Integrity limit: 2^52 packets
-//
-// For AEAD_CHACHA20_POLY1305:
-// - Confidentiality limit: No practical limit
-// - Integrity limit: 2^36 packets
-test "RFC 9001 §5.3: AEAD usage limits (AES-128-GCM)" {
-    // AES-128-GCM confidentiality limit for QUIC (2^23 packets)
-    const QUIC_AES_128_GCM_LIMIT: u64 = 1 << 23; // ~8.4 million packets
-
-    var packets_protected: u64 = 0;
-
-    // Should be able to protect up to the limit
-    try testing.expect(QUIC_AES_128_GCM_LIMIT == 8388608);
-
-    // After limit, must perform key update
-    packets_protected = QUIC_AES_128_GCM_LIMIT;
-    try testing.expect(packets_protected >= QUIC_AES_128_GCM_LIMIT);
-}
-
-// RFC 9001 §5: Packet Number Encoding in Nonce
-//
-// Tests that packet number is properly encoded in the nonce.
-//
-// The nonce is constructed by XORing the packet protection IV
-// with the packet number (left-padded with zeros).
-test "RFC 9001 §5: Packet number in nonce" {
-    // Packet protection IV
-    const iv_hex = "000102030405060708090a0b";
-    var iv: [12]u8 = undefined;
-    hexToBytes(iv_hex, &iv);
-
-    // Packet number (64-bit, network byte order)
-    const packet_number: u64 = 12345;
-
-    // Construct nonce by XORing IV with packet number
-    var nonce: [12]u8 = iv;
-    var pn_bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &pn_bytes, packet_number, .big);
-
-    // XOR the last 8 bytes with packet number
-    for (0..8) |i| {
-        nonce[4 + i] ^= pn_bytes[i];
-    }
-
-    // Nonce should differ from IV in last bytes
-    try testing.expect(!std.mem.eql(u8, &iv, &nonce));
-
-    // First 4 bytes should still match IV (no XOR applied there)
-    try testing.expectEqualSlices(u8, iv[0..4], nonce[0..4]);
 }
 
 // RFC 9001 §5.2: Initial Packet Protection

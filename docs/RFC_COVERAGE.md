@@ -54,7 +54,7 @@ Legend:
 | 4       | Carrying TLS messages in QUIC            | [x]  | [x]  |
 | 5.1     | Packet protection keys                   | [x]  | [x]  |
 | 5.2     | Initial secrets                          | [x]  | [x]  |
-| 5.3     | AEAD usage                               | [x]  | [x]  |
+| 5.3     | AEAD usage                               | [p]  | [p]  |
 | 5.4     | Header protection                        | n/a  | n/a  |
 | 5.5     | Retry integrity                          | n/a  | n/a  |
 | 6       | Key updates                              | [p]  | [p]  |
@@ -90,6 +90,8 @@ Notes on `[p]` rows:
   `Config.trusted_ct_logs`. SCTs embedded in the certificate are not supported.
 - **RFC 8446 §4.6.2:** `Config.post_handshake_auth` only makes a client tolerate
   the request. The client does not send the extension and does not answer.
+- **RFC 9001 §5.3:** the library has the AEAD ciphers and their limits
+  (`record.AeadCipher`). Protecting QUIC packets belongs to the transport.
 - **RFC 9001 §6:** the library derives the next secret and refuses a TLS
   KeyUpdate message in `.quic` mode. The Key Phase bit and the timing are the
   transport's.
