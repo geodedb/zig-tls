@@ -34,6 +34,9 @@ const certs = @import("test_certs");
 const active_group: tls13_full.NamedGroup = if (tls13.fips_enabled) .x25519_mlkem768 else .x25519;
 const active_code: u16 = @intFromEnum(active_group);
 const quic_logger = @import("quic_logger");
+const zero_rtt = @import("zero_rtt");
+const fixtures = @import("auth_fixtures.zig");
+const hostile = @import("hostile_peer.zig");
 
 // ============================================================================
 // Capture sink (single-threaded test invariant — one active sink at a time)
@@ -48,9 +51,12 @@ var captured_buf: [16 * 1024]u8 = undefined;
 var captured_len: usize = 0;
 /// Lines logged as errors.
 var captured_errors: usize = 0;
+/// Lines above debug level.
+var captured_loud: usize = 0;
 
 fn captureSink(level: quic_logger.Level, message: []const u8) void {
     if (level == .err) captured_errors += 1;
+    if (level != .debug) captured_loud += 1;
     if (captured_len + message.len + 1 > captured_buf.len) return;
     @memcpy(captured_buf[captured_len .. captured_len + message.len], message);
     captured_buf[captured_len + message.len] = '\n';
@@ -60,6 +66,7 @@ fn captureSink(level: quic_logger.Level, message: []const u8) void {
 fn beginCapture() void {
     captured_len = 0;
     captured_errors = 0;
+    captured_loud = 0;
     quic_logger.setTestSink(captureSink);
 }
 
@@ -734,4 +741,89 @@ test "[TLS-HS] secret install reports on_secret_available=fired when callback wi
     // store succeeded).
     try testing.expect(Stub.fire_count >= 2);
     try testing.expect(captureContains("on_secret_available=fired"));
+}
+
+// ============================================================================
+// Nobody can fill a server's log before it has authenticated them
+// ============================================================================
+
+/// Send `hello` to a server.
+fn answer(config: tls13.Config, callbacks: tls13.Callbacks, hello: []const u8) !void {
+    var server = try tls13.Context.init(config, callbacks);
+    defer server.deinit();
+    beginCapture();
+    return server.processCrypto(.Initial, hello);
+}
+
+test "[TLS-HRR] no ClientHello is logged above debug level" {
+    defer endCapture();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const good_key = [_]u8{0x77} ** (if (tls13.fips_enabled) 1216 else 32);
+    const Case = struct { opts: BuildOpts, config: tls13.Config = fixtures.serverConfig(), err: anyerror };
+    var no_schemes = fixtures.serverConfig();
+    no_schemes.supported_signature_schemes = &.{};
+    // The client accepts a scheme the server lists but has no key for.
+    var other_key = fixtures.serverConfig();
+    other_key.supported_signature_schemes = &.{ .ed25519, .ecdsa_secp256r1_sha256 };
+    for ([_]Case{
+        .{ .opts = .{ .group_code = null, .key_bytes = &.{} }, .err = error.MissingKeyShare },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = good_key[1..] }, .err = error.UnsupportedKeyShareGroup },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .cipher_suites = &.{0x1302} }, .err = error.NoCipherSuite },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{} }, .err = error.NoSignatureScheme },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{0x0804} }, .err = error.NoSignatureScheme },
+        .{ .opts = .{ .group_code = active_code, .key_bytes = &good_key }, .config = no_schemes, .err = error.NoSignatureScheme },
+    }) |case| {
+        const hello = try buildFramedClientHello(arena, case.opts);
+        try testing.expectError(case.err, answer(case.config, .{}, hello));
+        // It is there for whoever looks for it.
+        try testing.expect(captureContains("[TLS-HRR]"));
+        try testing.expectEqual(@as(usize, 0), captured_loud);
+    }
+    // A key of another type than the only scheme both sides list.
+    const hello = try buildFramedClientHello(arena, .{ .group_code = active_code, .key_bytes = &good_key, .sig_algs = &.{0x0403} });
+    try testing.expectError(error.NoSignatureScheme, answer(other_key, .{}, hello));
+    try testing.expect(captureContains("key_type"));
+    try testing.expectEqual(@as(usize, 0), captured_loud);
+    // Garbage.
+    if (answer(fixtures.serverConfig(), .{}, &.{ 1, 0, 0, 2, 3, 3 })) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(@as(usize, 0), captured_loud);
+}
+
+test "[TLS-HRR] a second ClientHello without a valid cookie is not logged above debug level" {
+    defer endCapture();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]?[]const u8{ null, "forged" }) |cookie| {
+        var server = try tls13.Context.init(fixtures.serverConfig(), .{});
+        defer server.deinit();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        beginCapture();
+        try server.processCrypto(.Initial, try client.clientHello(.{ .wrong_group = true }));
+        try testing.expectError(error.InvalidCookie, server.processCrypto(.Initial, try client.clientHello(.{ .cookie = cookie })));
+        try testing.expect(captureContains("cookie verify failed"));
+        try testing.expectEqual(@as(usize, 0), captured_loud);
+    }
+}
+
+test "[TLS] an accepted ClientHello and refused 0-RTT are not logged above debug level" {
+    defer endCapture();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]u32{ 0, 1_000_000 }) |age| {
+        // A store that is still starting; the second ticket age is wrong.
+        var store = zero_rtt.AntiReplayStore(1).init();
+        var config = fixtures.earlyDataServerConfig(null);
+        config.persistent_anti_replay_store = store.interface();
+        var client = try hostile.Client.init(arena);
+        defer client.deinit();
+        const hello = try client.clientHello(.{ .early_data = true, .identities = &.{.{ .name = fixtures.ticket, .key = &fixtures.psk, .obfuscated_age = age }} });
+        try answer(config, fixtures.early_data_callbacks, hello);
+        try testing.expect(captureContains("0-RTT refused"));
+        try testing.expectEqual(@as(usize, 0), captured_loud);
+    }
 }

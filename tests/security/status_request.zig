@@ -137,8 +137,7 @@ fn connect(config: tls13.Config, entries: []const Entry, key: []const u8, alert:
     try server.certificateVerify(key);
     try server.flight.finished();
     client.processCrypto(.Handshake, try server.flight.take()) catch |err| {
-        const sent = try fixtures.poll(arena, &client, .Handshake);
-        if (sent.len == 2) alert.* = sent[0..2].*;
+        if (client.sentAlert()) |sent| alert.* = .{ 2, @intFromEnum(sent) };
         return err;
     };
     try testing.expect(client.handshakeComplete());

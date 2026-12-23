@@ -61,7 +61,9 @@ TLS 1.3 configuration parameters.
 | `resumption_ticket` | `?[]const u8` | Client: `ticket` of a NewSessionTicket |
 | `resumption_ticket_age_add` | `u32` | Client: `ticket_age_add` of the same message |
 | `resumption_ticket_age_ms` | `u32` | Client: milliseconds since the ticket arrived |
-| `external_psk` | `?[]const u8` | PSK agreed out of band, on both sides. Used with the hash of the client's first cipher suite |
+| `resumption_cipher_suite` | `?CipherSuite` | Client: suite of the ticket's connection; needed for 0-RTT |
+| `external_psk` | `?[]const u8` | PSK agreed out of band, on both sides |
+| `external_psk_hash` | `Hash` | Hash the external PSK is tied to; default SHA-256 |
 | `external_psk_identity` | `?[]const u8` | Its identity |
 | `server_secret` | `?[]const u8` | Server: key for HelloRetryRequest cookies; random if null |
 | `require_ocsp` | `bool` | Refuse a peer without a valid stapled OCSP response |
@@ -270,7 +272,8 @@ handshake goes on as 1-RTT:
 - The client's first PSK was selected, without a HelloRetryRequest
 
 **Client.** Set `enable_early_data`, `resumption_psk`, `resumption_ticket`,
-`resumption_ticket_age_add` and `resumption_ticket_age_ms`.
+`resumption_ticket_age_add`, `resumption_ticket_age_ms` and
+`resumption_cipher_suite`.
 
 The 0-RTT traffic secret arrives in `on_secret_available` at level `.Initial`.
 `ctx.early_data` (`tls13.EarlyDataStatus`) holds the outcome: `.not_offered`,
@@ -289,10 +292,8 @@ The library does not issue tickets on its own. A server builds one with
 `tls13.encodeHandshake` and sends it at the Application level. A client gets it
 in `on_session_ticket`.
 
-Neither side derives the resumption PSK (RFC 8446 §4.6.1): `Context` does not
-compute the resumption_master_secret and offers no access to it. An application
-that controls both ends can derive a PSK of its own with
-`ctx.exportKeyingMaterial`.
+`ctx.resumptionPsk` gives both sides the PSK of a ticket; see
+[Ticket PSK](#ticket-psk).
 
 ## Key Schedule Module
 
@@ -577,11 +578,17 @@ ctx.deliverAlert(level, two_byte_payload) catch |e| switch (e) {
 
 ### Outbound alerts
 
-- `Context.sendCloseNotify()` — RFC 8446 §6.1 orderly shutdown. Emits a
-  warning `close_notify` on the Application outbound stream.
-- `Context.sendFatalAlert(desc)` — emit a fatal alert on the current
-  encryption level (Initial/Handshake/Application, selected by `ctx.phase`).
+- `Context.sendCloseNotify()` — RFC 8446 §6.1 orderly shutdown.
+- `Context.sendFatalAlert(desc)` — end the connection with a fatal alert.
   Convenience wrappers: `sendInternalError()`, `sendHandshakeFailure()`.
+- `Context.sentAlert()` — the alert this side closed with, also after an error of
+  `processCrypto`, or null.
+
+In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto`: a
+`close_notify` at Application, a fatal alert at the current encryption level. Send
+them as an alert record. In `.quic` mode nothing is queued, because a CRYPTO
+stream carries no alerts (RFC 9001 §4.8). Close with a CONNECTION_CLOSE frame, for
+a fatal alert of type 0x1c with the code `alert.toQuicCryptoError(desc)`.
 
 Both queue 2 bytes for `pollCrypto`. In `.quic` mode do not send them: RFC 9001
 §4.8 allows no alerts in CRYPTO frames and has no `close_notify`. Close with a
@@ -602,15 +609,14 @@ always does, because QUIC has its own key update (RFC 9001 §6).
 After any alert send, the Context is `.terminated`.
 
 ```zig
-// Orderly shutdown in .tls mode:
+// .tls mode: orderly shutdown. The last 2 bytes are the alert.
 try ctx.sendCloseNotify();
 const bytes = try ctx.pollCrypto(allocator, .Application);
 defer allocator.free(bytes);
 // The last 2 bytes are the alert; send them as an alert record.
 
-// Fatal error in .quic mode:
-try ctx.sendHandshakeFailure();
-// CONNECTION_CLOSE of type 0x1c with code 0x0128.
+// .quic mode: after an error of processCrypto or sendFatalAlert.
+if (ctx.sentAlert()) |desc| closeQuicConnection(ztls.alert.toQuicCryptoError(desc));
 ```
 
 ## Signature Module
@@ -647,6 +653,34 @@ defer rsa_spki.deinit();
 
 0-RTT session resumption support (RFC 8446 Section 8).
 
+### Ticket PSK
+
+`Context.resumptionPsk(ticket_nonce, out)` computes the PSK of a ticket (RFC 8446
+§4.6.1) on either side once the handshake is complete. Do not use anything else as
+the PSK of a ticket.
+
+```zig
+// Server: issue a ticket. Each one of a connection gets its own nonce.
+var buf: [48]u8 = undefined;
+const psk = try ctx.resumptionPsk(&nonce, &buf); // store it for on_ticket_lookup
+const body = try ztls.tls13.buildNewSessionTicket(allocator, .{ .ticket_nonce = &nonce, ... });
+
+// Client: in on_session_ticket.
+const psk = try ctx.resumptionPsk(ticket.ticket_nonce, &buf);
+// Store with it: ticket.ticket, ticket.ticket_age_add, ticket.ticket_lifetime, the
+// time of arrival and ctx.negotiated_cipher_suite (Config.resumption_cipher_suite).
+```
+
+The PSK is a secret: wipe `buf` when it is stored.
+
+### Cipher Suite
+
+Early data is protected with the cipher suite of the ticket's connection. A
+client stores the suite with the ticket and sets `Config.resumption_cipher_suite`.
+`Context.earlyDataCipherSuite()` returns the suite for the secret that
+`on_secret_available` announces at Initial. If the server chooses another suite,
+it refuses the early data and the handshake goes on.
+
 ### Anti-Replay Store
 
 A server accepts 0-RTT only with `Config.persistent_anti_replay_store`. If it is
@@ -658,9 +692,9 @@ config.persistent_anti_replay_store = replay_store.interface();
 ```
 
 It holds every ClientHello for 30 seconds (`replay_period_ms`), longer than one
-could be replayed. When it is full, and for the first 30 seconds after `init`, it
-refuses 0-RTT and the handshake goes on as 1-RTT. Capacity: 0-RTT handshakes per
-second times 30. Servers that accept each other's tickets have to share a store:
+could be replayed. For the first 30 seconds after `init`, and for 30 seconds after
+a ClientHello that found it full, it refuses 0-RTT and the handshake goes on as
+1-RTT. Capacity: 0-RTT handshakes per second times 30. Servers that accept each other's tickets have to share a store:
 implement `PersistentAntiReplayStore` (see [RUNBOOK.md](RUNBOOK.md)).
 
 `AntiReplayWindow` and `AntiReplayWindowSized(N)` drop their oldest entry by
