@@ -6,7 +6,9 @@
 const std = @import("std");
 const testing = std.testing;
 const tls13 = @import("tls13");
+const tls13_full = @import("tls13_full");
 const sct = @import("sct");
+const certs = @import("test_certs");
 const fixtures = @import("auth_fixtures.zig");
 const hostile = @import("hostile_peer.zig");
 
@@ -115,4 +117,128 @@ test "offer (control): this library's server ignores the request" {
     try testing.expect(client.handshakeComplete() and server.handshakeComplete());
     try testing.expectEqual(null, client.peer_ocsp_response);
     try testing.expectEqual(null, client.peer_sct_list);
+}
+
+const Entry = tls13_full.CertificateEntryData;
+
+/// `config`'s client with a server that sends `entries`. On failure `alert`
+/// gets the alert the client sent.
+fn connect(config: tls13.Config, entries: []const Entry, key: []const u8, alert: *[2]u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var client = try tls13.Context.init(config, .{});
+    defer client.deinit();
+    try client.startClientHandshake();
+    var server = hostile.Server.init(arena);
+    try client.processCrypto(.Initial, try server.serverHello(try fixtures.poll(arena, &client, .Initial), null));
+    try server.encryptedExtensions();
+    try server.flight.send(.certificate, try tls13_full.buildCertificate(arena, &.{}, entries));
+    try server.certificateVerify(key);
+    try server.flight.finished();
+    client.processCrypto(.Handshake, try server.flight.take()) catch |err| {
+        const sent = try fixtures.poll(arena, &client, .Handshake);
+        if (sent.len == 2) alert.* = sent[0..2].*;
+        return err;
+    };
+    try testing.expect(client.handshakeComplete());
+}
+
+/// A client for the sct_hs leaf, whose fixtures include a good staple.
+fn sctClient() tls13.Config {
+    var config = fixtures.clientConfig();
+    config.server_name = "sct-hs.example.com";
+    config.trusted_ca_der = &.{certs.sct_hs_ca};
+    return config;
+}
+
+test "unsolicited: a client refuses a staple or SCT list it did not ask for" {
+    const none = sctClient();
+    var ocsp = sctClient();
+    ocsp.require_ocsp = true;
+    var scts = sctClient();
+    scts.require_scts = true;
+
+    const leaf: Entry = .{ .cert = certs.sct_hs_leaf };
+    const ca: Entry = .{ .cert = certs.sct_hs_ca };
+    var stapled = leaf;
+    stapled.ocsp_response = certs.sct_hs_ocsp_good;
+    var listed = leaf;
+    listed.sct_list = certs.sct_hs_good;
+    var both = stapled;
+    both.sct_list = certs.sct_hs_good;
+    var stapled_ca = ca;
+    stapled_ca.ocsp_response = certs.sct_hs_ocsp_good;
+    var listed_ca = ca;
+    listed_ca.sct_list = certs.sct_hs_good;
+
+    var alert: [2]u8 = undefined;
+    // Controls: nothing extra, and what was asked for.
+    try connect(none, &.{ leaf, ca }, certs.sct_hs_leaf_key, &alert);
+    try connect(ocsp, &.{ stapled, ca }, certs.sct_hs_leaf_key, &alert);
+    try connect(scts, &.{ listed, ca }, certs.sct_hs_leaf_key, &alert);
+
+    const Case = struct { config: tls13.Config, entries: [2]Entry };
+    for ([_]Case{
+        .{ .config = none, .entries = .{ stapled, ca } },
+        .{ .config = none, .entries = .{ listed, ca } },
+        .{ .config = none, .entries = .{ leaf, stapled_ca } },
+        .{ .config = none, .entries = .{ leaf, listed_ca } },
+        .{ .config = ocsp, .entries = .{ both, ca } },
+        .{ .config = scts, .entries = .{ both, ca } },
+    }) |case| {
+        alert = .{ 0, 0 };
+        try testing.expectError(
+            error.UnsolicitedExtension,
+            connect(case.config, &case.entries, certs.sct_hs_leaf_key, &alert),
+        );
+        try testing.expectEqual([2]u8{ 2, 110 }, alert); // fatal unsupported_extension
+    }
+}
+
+test "unsolicited: a server refuses them from a client, as it never asks" {
+    const Case = struct { entry: Entry, err: ?anyerror };
+    for ([_]Case{
+        .{ .entry = .{ .cert = certs.client_chain_leaf }, .err = null },
+        .{
+            .entry = .{ .cert = certs.client_chain_leaf, .ocsp_response = certs.sct_hs_ocsp_good },
+            .err = error.UnsolicitedExtension,
+        },
+        .{
+            .entry = .{ .cert = certs.client_chain_leaf, .sct_list = certs.sct_hs_good },
+            .err = error.UnsolicitedExtension,
+        },
+    }) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var server = try tls13.Context.init(fixtures.mtlsServerConfig(), .{});
+        defer server.deinit();
+        var client = try fixtures.clientAfterServerFlight(arena, &server);
+        defer client.deinit();
+        try client.flight.send(.certificate, try tls13_full.buildCertificate(arena, &.{}, &.{case.entry}));
+        try client.certificateVerify(certs.client_chain_leaf_key);
+        try client.flight.finished();
+        const result = server.processCrypto(.Handshake, try client.flight.take());
+        if (case.err) |err| try testing.expectError(err, result) else try result;
+    }
+}
+
+test "must-staple: a client that asked for a staple does not go without" {
+    var config = fixtures.clientConfig();
+    config.server_name = "rv.example.com";
+    config.trusted_ca_der = &.{certs.rv_ca};
+    const leaf = [_]Entry{.{ .cert = certs.rv_leaf }};
+    const must_staple = [_]Entry{.{ .cert = certs.rv_ms_leaf }};
+    var alert: [2]u8 = undefined;
+
+    // Not asked: the server had no chance to staple.
+    try connect(config, &must_staple, certs.rv_ms_leaf_key, &alert);
+    // Asked through trusted_ct_logs, which does not make a staple mandatory.
+    config.trusted_ct_logs = &.{};
+    try connect(config, &leaf, certs.rv_leaf_key, &alert);
+    try testing.expectError(
+        error.MissingOcspResponse,
+        connect(config, &must_staple, certs.rv_ms_leaf_key, &alert),
+    );
 }
