@@ -105,3 +105,24 @@ pub const client_chain_ca = @embedFile("test_certs/client_chain_ca.der");
 pub const client_chain_other_ca = @embedFile("test_certs/client_chain_other_ca.der");
 pub const client_chain_leaf = @embedFile("test_certs/client_chain_leaf.der");
 pub const client_chain_leaf_key = @embedFile("test_certs/client_chain_leaf_key.der");
+
+// CRLs and OCSP responses signed with RSA-PSS (gen_revocation_rsa_pss.py).
+pub const rvp_ca = @embedFile("test_certs/rvp_ca.der");
+pub const rvp_crl_inner_oid = @embedFile("test_certs/rvp_crl_inner_oid.der");
+pub const rvp_crl_inner_salt = @embedFile("test_certs/rvp_crl_inner_salt.der");
+pub const rvp_crl_named_sha1 = @embedFile("test_certs/rvp_crl_named_sha1.der");
+pub const rvp_crl_no_params = @embedFile("test_certs/rvp_crl_no_params.der");
+pub const rvp_crl_sha1 = @embedFile("test_certs/rvp_crl_sha1.der");
+pub const rvp_crl_sha256_salt20 = @embedFile("test_certs/rvp_crl_sha256_salt20.der");
+pub const rvp_crl_sha256_salt32 = @embedFile("test_certs/rvp_crl_sha256_salt32.der");
+pub const rvp_crl_sha384_revoked = @embedFile("test_certs/rvp_crl_sha384_revoked.der");
+pub const rvp_crl_sha384_salt48 = @embedFile("test_certs/rvp_crl_sha384_salt48.der");
+pub const rvp_crl_sha512_salt64 = @embedFile("test_certs/rvp_crl_sha512_salt64.der");
+pub const rvp_leaf = @embedFile("test_certs/rvp_leaf.der");
+pub const rvp_ocsp_named_sha1 = @embedFile("test_certs/rvp_ocsp_named_sha1.der");
+pub const rvp_ocsp_no_params = @embedFile("test_certs/rvp_ocsp_no_params.der");
+pub const rvp_ocsp_sha256_salt20 = @embedFile("test_certs/rvp_ocsp_sha256_salt20.der");
+pub const rvp_ocsp_sha256_salt32 = @embedFile("test_certs/rvp_ocsp_sha256_salt32.der");
+pub const rvp_ocsp_sha384_revoked = @embedFile("test_certs/rvp_ocsp_sha384_revoked.der");
+pub const rvp_ocsp_sha384_salt48 = @embedFile("test_certs/rvp_ocsp_sha384_salt48.der");
+pub const rvp_ocsp_sha512_salt64 = @embedFile("test_certs/rvp_ocsp_sha512_salt64.der");
