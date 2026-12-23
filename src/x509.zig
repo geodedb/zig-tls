@@ -790,11 +790,21 @@ fn validateTimeFields(month: u8, day: u8, hh: u8, mm: u8, ss: u8) !void {
     if (ss > 59) return error.UnsupportedTimeFormat;
 }
 
-fn unwrapExtnValueToBytes(extn_val_or_octets: []const u8) []const u8 {
-    // extnValue is an OCTET STRING containing DER of the actual extension value
-    var d = asn1.Decoder.init(extn_val_or_octets);
-    const inner = d.readOctetString() catch return extn_val_or_octets; // tolerate if already raw
-    return inner;
+/// Error unless `d` has been read to its end.
+fn expectEnd(d: *const asn1.Decoder) !void {
+    if (d.off != d.buf.len) return error.TrailingData;
+}
+
+/// Value of a non-negative INTEGER given its content bytes. Values above
+/// `maxInt(u32)` saturate: every such count means "no practical limit".
+fn countFromInteger(content: []const u8) !u32 {
+    if (content.len == 0 or content[0] >= 0x80) return error.InvalidInteger;
+    var v: u32 = 0;
+    for (content) |octet| {
+        const shifted = std.math.mul(u32, v, 256) catch return std.math.maxInt(u32);
+        v = shifted | octet;
+    }
+    return v;
 }
 
 /// Parse Subject Alternative Name extension (OID 2.5.29.17).
@@ -802,15 +812,15 @@ fn unwrapExtnValueToBytes(extn_val_or_octets: []const u8) []const u8 {
 /// RFC 5280 §4.2.1.6
 fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
     var vd2 = asn1.Decoder.init(inner);
-    const san_seq = vd2.readSequence() catch return null;
+    const san_seq = try vd2.readSequence();
     var dns_list: [32][]const u8 = undefined;
     var dns_len: usize = 0;
     var ip_list: [32][]const u8 = undefined;
     var ip_len: usize = 0;
     var s2 = asn1.Decoder.init(san_seq);
-    while (dns_len < dns_list.len and ip_len < ip_list.len) {
-        const gn = s2.readTLV() catch break;
-        if (asn1.tagClass(gn.tag) != .context) continue;
+    while (s2.off < s2.buf.len) {
+        const gn = try s2.readTLV();
+        if (asn1.tagClass(gn.tag) != .context) return error.UnexpectedTag;
         switch (asn1.tagNumber(gn.tag)) {
             // dNSName [2] IA5String
             2 => {
@@ -821,7 +831,8 @@ fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
             },
             // iPAddress [7] OCTET STRING (4 bytes IPv4, 16 bytes IPv6)
             7 => {
-                if (ip_len < ip_list.len and (gn.val.len == 4 or gn.val.len == 16)) {
+                if (gn.val.len != 4 and gn.val.len != 16) return error.InvalidAddress;
+                if (ip_len < ip_list.len) {
                     ip_list[ip_len] = gn.val;
                     ip_len += 1;
                 }
@@ -850,34 +861,34 @@ fn parseExtSan(alloc: std.mem.Allocator, inner: []const u8) !?SubjectAltName {
 /// Parse Basic Constraints extension (OID 2.5.29.19).
 /// Extracts CA flag and optional pathLenConstraint.
 /// RFC 5280 §4.2.1.9
-fn parseExtBasicConstraints(inner: []const u8) ?BasicConstraints {
-    var bd = asn1.Decoder.init(inner);
-    const bc_seq = bd.readSequence() catch return null;
-    var b2 = asn1.Decoder.init(bc_seq);
-    var ca = false;
-    var path_len: ?u32 = null;
-    const tlv_ca = b2.readTLV() catch null;
-    if (tlv_ca) |t| {
-        if (asn1.tagClass(t.tag) == .universal and asn1.tagNumber(t.tag) == 1 and t.val.len >= 1)
-            ca = (t.val[0] != 0);
-        const tlv_pl = b2.readTLV() catch null;
-        if (tlv_pl) |pl| {
-            if (asn1.tagClass(pl.tag) == .universal and asn1.tagNumber(pl.tag) == 2) {
-                var v: u32 = 0;
-                for (pl.val) |bb| v = (v << 8) | bb;
-                path_len = v;
-            }
-        }
+fn parseExtBasicConstraints(inner: []const u8) !BasicConstraints {
+    var outer = asn1.Decoder.init(inner);
+    var body = asn1.Decoder.init(try outer.readSequence());
+    var out = BasicConstraints{};
+    if (body.off == body.buf.len) return out;
+    var field = try body.readTLV();
+    if (field.tag == 0x01) {
+        if (field.val.len != 1) return error.InvalidBoolean;
+        out.ca = switch (field.val[0]) {
+            0x00 => false, // DER omits the default, but some CAs encode it
+            0xFF => true,
+            else => return error.InvalidBoolean,
+        };
+        if (body.off == body.buf.len) return out;
+        field = try body.readTLV();
     }
-    return .{ .ca = ca, .path_len = path_len };
+    if (field.tag != 0x02) return error.UnexpectedTag;
+    out.path_len = try countFromInteger(field.val);
+    try expectEnd(&body);
+    return out;
 }
 
 /// Parse Key Usage extension (OID 2.5.29.15).
 /// Extracts the key usage bit string as a u16 bitmask (MSB-first).
 /// RFC 5280 §4.2.1.3
-fn parseExtKeyUsage(inner: []const u8) ?KeyUsage {
+fn parseExtKeyUsage(inner: []const u8) !KeyUsage {
     var kd = asn1.Decoder.init(inner);
-    const bits = kd.readBitString() catch return null;
+    const bits = try kd.readBitString();
     var mask: u16 = 0;
     if (bits.len >= 1) {
         mask |= @as(u16, bits[0]) << 8;
@@ -891,9 +902,9 @@ fn parseExtKeyUsage(inner: []const u8) ?KeyUsage {
 /// Parse Extended Key Usage extension (OID 2.5.29.37).
 /// Extracts serverAuth, clientAuth, and OCSPSigning purpose flags.
 /// RFC 5280 §4.2.1.12
-fn parseExtExtKeyUsage(inner: []const u8) ?ExtKeyUsage {
+fn parseExtExtKeyUsage(inner: []const u8) !ExtKeyUsage {
     var ed2 = asn1.Decoder.init(inner);
-    const seq2 = ed2.readSequence() catch return null;
+    const seq2 = try ed2.readSequence();
     var e2 = asn1.Decoder.init(seq2);
     var server_auth = false;
     var client_auth = false;
@@ -904,8 +915,8 @@ fn parseExtExtKeyUsage(inner: []const u8) ?ExtKeyUsage {
     const id_kp_server_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 }; // 1.3.6.1.5.5.7.3.1
     const id_kp_client_auth = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 }; // 1.3.6.1.5.5.7.3.2 (SEC-031)
     const id_kp_ocsp_signing = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09 }; // 1.3.6.1.5.5.7.3.9
-    while (true) {
-        const oid2 = e2.readOID() catch break;
+    while (e2.off < e2.buf.len) {
+        const oid2 = try e2.readOID();
         if (asn1.oidEqual(oid2, &id_kp_server_auth)) server_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_client_auth)) client_auth = true;
         if (asn1.oidEqual(oid2, &id_kp_ocsp_signing)) ocsp_signing = true;
@@ -998,14 +1009,14 @@ fn generalNameBit(form: u8) u32 {
 /// ignoring policyQualifiers. Returns null when no policies are present.
 fn parseExtCertificatePolicies(alloc: std.mem.Allocator, inner: []const u8) !?CertificatePolicies {
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF PolicyInformation
+    const seq = try d.readSequence(); // SEQUENCE OF PolicyInformation
     var it = asn1.Decoder.init(seq);
     var buf: [32][]const u8 = undefined;
     var n: usize = 0;
-    while (true) {
-        const pinfo = it.readSequence() catch break; // PolicyInformation SEQUENCE
+    while (it.off < it.buf.len) {
+        const pinfo = try it.readSequence(); // PolicyInformation SEQUENCE
         var pd = asn1.Decoder.init(pinfo);
-        const oid = pd.readOID() catch continue; // policyIdentifier
+        const oid = try pd.readOID(); // policyIdentifier
         if (n < buf.len) {
             buf[n] = oid;
             n += 1;
@@ -1027,21 +1038,21 @@ fn parseExtCertificatePolicies(alloc: std.mem.Allocator, inner: []const u8) !?Ce
 /// into `inner`). Returns null when no URIs are found.
 fn parseExtCrlDistributionPoints(alloc: std.mem.Allocator, inner: []const u8) !?CrlDistributionPoints {
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF DistributionPoint
+    const seq = try d.readSequence(); // SEQUENCE OF DistributionPoint
     var it = asn1.Decoder.init(seq);
     var buf: [32][]const u8 = undefined;
     var n: usize = 0;
-    while (true) {
-        const dp = it.readTLV() catch break; // DistributionPoint SEQUENCE (tag 0x30)
-        var dpd = asn1.Decoder.init(dp.val);
-        const dp0 = dpd.readTLV() catch continue; // distributionPoint [0] (0xA0) OPTIONAL
+    while (it.off < it.buf.len) {
+        var dpd = asn1.Decoder.init(try it.readSequence()); // DistributionPoint
+        if (dpd.buf.len == 0) continue; // every field is OPTIONAL
+        const dp0 = try dpd.readTLV(); // distributionPoint [0] (0xA0) OPTIONAL
         if (dp0.tag != 0xA0) continue;
         var nd = asn1.Decoder.init(dp0.val); // DistributionPointName CHOICE
-        const fullname = nd.readTLV() catch continue;
+        const fullname = try nd.readTLV();
         if (fullname.tag != 0xA0) continue; // fullName [0]; nameRelativeToCRLIssuer [1] unsupported
         var gd = asn1.Decoder.init(fullname.val); // GeneralNames
-        while (true) {
-            const gn = gd.readTLV() catch break;
+        while (gd.off < gd.buf.len) {
+            const gn = try gd.readTLV();
             if (gn.tag == 0x86 and n < buf.len) { // [6] uniformResourceIdentifier
                 buf[n] = gn.val;
                 n += 1;
@@ -1064,17 +1075,17 @@ fn parseExtAuthorityInfoAccess(alloc: std.mem.Allocator, inner: []const u8) !?Au
     const oid_ocsp = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01 }; // 1.3.6.1.5.5.7.48.1
     const oid_caissuers = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02 }; // 1.3.6.1.5.5.7.48.2
     var d = asn1.Decoder.init(inner);
-    const seq = d.readSequence() catch return null; // SEQUENCE OF AccessDescription
+    const seq = try d.readSequence(); // SEQUENCE OF AccessDescription
     var it = asn1.Decoder.init(seq);
     var ob: [16][]const u8 = undefined;
     var on: usize = 0;
     var cb: [16][]const u8 = undefined;
     var cn: usize = 0;
-    while (true) {
-        const ad = it.readSequence() catch break; // AccessDescription SEQUENCE
+    while (it.off < it.buf.len) {
+        const ad = try it.readSequence(); // AccessDescription SEQUENCE
         var add = asn1.Decoder.init(ad);
-        const method = add.readOID() catch continue; // accessMethod
-        const loc = add.readTLV() catch continue; // accessLocation GeneralName
+        const method = try add.readOID(); // accessMethod
+        const loc = try add.readTLV(); // accessLocation GeneralName
         if (loc.tag == 0x86) { // uniformResourceIdentifier
             if (std.mem.eql(u8, method, &oid_ocsp) and on < ob.len) {
                 ob[on] = loc.val;
@@ -1105,11 +1116,12 @@ fn parseExtAuthorityInfoAccess(alloc: std.mem.Allocator, inner: []const u8) !?Au
 /// Parse the inhibitAnyPolicy extension value (OID 2.5.29.54).
 ///
 /// RFC 5280 §4.2.1.14: inhibitAnyPolicy ::= SkipCerts (INTEGER). Returns the
-/// SkipCerts value (clamped to u32) or null on a malformed/oversized integer.
-fn parseExtInhibitAnyPolicy(inner: []const u8) ?u32 {
+/// SkipCerts value, saturated to u32.
+fn parseExtInhibitAnyPolicy(inner: []const u8) !u32 {
     var d = asn1.Decoder.init(inner);
-    const v = d.readInteger() catch return null;
-    return std.math.cast(u32, v);
+    const skip_certs = try d.readTLV();
+    if (skip_certs.tag != 0x02) return error.UnexpectedTag;
+    return countFromInteger(skip_certs.val);
 }
 
 /// Parse Policy Constraints (OID 2.5.29.36) and Policy Mappings (OID 2.5.29.33).
@@ -1122,19 +1134,20 @@ const PolicyExtResult = struct {
 
 fn parseExtPolicyMappings(alloc: std.mem.Allocator, inner: []const u8) !?PolicyMappings {
     var pmd = asn1.Decoder.init(inner);
-    const pm_seq = pmd.readSequence() catch return null;
+    const pm_seq = try pmd.readSequence();
     var pm_dec = asn1.Decoder.init(pm_seq);
 
     var mappings: [16]PolicyMapping = undefined;
     var mappings_len: usize = 0;
 
-    while (mappings_len < mappings.len) {
-        const mapping_seq = pm_dec.readSequence() catch break;
+    while (pm_dec.off < pm_dec.buf.len) {
+        const mapping_seq = try pm_dec.readSequence();
         var map_dec = asn1.Decoder.init(mapping_seq);
 
-        const issuer_policy = map_dec.readOID() catch break;
-        const subject_policy = map_dec.readOID() catch break;
+        const issuer_policy = try map_dec.readOID();
+        const subject_policy = try map_dec.readOID();
 
+        if (mappings_len == mappings.len) return error.TooManyPolicyMappings;
         mappings[mappings_len] = .{
             .issuer_policy = issuer_policy,
             .subject_policy = subject_policy,
@@ -1150,29 +1163,20 @@ fn parseExtPolicyMappings(alloc: std.mem.Allocator, inner: []const u8) !?PolicyM
     return null;
 }
 
-fn parseExtPolicyConstraints(inner: []const u8) ?PolicyConstraints {
+fn parseExtPolicyConstraints(inner: []const u8) !?PolicyConstraints {
     var pcd = asn1.Decoder.init(inner);
-    const pc_seq = pcd.readSequence() catch return null;
+    const pc_seq = try pcd.readSequence();
     var pc_dec = asn1.Decoder.init(pc_seq);
 
     var req_exp_policy: ?u32 = null;
     var inh_pol_map: ?u32 = null;
 
-    while (true) {
-        const field_tlv = pc_dec.readTLV() catch break;
-        if (asn1.tagClass(field_tlv.tag) != .context) continue;
-        const tag_num = asn1.tagNumber(field_tlv.tag);
-
-        // requireExplicitPolicy [0] SkipCerts
-        // inhibitPolicyMapping [1] SkipCerts
-        if (tag_num == 0 or tag_num == 1) {
-            var skip_certs: u32 = 0;
-            for (field_tlv.val) |b| skip_certs = (skip_certs << 8) | b;
-            if (tag_num == 0) {
-                req_exp_policy = skip_certs;
-            } else {
-                inh_pol_map = skip_certs;
-            }
+    while (pc_dec.off < pc_dec.buf.len) {
+        const field_tlv = try pc_dec.readTLV();
+        switch (field_tlv.tag) {
+            0x80 => req_exp_policy = try countFromInteger(field_tlv.val), // requireExplicitPolicy [0]
+            0x81 => inh_pol_map = try countFromInteger(field_tlv.val), // inhibitPolicyMapping [1]
+            else => return error.UnexpectedTag,
         }
     }
 
@@ -1489,120 +1493,108 @@ fn parseExtensionsBlock(alloc: std.mem.Allocator, ti: *asn1.Decoder) !ParsedExte
     var seen_oids: [MAX_X509_EXTENSIONS][]const u8 = undefined;
     var seen_count: usize = 0;
 
-    while (true) {
-        const tlv = ti.readTLV() catch break;
-        if (asn1.tagClass(tlv.tag) != .context) continue;
-        const tag_no = asn1.tagNumber(tlv.tag);
-        // Skip issuerUniqueID [1] and subjectUniqueID [2]
-        if (tag_no == 1 or tag_no == 2) continue;
-        if (!asn1.isConstructed(tlv.tag)) continue;
+    while (ti.off < ti.buf.len) {
+        const tlv = try ti.readTLV();
+        switch (tlv.tag) {
+            0x81, 0x82 => continue, // issuerUniqueID [1], subjectUniqueID [2]
+            0xA3 => {},
+            else => return error.UnexpectedTag,
+        }
 
         var ed = asn1.Decoder.init(tlv.val);
-        const exts_seq = ed.readSequence() catch continue;
-        var exd = asn1.Decoder.init(exts_seq);
-        while (true) {
-            const ext = exd.readSequence() catch break;
-            var one = asn1.Decoder.init(ext);
-            const oid = one.readOID() catch continue;
+        var exd = asn1.Decoder.init(try ed.readSequence());
+        try expectEnd(&ed);
+        while (exd.off < exd.buf.len) {
+            const ext = try parseExtensionEntry(try exd.readSequence());
 
             // SEC-079: reject duplicates before the OID dispatcher
             // allocates anything — this both honours RFC 5280 §4.2 and
             // closes the SEC-NEW-E errdefer leak (an overwrite would
             // strand the previously-allocated slice).
             for (seen_oids[0..seen_count]) |prev_oid| {
-                if (std.mem.eql(u8, prev_oid, oid)) return error.DuplicateExtension;
+                if (std.mem.eql(u8, prev_oid, ext.oid)) return error.DuplicateExtension;
             }
             if (seen_count >= MAX_X509_EXTENSIONS) return error.TooManyExtensions;
-            seen_oids[seen_count] = oid;
+            seen_oids[seen_count] = ext.oid;
             seen_count += 1;
 
-            // SEC-075: Parse optional critical BOOLEAN (DEFAULT FALSE).
-            // RFC 5280 §4.1: Extension ::= SEQUENCE {
-            //   extnID OBJECT IDENTIFIER,
-            //   critical BOOLEAN DEFAULT FALSE,
-            //   extnValue OCTET STRING
-            // }
-            var critical: bool = false;
-            const tlv1 = one.readTLV() catch continue;
-
-            // If tlv1 is BOOLEAN (tag 0x01), read critical then extnValue.
-            // Otherwise tlv1 IS extnValue; critical defaults to FALSE.
-            var ext_val_raw: []const u8 = undefined;
-            if (tlv1.tag == 0x01) {
-                if (tlv1.val.len != 1) return error.InvalidExtensionCritical;
-                critical = switch (tlv1.val[0]) {
-                    0x00 => false,
-                    0xFF => true,
-                    else => return error.InvalidExtensionCritical, // DER requires 0x00 or 0xFF
-                };
-                const tlv2 = one.readTLV() catch return error.InvalidExtensionValue;
-                ext_val_raw = tlv2.val;
-            } else {
-                ext_val_raw = tlv1.val;
-            }
-
-            const inner = unwrapExtnValueToBytes(ext_val_raw);
-
-            var handled = false;
-            if (oid.len >= 3 and oid[0] == 0x55 and oid[1] == 0x1d) {
-                switch (oid[2]) {
-                    0x11 => {
-                        out.san = try parseExtSan(alloc, inner);
-                        out.san_der = inner;
-                        handled = true;
-                    },
-                    0x13 => {
-                        out.basic = parseExtBasicConstraints(inner);
-                        handled = true;
-                    },
-                    0x0f => {
-                        out.ku = parseExtKeyUsage(inner);
-                        handled = true;
-                    },
-                    0x25 => {
-                        out.eku = parseExtExtKeyUsage(inner);
-                        handled = true;
-                    },
-                    0x1e => {
-                        out.name_constraints = try parseExtNameConstraints(alloc, inner);
-                        handled = true;
-                    },
-                    0x21 => {
-                        out.policy_mappings = try parseExtPolicyMappings(alloc, inner);
-                        handled = true;
-                    },
-                    0x24 => {
-                        out.policy_constraints = parseExtPolicyConstraints(inner);
-                        handled = true;
-                    },
-                    0x20 => {
-                        out.certificate_policies = try parseExtCertificatePolicies(alloc, inner);
-                        handled = true;
-                    },
-                    0x1f => {
-                        out.crl_distribution_points = try parseExtCrlDistributionPoints(alloc, inner);
-                        handled = true;
-                    },
-                    0x36 => {
-                        out.inhibit_any_policy = parseExtInhibitAnyPolicy(inner);
-                        handled = true;
-                    },
-                    else => {},
-                }
-            } else if (oid.len == 8 and std.mem.eql(u8, oid, &[_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 })) {
-                // id-pe-authorityInfoAccess (1.3.6.1.5.5.7.1.1) — id-pe, not id-ce.
-                out.authority_info_access = try parseExtAuthorityInfoAccess(alloc, inner);
-                handled = true;
-            }
+            const handled = parseKnownExtension(alloc, &out, ext.oid, ext.value) catch |e| switch (e) {
+                error.OutOfMemory, error.InvalidNameConstraints => return e,
+                else => return error.InvalidExtensionValue,
+            };
 
             // SEC-075: RFC 5280 §4.2 MUST reject critical unknown extensions.
-            if (critical and !handled) {
-                return error.UnknownCriticalExtension;
-            }
+            if (ext.critical and !handled) return error.UnknownCriticalExtension;
         }
     }
 
     return out;
+}
+
+const ExtensionEntry = struct { oid: []const u8, critical: bool, value: []const u8 };
+
+/// Split one Extension, given its SEQUENCE content (RFC 5280 §4.1):
+///   SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+fn parseExtensionEntry(entry: []const u8) !ExtensionEntry {
+    var d = asn1.Decoder.init(entry);
+    const oid = try d.readOID();
+    var critical = false;
+    var field = try d.readTLV();
+    if (field.tag == 0x01) {
+        if (field.val.len != 1) return error.InvalidExtensionCritical;
+        critical = switch (field.val[0]) {
+            0x00 => false,
+            0xFF => true,
+            else => return error.InvalidExtensionCritical, // DER requires 0x00 or 0xFF
+        };
+        field = try d.readTLV();
+    }
+    if (field.tag != 0x04) return error.InvalidExtensionValue;
+    try expectEnd(&d);
+    return .{ .oid = oid, .critical = critical, .value = field.val };
+}
+
+/// Decode an extension this library processes into `out`. Returns false for
+/// any other extension. A value that does not decode in full is an error:
+/// reading it as absent would drop the restriction it carries.
+fn parseKnownExtension(alloc: std.mem.Allocator, out: *ParsedExtensions, oid: []const u8, value: []const u8) !bool {
+    // id-pe-authorityInfoAccess (1.3.6.1.5.5.7.1.1) — id-pe, not id-ce.
+    const oid_aia = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01 };
+    if (asn1.oidEqual(oid, &oid_aia)) {
+        try expectOneValue(value);
+        out.authority_info_access = try parseExtAuthorityInfoAccess(alloc, value);
+        return true;
+    }
+    // id-ce: 2.5.29.x
+    if (oid.len != 3 or oid[0] != 0x55 or oid[1] != 0x1d) return false;
+    switch (oid[2]) {
+        0x11, 0x13, 0x0f, 0x25, 0x1e, 0x21, 0x24, 0x20, 0x1f, 0x36 => try expectOneValue(value),
+        else => return false,
+    }
+    switch (oid[2]) {
+        0x11 => {
+            out.san = try parseExtSan(alloc, value);
+            out.san_der = value;
+        },
+        0x13 => out.basic = try parseExtBasicConstraints(value),
+        0x0f => out.ku = try parseExtKeyUsage(value),
+        0x25 => out.eku = try parseExtExtKeyUsage(value),
+        0x1e => out.name_constraints = try parseExtNameConstraints(alloc, value),
+        0x21 => out.policy_mappings = try parseExtPolicyMappings(alloc, value),
+        0x24 => out.policy_constraints = try parseExtPolicyConstraints(value),
+        0x20 => out.certificate_policies = try parseExtCertificatePolicies(alloc, value),
+        0x1f => out.crl_distribution_points = try parseExtCrlDistributionPoints(alloc, value),
+        0x36 => out.inhibit_any_policy = try parseExtInhibitAnyPolicy(value),
+        else => unreachable,
+    }
+    return true;
+}
+
+/// Error unless `value` is exactly one TLV.
+fn expectOneValue(value: []const u8) !void {
+    var d = asn1.Decoder.init(value);
+    _ = try d.readTLV();
+    try expectEnd(&d);
 }
 
 pub fn parseCert(alloc: std.mem.Allocator, der: []const u8) !Certificate {
@@ -3249,8 +3241,8 @@ test "parseExtAuthorityInfoAccess: buckets OCSP and caIssuers URIs" {
 test "parseExtInhibitAnyPolicy: decodes SkipCerts INTEGER" {
     const zero = [_]u8{ 0x02, 0x01, 0x00 };
     const five = [_]u8{ 0x02, 0x01, 0x05 };
-    try std.testing.expectEqual(@as(?u32, 0), parseExtInhibitAnyPolicy(&zero));
-    try std.testing.expectEqual(@as(?u32, 5), parseExtInhibitAnyPolicy(&five));
+    try std.testing.expectEqual(@as(u32, 0), try parseExtInhibitAnyPolicy(&zero));
+    try std.testing.expectEqual(@as(u32, 5), try parseExtInhibitAnyPolicy(&five));
 }
 
 test "parseExtensionsBlock: dispatches certificatePolicies, CRLDP, AIA, inhibitAnyPolicy" {
