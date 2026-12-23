@@ -2290,6 +2290,7 @@ pub fn verifySignedData(issuer_spki_der: []const u8, signed: []const u8, algorit
 }
 
 fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8, signature: []const u8, alloc: std.mem.Allocator) bool {
+    if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
     if (comptime fips_cb.fips_enabled) {
         const digest: fips_cb.policy.Hash = switch (params.digest) {
             .sha256 => .sha256,
@@ -2298,7 +2299,6 @@ fn verifyPss(params: pss.Params, issuer_spki_der: []const u8, signed: []const u8
         };
         // Sig.verifyRsa takes no salt length.
         if (params.salt_len != params.digest.len()) return false;
-        if (!sigmod.rsaKeySizeAccepted(issuer_spki_der)) return false;
         var kp = fips_cb.Sig.KeyPair.fromRsaSpki(issuer_spki_der) catch return false;
         defer kp.deinit();
         fips_cb.Sig.verifyRsa(.pss, digest, &kp, signed, signature) catch return false;
