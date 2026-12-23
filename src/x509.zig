@@ -2461,18 +2461,19 @@ fn validateBasicConstraintsAndKu(
     // Intermediates must be CA and within pathLenConstraint; per-cert
     // validity is checked inside the same loop iteration so error
     // priority matches the pre-refactor behaviour.
+    // RFC 5280 §6.1.4(l): self-issued certificates do not count. The anchor's
+    // own limit is optional to enforce (§6.2); it is enforced, as in OpenSSL.
+    var subordinate_cas: u32 = 0;
     var i: usize = 1;
     while (i < certs.len) : (i += 1) {
         const c = certs[i];
         // BasicConstraints CA required for all but leaf
         if (c.basic) |b| {
             if (!b.ca) return error.BasicConstraints;
-            if (i != certs.len - 1) {
-                if (b.path_len) |pl| {
-                    const subordinate_cas: u32 = @intCast(i - 1);
-                    if (subordinate_cas > pl) return error.PathLenExceeded;
-                }
+            if (b.path_len) |pl| {
+                if (subordinate_cas > pl) return error.PathLenExceeded;
             }
+            if (!namesMatch(c.subject_der, c.issuer_der)) subordinate_cas += 1;
         } else return error.BasicConstraints;
         if (c.ku) |ku| {
             // CA certificates MUST assert keyCertSign when KeyUsage present (RFC 5280 §4.2.1.3)
