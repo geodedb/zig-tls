@@ -1217,7 +1217,10 @@ fn ecScalar(curve: EcCurve, der: []const u8) ![]const u8 {
 fn ecPrivateKeyScalar(curve: EcCurve, der: []const u8) ![]const u8 {
     var key = try onlySequence(der);
     if (try key.readInteger() != 1) return error.BadKey;
-    const scalar = try key.readOctetString();
+    var scalar = try key.readOctetString();
+    // GnuTLS encodes it as an INTEGER would be: with a zero byte in front if the
+    // first bit is set. RFC 5915 §3 asks for exactly the length of the curve.
+    if (scalar.len == curve.scalar_len + 1 and scalar[0] == 0) scalar = scalar[1..];
     if (scalar.len != curve.scalar_len) return error.BadKey;
     if (nextTagIs(key, 0xa0)) {
         var parameters = asn1.Decoder.init((try key.readTLV()).val);
