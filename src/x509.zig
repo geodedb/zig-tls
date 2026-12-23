@@ -966,7 +966,7 @@ fn parseNameConstraints(alloc: std.mem.Allocator, inner: []const u8) !?NameConst
                 },
                 else => {
                     if (asn1.tagClass(base.tag) != .context) return error.UnexpectedTag;
-                    nc.unsupported_forms |= generalNameBit(base.tag);
+                    nc.unsupported_forms |= generalNameBit(asn1.tagNumber(base.tag));
                 },
             }
         }
@@ -985,8 +985,9 @@ fn parseNameConstraints(alloc: std.mem.Allocator, inner: []const u8) !?NameConst
     return nc;
 }
 
-fn generalNameBit(tag: u8) u32 {
-    return @as(u32, 1) << @as(u5, @truncate(tag));
+/// Bit for a GeneralName choice number in `NameConstraints.unsupported_forms`.
+fn generalNameBit(form: u8) u32 {
+    return @as(u32, 1) << @as(u5, @truncate(form));
 }
 
 /// Parse the certificatePolicies extension value (OID 2.5.29.32).
@@ -2550,7 +2551,7 @@ fn validateNameConstraints(certs: []const Certificate, is_single_self_signed: bo
 
 fn checkCertNames(cert: *const Certificate, is_leaf: bool, nc: NameConstraints, budget: *usize) !void {
     // An empty subject (30 00) is not a name.
-    if (cert.subject_der.len > 2) try checkGeneralName(0xA4, cert.subject_der, nc, budget);
+    if (cert.subject_der.len > 2) try checkGeneralName(4, cert.subject_der, nc, budget);
 
     var has_email = false;
     if (cert.san_der.len > 0) {
@@ -2558,41 +2559,48 @@ fn checkCertNames(cert: *const Certificate, is_leaf: bool, nc: NameConstraints, 
         var names = asn1.Decoder.init(try outer.readSequence());
         while (names.off < names.buf.len) {
             const gn = try names.readTLV();
-            if (gn.tag == 0x81) has_email = true;
-            try checkGeneralName(gn.tag, gn.val, nc, budget);
+            if (asn1.tagClass(gn.tag) != .context) return error.UnexpectedTag;
+            // By tag number, as parseExtSan does, so both see the same names.
+            const form = asn1.tagNumber(gn.tag);
+            if (form == 1) has_email = true;
+            try checkGeneralName(form, gn.val, nc, budget);
         }
     }
     // matchDnsName falls back to the leaf's CN when `san` is null. The CN of a
     // CA is never used as a host name.
     if (is_leaf and cert.san == null) {
-        if (cert.subject.cn) |cn| try checkGeneralName(0x82, cn, nc, budget);
+        if (cert.subject.cn) |cn| try checkGeneralName(2, cn, nc, budget);
     }
     // RFC 5280 §4.2.1.10: without an rfc822Name, email constraints apply to
     // emailAddress attributes in the subject.
-    if (!has_email and nc.unsupported_forms & generalNameBit(0x81) != 0 and try hasEmailAttribute(cert.subject_der)) {
+    if (!has_email and nc.unsupported_forms & generalNameBit(1) != 0 and try hasEmailAttribute(cert.subject_der)) {
         return error.UnsupportedNameConstraint;
     }
 }
 
-/// Check one GeneralName, given by its tag and content, against `nc`.
-fn checkGeneralName(tag: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
-    if (nc.unsupported_forms & generalNameBit(tag) != 0) return error.UnsupportedNameConstraint;
+/// Check one GeneralName, given by its choice number and content, against `nc`.
+fn checkGeneralName(form: u8, value: []const u8, nc: NameConstraints, budget: *usize) !void {
+    if (nc.unsupported_forms & generalNameBit(form) != 0) return error.UnsupportedNameConstraint;
     const cost = nc.permitted_dns.len + nc.excluded_dns.len + nc.permitted_ip.len +
         nc.excluded_ip.len + nc.permitted_dn.len + nc.excluded_dn.len;
     if (cost > budget.*) return error.NameConstraintsTooComplex;
     budget.* -= cost;
 
-    const allowed = switch (tag) {
-        0x82 => blk: {
+    const allowed = switch (form) {
+        2 => blk: {
             // matchDnsName also accepts an IP literal written as a DNS name.
             var ip_buf: [16]u8 = undefined;
             if (ipLiteralBytes(value, &ip_buf)) |ip| {
                 if (!checkIpNameConstraints(ip, nc)) break :blk false;
             }
+            // "*.example.com" also stands for an excluded "host.example.com".
+            for (nc.excluded_dns) |excluded| {
+                if (wildcardMatch(excluded, value)) break :blk false;
+            }
             break :blk checkNameConstraints(value, nc);
         },
-        0x87 => checkIpNameConstraints(value, nc),
-        0xA4 => try checkDirectoryName(value, nc),
+        7 => checkIpNameConstraints(value, nc),
+        4 => try checkDirectoryName(value, nc),
         else => true,
     };
     if (!allowed) return error.NameConstraintsViolation;
