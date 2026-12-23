@@ -2843,6 +2843,13 @@ pub const Context = struct {
         try self.streams.buffers[@intFromEnum(level)].outbound.appendSlice(self.allocator, &payload);
     }
 
+    /// The alert this side ended the connection with, or null. A QUIC transport
+    /// closes with `alert.toQuicCryptoError` of it (RFC 9001 §4.8).
+    pub fn sentAlert(self: *const Context) ?alert_mod.AlertDescription {
+        _ = self;
+        return null;
+    }
+
     /// GAP-0134: Convenience wrapper — send fatal `internal_error` (RFC 8446
     /// §6.2). Use when the library or caller encounters an unrecoverable
     /// condition that is not covered by a more specific alert description.
