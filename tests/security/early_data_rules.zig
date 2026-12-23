@@ -218,7 +218,8 @@ fn clientAfterConfirmation(offered: bool, psk_selected: bool, body: []const u8) 
 }
 
 test "early data: a client refuses a confirmation it cannot have earned" {
-    try testing.expectError(error.ForbiddenExtension, clientAfterConfirmation(false, true, &.{}));
+    // Never asked for (RFC 8446 §4.2), or without the PSK (§4.2.10).
+    try testing.expectError(error.UnsolicitedExtension, clientAfterConfirmation(false, true, &.{}));
     try testing.expectError(error.ForbiddenExtension, clientAfterConfirmation(true, false, &.{}));
     try testing.expectError(error.MalformedExtensions, clientAfterConfirmation(true, true, &.{0}));
     try clientAfterConfirmation(true, true, &.{});
