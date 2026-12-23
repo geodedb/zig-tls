@@ -133,7 +133,13 @@ pub const Config = struct {
     ///
     /// **Valid values:** Each protocol name is 1-255 bytes (RFC 7301 length constraint).
     /// Common values: ["h3"] for HTTP/3, ["h2"] for HTTP/2.
-    /// Server selects first match in its preference order from client's list.
+    /// Server selects first match in its preference order from client's list, of
+    /// which it considers the first 64 names.
+    ///
+    /// Without a common protocol the handshake fails (`AlpnNegotiationFailed`,
+    /// no_application_protocol). If only one side uses ALPN it fails in `.quic`
+    /// mode (RFC 9001 §8.1) and goes on without a protocol in `.tls` mode, where
+    /// `Context.negotiatedAlpn` is then null.
     ///
     /// **Default:** null (ALPN not negotiated; acceptable for some QUIC applications).
     alpn_protocols: ?[]const []const u8 = null,
