@@ -102,6 +102,10 @@ pub const Spec = struct {
     extra: []const []const u8 = &.{},
     /// signatureAlgorithm inside the TBSCertificate, when not the outer one.
     inner_alg: ?[]const u8 = null,
+    /// SubjectPublicKeyInfo, instead of the one for `key`.
+    spki: ?[]const u8 = null,
+    /// notAfter as UTCTime.
+    not_after: []const u8 = "491231235959Z",
 };
 
 fn keyPair(seed: u8) !Ecdsa.KeyPair {
@@ -127,9 +131,9 @@ pub fn cert(a: std.mem.Allocator, spec: Spec) ![]u8 {
         "\x02\x01\x01", // serialNumber
         spec.inner_alg orelse alg,
         spec.issuer,
-        try tlv(a, 0x30, &.{ try tlv(a, 0x17, &.{"200101000000Z"}), try tlv(a, 0x17, &.{"491231235959Z"}) }),
+        try tlv(a, 0x30, &.{ try tlv(a, 0x17, &.{"200101000000Z"}), try tlv(a, 0x17, &.{spec.not_after}) }),
         spec.subject,
-        try tlv(a, 0x30, &.{ try tlv(a, 0x30, &.{oid_p256_key}), try tlv(a, 0x03, &.{ "\x00", &point }) }),
+        spec.spki orelse try tlv(a, 0x30, &.{ try tlv(a, 0x30, &.{oid_p256_key}), try tlv(a, 0x03, &.{ "\x00", &point }) }),
         try tlv(a, 0xA3, &.{try tlv(a, 0x30, exts.items)}),
     });
     const sig = try (try keyPair(spec.signer)).sign(tbs, null);
