@@ -1651,6 +1651,19 @@ test "ECDSA: a scalar with one zero byte in front, as GnuTLS writes it" {
     }) |der| try expectNoP256Key(der);
 }
 
+test "ECDSA P-256: a PKCS#8 key that carries its public key signs" {
+    const spki = try P256TestKey.spki();
+    const point = spki[26..].*;
+    const v1 = "\x02\x01\x01" ++ P256TestKey.algorithm ++ "\x04\x27" ++ P256TestKey.sec1;
+    const implicit = ("\x30\x81\x85" ++ v1 ++ "\x81\x42\x00").* ++ point;
+    const explicit = ("\x30\x81\x87" ++ v1 ++ "\xa1\x44\x03\x42\x00").* ++ point; // as old versions of ring
+    for ([_][]const u8{ &implicit, &explicit }) |der| {
+        const signature = try P256TestKey.sign(der);
+        defer std.testing.allocator.free(signature);
+        try std.testing.expect(try verifyCertificateVerify(.ecdsa_secp256r1_sha256, &spki, signature, "TLS 1.3, server CertificateVerify", &([_]u8{0xab} ** 32), std.testing.allocator));
+    }
+}
+
 fn expectNoP256Key(der: []const u8) !void {
     if (P256TestKey.sign(der)) |signature| {
         std.testing.allocator.free(signature);
