@@ -451,7 +451,7 @@ pub const initial_salt_v1: [20]u8 = .{
 
 /// QUIC v2 Initial Salt used for deriving initial packet protection secrets.
 ///
-/// This 20-byte constant is defined in RFC 9369 §A.1 and differs from the
+/// This 20-byte constant is defined in RFC 9369 §3.3.1 and differs from the
 /// QUIC v1 salt to prevent cross-version packet processing. Used as the salt
 /// for HKDF-Extract when deriving the initial secret from the destination
 /// connection ID in QUIC v2 connections.
@@ -459,7 +459,7 @@ pub const initial_salt_v1: [20]u8 = .{
 /// Value: 0dede3def700a6db819381be6e269dcbf9bd2ed9
 ///
 /// ## RFC Reference
-/// RFC 9369 §A.1 - QUIC Version 2 Initial Salt
+/// RFC 9369 §3.3.1 - QUIC Version 2 Initial Salt
 pub const initial_salt_v2: [20]u8 = .{
     0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93,
     0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
@@ -648,7 +648,7 @@ pub fn deriveInitialSecretV1(dcid: []const u8) [SHA256_DIGEST_LEN]u8 {
 
 /// Derive the initial secret from the destination connection ID for QUIC v2.
 ///
-/// This function implements RFC 9369 §A.1 initial secret derivation using
+/// This function implements RFC 9369 §3.3.1 initial secret derivation using
 /// the QUIC v2-specific salt:
 ///
 /// ```
@@ -664,9 +664,9 @@ pub fn deriveInitialSecretV1(dcid: []const u8) [SHA256_DIGEST_LEN]u8 {
 /// 32-byte initial secret for deriving client/server initial protection keys
 ///
 /// ## RFC References
-/// - RFC 9369 §A.1 - QUIC Version 2 Initial Salt
+/// - RFC 9369 §3.3.1 - QUIC Version 2 Initial Salt
 pub fn deriveInitialSecretV2(dcid: []const u8) [SHA256_DIGEST_LEN]u8 {
-    // RFC 9369 §A.1 - Use QUIC v2 initial salt
+    // RFC 9369 §3.3.1 - Use QUIC v2 initial salt
     return extract(&initial_salt_v2, dcid);
 }
 
@@ -684,7 +684,7 @@ pub fn deriveInitialSecretV2(dcid: []const u8) [SHA256_DIGEST_LEN]u8 {
 ///
 /// ## RFC References
 /// - RFC 9001 §5.2 - QUIC v1 Initial Secrets
-/// - RFC 9369 §A.1 - QUIC v2 Initial Secrets
+/// - RFC 9369 §3.3.1 - QUIC v2 Initial Secrets
 pub fn deriveInitialSecret(version_v2: bool, dcid: []const u8) [SHA256_DIGEST_LEN]u8 {
     return if (version_v2) deriveInitialSecretV2(dcid) else deriveInitialSecretV1(dcid);
 }
@@ -935,7 +935,7 @@ test "RFC 9001 A.1 - complete key derivation pipeline" {
     try testing.expectEqualSlices(u8, &expected_server_hp, &server_keys.hp);
 }
 
-// RFC 9369 §A.1: QUIC v2 uses different initial salt
+// RFC 9369 §3.3.1: QUIC v2 uses different initial salt
 test "RFC 9369 - QUIC v2 initial salt differs from v1" {
     const secret_v1 = deriveInitialSecretV1(&test_dcid);
     const secret_v2 = deriveInitialSecretV2(&test_dcid);

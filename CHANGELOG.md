@@ -118,6 +118,11 @@ Each of these can refuse a peer that was accepted before:
   something other than QUIC**, set `transport_mode = .tls` to keep the alerts.
 - `localTransportParameters` and `metadataView` return the parameters from
   `Config` before they are sent, and on a client.
+- An endpoint no longer tries to sign with a key it cannot use: ML-DSA, or P-384
+  and RSA without `-Dfips=true`. A client then sends an empty Certificate; its
+  handshake failed even if the server only asked for a certificate. A server
+  fails with `NoSignatureScheme` instead of `Unsupported` or
+  `UnexpectedAlgorithm`, and still resumes sessions.
 - A server without a key exchange group in common with the client fails with the
   new `HandshakeError.NoSharedGroup` and the alert `handshake_failure`.
 - Refused ClientHellos, refused 0-RTT and installed secrets are logged at debug

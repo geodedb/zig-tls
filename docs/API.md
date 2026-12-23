@@ -95,9 +95,11 @@ the exact conditions.
 | ECDSA P-384 | no | yes |
 | RSA-PSS | no | yes |
 
-In the default build, signing with a P-384 or RSA key fails with
-`error.Unsupported`, so the handshake fails. Verifying a peer's P-384 and
-RSA-PSS signatures works in both builds.
+The certificate decides. With one whose key the build cannot sign with (another
+key type, such as ML-DSA, or P-384 and RSA in the default build), a client sends an
+empty `Certificate`, and a server fails with `HandshakeError.NoSignatureScheme`
+(alert `handshake_failure`) unless it accepts a PSK. `Context.init` does not check
+this. Verifying a peer's P-384 and RSA-PSS signatures works in both builds.
 
 ### Mutual TLS (mTLS)
 
@@ -604,11 +606,6 @@ them as an alert record. In `.quic` mode nothing is queued, because a CRYPTO
 stream carries no alerts (RFC 9001 §4.8). Close with a CONNECTION_CLOSE frame, for
 a fatal alert of type 0x1c with the code `alert.toQuicCryptoError(desc)`.
 
-Both queue 2 bytes for `pollCrypto`. In `.quic` mode do not send them: RFC 9001
-§4.8 allows no alerts in CRYPTO frames and has no `close_notify`. Close with a
-CONNECTION_CLOSE frame instead, for a fatal alert of type 0x1c with the code
-`ztls.alert.toQuicCryptoError(desc)`.
-
 `sendCloseNotify()` drops nothing that is still queued, and keeps the traffic
 secrets until `deinit` so that the alert can be protected.
 `sendFatalAlert()` wipes all secrets. During the handshake it also drops our own
@@ -623,7 +620,7 @@ always does, because QUIC has its own key update (RFC 9001 §6).
 After any alert send, the Context is `.terminated`.
 
 ```zig
-// .tls mode: orderly shutdown. The last 2 bytes are the alert.
+// .tls mode: orderly shutdown.
 try ctx.sendCloseNotify();
 const bytes = try ctx.pollCrypto(allocator, .Application);
 defer allocator.free(bytes);
