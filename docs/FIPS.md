@@ -19,6 +19,16 @@ cryptography added to `tls`.
   the FIPS build at `/usr/local/ssl`). The FIPS provider's `openssl.cnf` must be
   active at runtime: `OPENSSL_CONF=<prefix>/ssl/openssl.cnf`.
 
+- **OpenSSL must be installed as shared libraries.** `linkOpenssl` links
+  `libcrypto` and `libssl` dynamically and never falls back to `libcrypto.a`,
+  because a copy linked into the program could differ from the validated
+  `fips` provider module, which OpenSSL loads at runtime. Configure OpenSSL with
+  `enable-fips shared`. If only static libraries are found, the build fails with
+  "unable to find dynamic system library". The program needs the same shared
+  libraries where it runs. Except on Windows, `<prefix>/lib64` and `<prefix>/lib`
+  are in its run path, so install them under the same prefix or point the
+  loader to them.
+
 Build/test both modes:
 
 ```sh
