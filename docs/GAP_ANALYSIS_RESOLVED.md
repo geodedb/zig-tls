@@ -273,8 +273,9 @@ were converted later the same day, see "Conformance completion" below; the
   Should be deleted or down-scoped to an honest "not implemented" marker rather
   than "fixed in place".
 - `boringssl/{performance,cross_suite_interop}.zig`, `boringssl/fuzzing.zig` —
-  arithmetic tautologies / fuzz of the test's own inline parser; re-point fuzz
-  inputs at the real `tls13_full.parse*` / `x509.parseCert` for real value.
+  arithmetic tautologies / fuzz of the test's own inline parser. Deleted under
+  SONNY-8252, with six more files that imported no library module; `tests/fuzz/`
+  feeds mutated input to the real parsers.
 
 ## Iterative appsec + codepros review run (2026-06-10)
 

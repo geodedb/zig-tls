@@ -4,13 +4,14 @@ This document tracks which RFC sections are implemented, which are
 conformance-tested, and which remain gaps. It is the canonical source
 for "are we RFC 8446 / 9001 / 5280 compliant?".
 
-The matrix is maintained alongside `tests/rfc<NNNN>/` test files. A
-section is considered "tested" only when a named test case asserts the
-MUST/SHOULD clauses of that section against production code.
+A section is considered "tested" only when a named test case asserts the
+MUST/SHOULD clauses of that section against production code. A test that
+compares its own constants does not count. The tests are in `tests/rfc<NNNN>/`,
+in `tests/security/` and next to the code in `src/`.
 
 Legend:
 
-- `[x]` -- implemented and covered by at least one `tests/rfc*/` case
+- `[x]` -- implemented and covered by at least one test that calls the library
 - `[p]` -- partially implemented or partially tested (see notes)
 - `[ ]` -- gap: either unimplemented or untested
 - `n/a` -- out of scope for this library (rationale below)
@@ -58,7 +59,7 @@ Legend:
 | 5.5     | Retry integrity                          | n/a  | n/a  |
 | 6       | Key updates                              | [p]  | [p]  |
 | 8.1     | ALPN is mandatory                        | [p]  | [p]  |
-| 8.2     | Transport parameters extension           | [x]  | [x]  |
+| 8.2     | Transport parameters extension           | [p]  | [x]  |
 
 RFC 9369 (QUIC v2): §3.3.1 (initial salt) and §3.3.2 (labels) are implemented in
 `src/key_schedule.zig`. Version negotiation belongs to the transport.
@@ -67,7 +68,7 @@ RFC 9369 (QUIC v2): §3.3.1 (initial salt) and §3.3.2 (labels) are implemented 
 
 | Section | Clause                                   | Impl | Test |
 |---------|------------------------------------------|------|------|
-| 4.1     | Basic certificate fields                 | [x]  | [x]  |
+| 4.1     | Basic certificate fields                 | [p]  | [x]  |
 | 4.2     | Refusal of unknown critical extensions   | [x]  | [x]  |
 | 4.2.1.3 | KeyUsage extension                       | [x]  | [x]  |
 | 4.2.1.6 | SubjectAltName extension                 | [x]  | [x]  |
@@ -94,6 +95,10 @@ Notes on `[p]` rows:
   transport's.
 - **RFC 9001 §8.1:** ALPN is negotiated and enforced if at least one side
   configures it. If neither does, the handshake goes on without a protocol.
+- **RFC 9001 §8.2:** in `.tls` mode a Context accepts the extension from the
+  peer. The RFC wants a fatal `unsupported_extension` alert there.
+- **RFC 5280 §4.1:** the version number is not evaluated, and serial numbers that
+  §4.1.2.2 forbids to CAs (zero, negative, longer than 20 octets) are accepted.
 - **RFC 5280 §4.2.1.11:** certificate policies are not evaluated. A chain in
   which `requireExplicitPolicy` takes effect is refused.
 - **RFC 5280 §5:** with `Config.crls_der` the handshake checks the peer's leaf
