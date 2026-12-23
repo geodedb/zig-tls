@@ -335,7 +335,7 @@ fn clientExtensionsOffset(body: []const u8) usize {
     return pos;
 }
 
-fn withExtensions(arena: Allocator, body: []const u8, extra: []const u8) ![]u8 {
+pub fn withExtensions(arena: Allocator, body: []const u8, extra: []const u8) ![]u8 {
     const out = try std.mem.concat(arena, u8, &.{ body, extra });
     const at = clientExtensionsOffset(out);
     std.mem.writeInt(u16, out[at..][0..2], @intCast(out.len - at - 2), .big);
