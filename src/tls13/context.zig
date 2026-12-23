@@ -2816,8 +2816,8 @@ pub const Context = struct {
     }
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
-    /// ("close_notify"). In `.tls` mode `pollCrypto(.Application)` then returns
-    /// its 2 bytes, for a record of type alert. In `.quic` mode nothing is
+    /// ("close_notify"). In `.tls` mode its 2 bytes are queued, for a record of
+    /// type alert, at the same level as by `sendFatalAlert`. In `.quic` mode nothing is
     /// queued: close with CONNECTION_CLOSE and NO_ERROR. The Context is
     /// transitioned to `.terminated`; no further handshake/application
     /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
@@ -2833,7 +2833,20 @@ pub const Context = struct {
         if (self.phase == .terminated) return;
         self.clearClientKeyShare();
         self.phase = .terminated;
-        try self.queueAlert(.Application, .{ .level = .warning, .description = .close_notify });
+        try self.queueAlert(self.sendLevel(), .{ .level = .warning, .description = .close_notify });
+    }
+
+    /// The highest level at which we have a key and the peer reads. A client's
+    /// server reads with Handshake keys until it has the client's Finished.
+    ///
+    /// For a server between its own Finished and the client's this is Handshake,
+    /// though the client already reads with Application keys; see
+    /// `sendFatalAlert`.
+    fn sendLevel(self: *const Context) EncryptionLevel {
+        const application = self.secrets.application.send.valid and
+            (self.config.role == .Server or self.flags.local_finished_sent);
+        if (application) return .Application;
+        return if (self.secrets.handshake.send.valid) .Handshake else .Initial;
     }
 
     /// Keep the alert for `sentAlert` and, over TLS records, queue its bytes. A
@@ -2860,6 +2873,13 @@ pub const Context = struct {
     /// is complete). Wipes all secrets (§6.2) and transitions the Context to
     /// `.terminated`.
     ///
+    /// Limit: once a server has sent its Finished, the client expects Application
+    /// keys, but the server gets those only with the client's Finished. A client
+    /// refused in between, for example because of its certificate, cannot read
+    /// the alert and sees a record it cannot decrypt. The key is not announced
+    /// earlier, because the application could take that for permission to send
+    /// to a client that is not authenticated yet.
+    ///
     /// Before the handshake is complete, our own handshake bytes that were not
     /// polled yet are dropped: they may be half a flight. If a hello was among
     /// them the peer has no Handshake keys, so the alert goes out at Initial.
@@ -2870,14 +2890,10 @@ pub const Context = struct {
     /// first alert is final, and none is sent after a fatal one from the peer.
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
         if (self.phase == .terminated) return self.abortHandshake();
-        const level: EncryptionLevel = switch (self.phase) {
-            .initial => .Initial,
-            // A client with Handshake keys has had an answer to its hello; what
-            // it may still have queued at Initial is EndOfEarlyData.
-            .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
-                (self.config.role == .Client or self.streams.buffer(.Initial).outbound.items.len == 0)) .Handshake else .Initial,
-            .application_ready, .post_handshake => .Application,
-            .terminated => unreachable,
+        const hello_pending = self.config.role == .Server and self.streams.buffer(.Initial).outbound.items.len != 0;
+        const level: EncryptionLevel = switch (self.sendLevel()) {
+            .Handshake => if (hello_pending) .Initial else .Handshake,
+            else => |level| level,
         };
         if (level != .Application) {
             for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();

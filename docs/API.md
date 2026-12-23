@@ -600,9 +600,11 @@ ctx.deliverAlert(level, two_byte_payload) catch |e| switch (e) {
 - `Context.sentAlert()` — the alert this side closed with, also after an error of
   `processCrypto`, or null.
 
-In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto`: a
-`close_notify` at Application, a fatal alert at the current encryption level. Send
-them as an alert record. In `.quic` mode nothing is queued, because a CRYPTO
+In `.tls` mode the 2 bytes of the alert are queued for `pollCrypto` at the current
+encryption level: Application only after the handshake. Send them as an alert
+record. A client that a server refuses after the server's Finished, for example
+because of its certificate, cannot read the alert: it already expects Application
+keys, which the server does not have before the client's Finished. In `.quic` mode nothing is queued, because a CRYPTO
 stream carries no alerts (RFC 9001 §4.8). Close with a CONNECTION_CLOSE frame, for
 a fatal alert of type 0x1c with the code `alert.toQuicCryptoError(desc)`.
 
@@ -617,7 +619,9 @@ After any alert send, `exportSecret`, `exportKeyingMaterial` and `sendKeyUpdate`
 fail with `HandshakeError.UnexpectedMessage`. In `.quic` mode `sendKeyUpdate`
 always does, because QUIC has its own key update (RFC 9001 §6).
 
-After any alert send, the Context is `.terminated`.
+After any alert send, the Context is `.terminated`. The first alert is final: later
+calls change neither `sentAlert()` nor the queue, and none is sent after a fatal
+alert from the peer.
 
 ```zig
 // .tls mode: orderly shutdown.
