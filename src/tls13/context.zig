@@ -3943,6 +3943,7 @@ pub const Context = struct {
                     .client_auth,
                     self.cached_trust_store,
                 )) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 traceHandshake("Server: Client certificate chain validation failed: {}\n", .{err});
                 return HandshakeError.CertificateValidationFailed;
             };
