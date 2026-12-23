@@ -257,15 +257,20 @@ pub const Config = struct {
     /// root refuses a certificate issued by an intermediate.
     ///
     /// The first one issued `server_cert_der`, and each of the others the one
-    /// before it. The root may be left out. The list is sent as it is: neither
-    /// its order nor its signatures are checked. Only the leaf gets extensions.
+    /// before it. The root may be left out if every peer has it in a list such
+    /// as `trusted_ca_der`. For a peer that uses `x509.setTrustStore` add it as
+    /// the last entry: there the last certificate sent is the anchor.
+    ///
+    /// The list is sent as it is: neither its order nor its signatures are
+    /// checked. Only the leaf gets extensions.
     ///
     /// **Role:** Server only. Ignored without `server_cert_der`.
     ///
     /// **Valid values:** no empty entry, and at most 2^24 - 1 bytes in the whole
     /// message; otherwise `Context.init` returns
-    /// `ConfigError.InvalidIntermediates`. Clients set lower limits. This
-    /// library verifies chains of up to 10 certificates, root included.
+    /// `ConfigError.InvalidIntermediates`. Peers set lower limits. This
+    /// library takes messages of up to 64 KiB and verifies chains of up to 10
+    /// certificates, root included.
     ///
     /// **Default:** null (only the leaf is sent).
     server_intermediates_der: ?[]const []const u8 = null,

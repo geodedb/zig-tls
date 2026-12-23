@@ -186,8 +186,12 @@ its policy.
 
 A peer that knows only the root needs the certificates between the root and
 yours. Set them in `server_intermediates_der` or `client_intermediates_der`, the
-issuer of your certificate first and the one below the root last. The root may
-be left out. The default, `null`, sends only your certificate.
+issuer of your certificate first and the one below the root last. The default,
+`null`, sends only your certificate.
+
+You may leave out the root if every peer finds it in its own list, such as
+`trusted_ca_der`. A peer that uses `x509.setTrustStore` has no list: it takes the
+last certificate you send as the anchor. Add the root as the last entry for it.
 
 ```zig
 const cfg = ztls.Config{
@@ -201,8 +205,8 @@ const cfg = ztls.Config{
 
 `Context.init` checks only that no entry is empty and that all of them fit into
 one Certificate message (2^24 - 1 bytes). Order, signatures and expiry are the
-peer's to check. Peers limit the size of the list too; this library verifies
-chains of up to 10 certificates, root included.
+peer's to check. Peers set lower limits. This library takes messages of up to
+64 KiB and verifies chains of up to 10 certificates, root included.
 
 ### Callbacks
 
@@ -529,6 +533,9 @@ fn myTrustCallback(spki_der: []const u8) bool {
     // Return true if SPKI is a trusted root
 }
 ```
+
+The callback gets the key of the last certificate that the peer sent, so the peer
+must send the root too. With `Config.trusted_ca_der` it may leave the root out.
 
 The callback decides about a key only. It must trust only the keys of roots
 without name constraints or a path length: the holder of a trusted key can sign
