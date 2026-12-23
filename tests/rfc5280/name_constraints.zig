@@ -257,3 +257,49 @@ test "RFC 5280 §4.2.1.10: a wildcard that covers an excluded host is rejected" 
     try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, "*.good.test")}, "host.good.test"));
     try f.check(nc, leaf, &.{try b.dns(a, "*.sub.good.test")}, "h.sub.good.test");
 }
+
+test "RFC 5280 §4.2.1.10: a trailing dot does not escape a constraint" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    // No server name, as for a client certificate, so only constraints decide.
+    for ([_][]const u8{ "bad.test", "bad.test.", ".bad.test", "x.bad.test" }) |excluded| {
+        const nc = try b.constraints(a, &.{}, &.{try b.dns(a, excluded)});
+        for ([_][]const u8{ "x.bad.test", "x.bad.test.", "x.bad.test..", "*.bad.test." }) |san| {
+            try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, san)}, ""));
+        }
+        try f.check(nc, leaf, &.{try b.dns(a, "good.test")}, "");
+    }
+    const no_v4 = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(no_v4, leaf, &.{try b.dns(a, "10.0.0.1.")}, ""));
+}
+
+test "RFC 4291 §2.5.5.2: an IPv4-mapped address does not escape IPv4 constraints" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const prefix = [_]u8{0} ** 10 ++ [_]u8{0xff} ** 2;
+    const mapped = [_][]const u8{try b.ip(a, &(prefix ++ [_]u8{ 10, 0, 0, 1 }))};
+    const mapped_other = [_][]const u8{try b.ip(a, &(prefix ++ [_]u8{ 192, 0, 2, 1 }))};
+    const v4 = [_][]const u8{try b.ip(a, &.{ 10, 0, 0, 1 })};
+    const all_v6 = try b.ip(a, &([_]u8{0} ** 32));
+
+    const no_net10 = try b.constraints(a, &.{}, &.{try b.ip(a, &net10)});
+    try std.testing.expectError(violation, f.check(no_net10, leaf, &mapped, "::ffff:10.0.0.1"));
+    try f.check(no_net10, leaf, &mapped_other, "::ffff:192.0.2.1");
+
+    // Permitting every IPv6 address does not widen the IPv4 ones.
+    const some_v4 = try b.constraints(a, &.{ try b.ip(a, &net10), all_v6 }, &.{});
+    try f.check(some_v4, leaf, &mapped, "::ffff:10.0.0.1");
+    try std.testing.expectError(violation, f.check(some_v4, leaf, &mapped_other, "::ffff:192.0.2.1"));
+
+    // The other way round: the subtree is written as mapped addresses.
+    const mapped_net10 = prefix ++ [_]u8{ 10, 0, 0, 0 } ++ [_]u8{0xff} ** 13 ++ [_]u8{0} ** 3;
+    const no_mapped = try b.constraints(a, &.{}, &.{try b.ip(a, &mapped_net10)});
+    try std.testing.expectError(violation, f.check(no_mapped, leaf, &v4, "10.0.0.1"));
+    try std.testing.expectError(violation, f.check(no_mapped, leaf, &mapped, "::ffff:10.0.0.1"));
+    // Excluding all of IPv6 is common and says nothing about IPv4.
+    try f.check(try b.constraints(a, &.{}, &.{all_v6}), leaf, &v4, "10.0.0.1");
+}

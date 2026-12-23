@@ -70,6 +70,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Each of these can refuse a peer that was accepted before:
 
+- With `Config.trusted_ca_der`, the path must end in one of the listed
+  certificates. Any certificate with the key of a listed one was trusted, so a
+  listed sub-CA could sign itself under another name and escape its name
+  constraints and those of its root.
+- A self-signed peer must send the listed certificate itself. If it renews its
+  certificate, even with the same key, add the new one to `trusted_ca_der`
+  before the peer starts to use it, and remove the old one afterwards.
+- Name constraints also cover names with a trailing dot, which match no server
+  name, and IPv4-mapped IPv6 addresses, which must be allowed as IPv4 too.
+- A BIT STRING whose unused bits are not zero is malformed. In a key usage they
+  counted as granted.
 - An IP address as server name must be in an iPAddress SAN. DNS names and the
   CN no longer match it; `*.0.2.1` matched 192.0.2.1.
 - The CN is used only if the certificate has no SAN extension at all.
@@ -97,6 +108,7 @@ These accept valid peers that were refused:
   SHA-512, or a salt shorter than the digest. The FIPS build still needs a salt
   as long as the digest. SHA-1 and longer salts stay refused.
 - Certificates with more than 32 subject alternative names (SEC-101).
+- A server name with a trailing dot, such as `example.com.`.
 - Chains whose CA encodes its name differently in its own certificate.
 - With several trust anchors of the same name, the one that signed the chain is
   used, not the first.
