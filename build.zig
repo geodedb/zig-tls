@@ -887,6 +887,8 @@ pub fn build(b: *std.Build) void {
 
     const revocation_step = b.step("test-revocation", "Run the CRL, OCSP and SCT tests, alone and in handshakes");
     const revocation_tests = [_][]const u8{ "crl", "crl_handshake", "sct_handshake", "status_request" };
+    const handshake_step = b.step("test-handshake", "Run the tests of authentication, closing and allocations in whole handshakes");
+    const handshake_tests = [_][]const u8{ "auth_ordering", "connection_close", "perf_outbound_allocs", "perf_validate_chain_parsed" };
 
     for (tests) |test_info| {
         const unit_test = b.addTest(.{
@@ -905,6 +907,9 @@ pub fn build(b: *std.Build) void {
         }
         for (revocation_tests) |name| {
             if (std.mem.eql(u8, test_info.name, name)) revocation_step.dependOn(&run_test.step);
+        }
+        for (handshake_tests) |name| {
+            if (std.mem.eql(u8, test_info.name, name)) handshake_step.dependOn(&run_test.step);
         }
 
         // QUAL-315: shadow the test executable under kcov so line-level
