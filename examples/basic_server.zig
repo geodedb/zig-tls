@@ -45,10 +45,8 @@ fn fetchCertificateChain(ctx: *ztls.Context) anyerror![]const u8 {
     return &[_]u8{};
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     // Example: In production, load from files
     // const cert_der = try std.fs.cwd().readFileAlloc(allocator, "server.crt.der", 64 * 1024);
