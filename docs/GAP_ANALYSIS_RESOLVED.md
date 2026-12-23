@@ -99,6 +99,30 @@
 
 ---
 
+## Third handshake review (2026-12-23)
+
+| ID | Finding | Category | Resolution | Tests |
+|----|---------|----------|------------|-------|
+| SEC-140 | Nothing said that a ticket must be used only for the server name it came from, though a resumed handshake checks no certificate | Security, Medium (documentation) | `docs/API.md` "Ticket PSK", `on_session_ticket`, `Config.resumption_psk`; also what a server stores for mTLS clients | - |
+| SEC-141 | An alert after the first one replaced `sentAlert` and was queued as well | Bug, Low | The first alert is final | `tests/security/protocol_rules.zig` |
+| SEC-142 | The Redis example of an anti-replay store accepted replays after a restart of Redis or a missed answer | Security, Low (documentation) | A script keeps the start of the refusal period in Redis for all servers | - |
+| SEC-143 | Alerts queued at a level without a key, or whose key the peer had left behind | Bug, Low | Queued at the level this side sends at; one case is open, see below | `tests/security/connection_close.zig` |
+| SEC-144 | A server refused a valid PSK if signature_algorithms was missing or had no overlap | Bug, Medium | Checked only if the server has to sign (RFC 8446 §9.2) | `tests/security/extension_rules.zig` |
+| SEC-145 | QUIC transport parameters accepted over TLS records | Bug, Medium | `UnsolicitedExtension` (RFC 9001 §8.2) | `tests/security/extension_rules.zig` |
+| SEC-146 | A client ignored extensions it had not asked for | Bug, Medium | `UnsolicitedExtension` or `ForbiddenExtension` (RFC 8446 §4.2) | `tests/security/extension_rules.zig` |
+| SEC-147 | A client did not check the server's transport parameters | Bug, Low | `InvalidTransportParameters`; the connection IDs are for the QUIC stack | `tests/security/extension_rules.zig` |
+| SEC-148 | A server certificate without its key failed with `UnexpectedMessage` | Bug, Low | `MismatchedCertificateAndKey` | `tests/security/extension_rules.zig` |
+| SEC-149 | Out of memory reported as an invalid certificate | Bug, Low | `OutOfMemory` | `tests/security/extension_rules.zig` |
+
+Still open:
+
+- In `.tls` mode a client that a server refuses between the two Finished messages
+  cannot read the alert (SEC-143). The server gets its Application key only with
+  the client's Finished.
+- `x509` reports a failed allocation inside an ECDSA or RSA signature check as a bad
+  signature (SEC-149), because `x509.verifySignedData` returns a bool. That fails
+  closed.
+
 ## Own certificates that cannot sign (2026-12-23)
 
 | ID | Finding | Category | Resolution | Tests |

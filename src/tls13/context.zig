@@ -124,6 +124,7 @@ const server_flight_builders = @import("context/server_flight_builders.zig");
 const key_update_mod = @import("context/key_update.zig");
 // RFC 8446 App. A: legal order of the peer's handshake messages.
 const peer_flight_mod = @import("context/peer_flight.zig");
+const response_extensions = @import("context/response_extensions.zig");
 const early_data_mod = @import("context/early_data.zig");
 
 // Note: ApiError and HandshakeError are now imported from types.zig (canonical source).
@@ -290,8 +291,8 @@ pub const Callbacks = struct {
     ///
     /// Metadata includes:
     /// - alpn: Negotiated protocol (e.g., "h3" for HTTP/3)
-    /// - local_transport_parameters: Our QUIC parameters; null on a client that
-    ///   set them only in `Config.quic_transport_parameters`
+    /// - local_transport_parameters: Our QUIC parameters, from
+    ///   `setTransportParameters` or `Config.quic_transport_parameters`
     /// - peer_transport_parameters: The peer's QUIC parameters
     ///
     /// The handshake is not authenticated yet at this point.
@@ -386,6 +387,11 @@ pub const Callbacks = struct {
     /// `ctx.resumptionPsk(ticket.ticket_nonce, &buf)` gives the PSK to store
     /// with the ticket (`Config.resumption_psk`), and
     /// `ctx.negotiated_cipher_suite` the `Config.resumption_cipher_suite`.
+    ///
+    /// Store the server name, port and service too, and use the ticket only for
+    /// them: a resumed handshake checks no certificate and no name. Store none
+    /// from a connection with `Config.allow_insecure`. The ticket expires after
+    /// `ticket.ticket_lifetime` seconds, 7 days at most.
     ///
     /// null = Tickets are decoded and dropped (matches the prior
     /// QUAL-074 accept-and-log behaviour).
@@ -1077,9 +1083,9 @@ pub const Context = struct {
     /// - Transcript hash critical: messages added in exact receive order
     /// - State transitions happen in afterHandshakeMessage()
     pub fn processCrypto(self: *Context, level: EncryptionLevel, data: []const u8) !void {
-        defer secrets_mod.clearUsedStack();
         if (self.phase == .terminated) return HandshakeError.UnexpectedMessage;
-        self.processInbound(level, data) catch |err| {
+        const handled = self.processInbound(level, data) catch |err| {
+            defer secrets_mod.clearUsedStack();
             // The phase is already terminal if a callback closed the connection
             // or received a fatal alert; never queue another alert then.
             // Queuing is best effort: the caller sees the abort regardless.
@@ -1087,6 +1093,8 @@ pub const Context = struct {
             self.abortHandshake();
             return err;
         };
+        // A fragment touches no secret, and a peer can send many.
+        if (handled) secrets_mod.clearUsedStack();
     }
 
     /// Call after every embedder callback: if it closed the connection, the
@@ -1109,7 +1117,8 @@ pub const Context = struct {
         }) orelse return HandshakeError.InternalError;
     }
 
-    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !void {
+    /// Returns whether a message was complete and handled.
+    fn processInbound(self: *Context, level: EncryptionLevel, data: []const u8) !bool {
         logger.debugPrint("Context.processCrypto: role={s}, level={s}, data_len={}\n", .{ if (self.config.role == .Server) "Server" else "Client", @tagName(level), data.len });
         var stream = self.streams.buffer(level);
 
@@ -1143,9 +1152,13 @@ pub const Context = struct {
         try stream.inbound.ensureTotalCapacity(self.allocator, needed_capacity);
         try stream.inbound.appendSlice(self.allocator, data);
 
-        if (self.awaiting_end_of_early_data) return self.receiveEndOfEarlyData(level, stream);
+        if (self.awaiting_end_of_early_data) {
+            try self.receiveEndOfEarlyData(level, stream);
+            return !self.awaiting_end_of_early_data;
+        }
 
         // Process all complete messages in buffer
+        var handled = false;
         while (true) {
             const buffer = stream.data();
             if (self.config.role == .Client and level == .Handshake) {
@@ -1153,7 +1166,8 @@ pub const Context = struct {
                 logger.debugPrint("[TLS-HS-CLIENT] buffer len={} head={any}\n", .{ buffer.len, buffer[0..head_len] });
             }
             const parsed_opt = try parseHandshakeOne(buffer);
-            if (parsed_opt == null) break; // Need more data for complete message
+            if (parsed_opt == null) return handled; // Need more data for complete message
+            handled = true;
 
             // SAFETY: null case handled by the break above; parsed_opt is guaranteed non-null here.
             const parsed = parsed_opt.?;
@@ -1323,10 +1337,10 @@ pub const Context = struct {
     /// `allocator` must be `Config.allocator`: the buffer that holds the payload
     /// is handed over without a copy.
     ///
-    /// After `sendCloseNotify`, `sendFatalAlert` or an error of `processCrypto`
-    /// the payload ends with a 2-byte alert. In `.tls` mode send that as an
-    /// alert record. In `.quic` mode do not send it: QUIC carries no alerts in
-    /// CRYPTO frames, see `sendFatalAlert`.
+    /// In `.tls` mode, after `sendCloseNotify`, `sendFatalAlert` or an error of
+    /// `processCrypto`, the last 2 bytes queued at one level are an alert: send
+    /// them as an alert record. In `.quic` mode there are none, because QUIC
+    /// carries no alerts in CRYPTO frames; see `sentAlert`.
     pub fn pollCrypto(self: *Context, allocator: std.mem.Allocator, level: EncryptionLevel) ![]u8 {
         var stream = self.streams.buffer(level);
         if (stream.outbound.items.len == 0) return ApiError.NothingToRead;
@@ -1386,11 +1400,10 @@ pub const Context = struct {
     /// - Server: Sent in EncryptedExtensions (extension 0x0039)
     ///
     /// # Returns
-    /// - Encoded transport parameters (opaque to TLS layer), once
-    ///   `setTransportParameters` was called or, on a server, once
-    ///   EncryptedExtensions was built from `Config.quic_transport_parameters`
-    /// - null otherwise. On a client this includes parameters set only in
-    ///   `Config.quic_transport_parameters`, which are sent all the same
+    /// - The parameters given to `setTransportParameters`, or else those in
+    ///   `Config.quic_transport_parameters`, also before they are sent. In `.tls`
+    ///   mode they are never sent
+    /// - null if neither was set
     pub fn localTransportParameters(self: *const Context) ?[]const u8 {
         return self.local_transport_parameters orelse self.config.quic_transport_parameters;
     }
@@ -1589,7 +1602,9 @@ pub const Context = struct {
     }
 
     /// Returns the scheme this endpoint signs its CertificateVerify with, once
-    /// selected. Null without a certificate of its own.
+    /// selected. Null if it signs nothing: a server that resumes with a PSK, and
+    /// a client that was not asked for a certificate or has none the server
+    /// accepts.
     pub fn negotiatedSignatureScheme(self: *const Context) ?tls13_full.SignatureScheme {
         return self.negotiated_signature;
     }
@@ -1681,6 +1696,16 @@ pub const Context = struct {
         }
     }
 
+    /// RFC 9001 §8.2: over QUIC the peer must send transport parameters, over
+    /// anything else it must not ("unsupported_extension").
+    fn transportParametersFrom(self: *const Context, received: ?[]const u8) HandshakeError!?[]const u8 {
+        if (self.config.transport_mode == .tls) {
+            if (received != null) return HandshakeError.UnsolicitedExtension;
+            return null;
+        }
+        return received orelse HandshakeError.MissingTransportParameters;
+    }
+
     /// Phase 36 / RFC 9001 §8.2: pull the QUIC transport_parameters
     /// extension out of the parsed ClientHello, run the GAP-0081
     /// client-role validation, and stash the bytes on the Context.
@@ -1694,27 +1719,24 @@ pub const Context = struct {
         // WITHOUT the quic_transport_parameters extension MUST abort with
         // missing_extension. Symmetric with the client-side EE check. An empty
         // extension body is permitted; only a fully absent extension violates.
-        const tp = ch.quic_transport_parameters orelse {
-            // RFC 8446 plain TLS: peer transport parameters are optional; a
-            // ClientHello without the 0x0039 extension is valid. (.quic mode
-            // still requires it below — RFC 9001 §8.2.)
-            if (self.config.transport_mode == .tls) return;
-            return HandshakeError.MissingTransportParameters;
-        };
+        const tp = try self.transportParametersFrom(ch.quic_transport_parameters) orelse return;
 
-        var decoded_tp = transport_params.TransportParameters.decode(tp, self.allocator) catch {
-            return HandshakeError.InvalidTransportParameters;
+        try self.storePeerTransportParameters(tp);
+    }
+
+    /// Check the peer's transport parameters (RFC 9000 §7.4, §18.2) and keep a
+    /// copy. What depends on the connection, such as the connection IDs of RFC
+    /// 9000 §7.3, is for the QUIC stack to check.
+    fn storePeerTransportParameters(self: *Context, tp: []const u8) !void {
+        var decoded = transport_params.TransportParameters.decode(tp, self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return HandshakeError.InvalidTransportParameters,
         };
-        defer decoded_tp.deinit(self.allocator);
-        decoded_tp.validateClientRole() catch {
-            return HandshakeError.InvalidTransportParameters;
-        };
+        defer decoded.deinit(self.allocator);
+        if (self.config.role == .Server) decoded.validateClientRole() catch return HandshakeError.InvalidTransportParameters;
 
         const tp_copy = try self.allocator.dupe(u8, tp);
-        errdefer self.allocator.free(tp_copy);
-        if (self.peer_quic_transport_parameters) |old| {
-            self.allocator.free(old);
-        }
+        if (self.peer_quic_transport_parameters) |old| self.allocator.free(old);
         self.peer_quic_transport_parameters = tp_copy;
     }
 
@@ -2143,6 +2165,8 @@ pub const Context = struct {
         self.hrr_cipher_suite = hrr_suite;
 
         if (parsed.supported_version != 0x0304) return HandshakeError.UnsupportedVersion;
+        // The cookie is the one extension a server may send unasked (§4.2.2).
+        try response_extensions.checkServerHello(.hello_retry_request, body);
         if (parsed.selected_group) |group| {
             if (std.mem.indexOfScalar(tls13_full.NamedGroup, self.config.supported_groups, group) == null)
                 return HandshakeError.UnsupportedKeyShareGroup;
@@ -2387,46 +2411,10 @@ pub const Context = struct {
         // PERF-004: Lock transcript to the negotiated hash for the server path.
         self.transcripts.handshake.lockHash(self.hash_kind);
 
-        // QUAL-317: signature-scheme selection is now a pure helper. The
-        // shell (Context) owns the mutation of `self.negotiated_signature`.
-        // Preserve original semantics exactly: reset to null on entry,
-        // require a non-empty server list and a non-null peer list, then
-        // assign on successful overlap.
-        //
-        // QUIC-INTEROP-HRR (2026-04-27): tag each NoSignatureScheme
-        // sub-path so interop logs name the actual cause.
-        if (self.config.supported_signature_schemes.len == 0) {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
-                    "Config.supported_signature_schemes is empty (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        }
-        const peer_sig_schemes = ch_view.signature_algorithms orelse {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (peer_list_missing): " ++
-                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
-                .{self.hrr_sent},
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        // Refuse a client we could not sign for before answering it, unless a PSK
+        // may make a signature unnecessary.
         self.negotiated_signature = null;
-        self.negotiated_signature = cipher_negotiation.chooseSignatureScheme(
-            peer_sig_schemes,
-            self.config.supported_signature_schemes,
-        ) orelse {
-            logger.debug(
-                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
-                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
-                .{
-                    peer_sig_schemes.len,
-                    self.config.supported_signature_schemes.len,
-                    self.hrr_sent,
-                },
-            );
-            return HandshakeError.NoSignatureScheme;
-        };
+        if (ch_view.pre_shared_key == null) _ = try self.sharedSchemes(ch_view);
 
         if (ch_view.key_share.group != active_group) {
             if (self.hrr_sent) return HandshakeError.UnsupportedKeyShareGroup;
@@ -2518,10 +2506,17 @@ pub const Context = struct {
         const early_secret = if (psk_selection) |*sel| sel.early_secret else key_derivation_mod.deriveEarlySecret(self.hash_kind, null);
         // Only a server that authenticates with its certificate has to sign.
         if (psk_selection == null) {
+            const peer_sig_schemes = try self.sharedSchemes(ch_view);
             self.negotiated_signature = try self.chooseSigningScheme(self.config.server_cert_der, peer_sig_schemes) orelse {
                 logger.debug("[TLS-HRR] negotiate NoSignatureScheme (key_type): this build has no scheme that the client accepts for the server certificate", .{});
                 return HandshakeError.NoSignatureScheme;
             };
+            // Not in `init`: a server that only resumes needs no key, and a QUIC
+            // stack may drop a failed `init` without telling the client.
+            if (self.config.server_cert_der != null and self.config.server_key_der == null) {
+                logger.debug("[TLS] server_cert_der is set without server_key_der: only resumption works", .{});
+                return types.ConfigError.MismatchedCertificateAndKey;
+            }
         }
         const selected_psk_index: ?u16 = if (psk_selection) |sel| sel.selected_index else null;
 
@@ -2536,6 +2531,40 @@ pub const Context = struct {
             .ch_view = ch_view,
             .session_id_opt = session_id_opt,
         };
+    }
+
+    /// The client's signature_algorithms, for a server that has to sign: an
+    /// error if the client sent none (RFC 8446 §4.2.3, §9.2) or none of ours.
+    ///
+    /// QUIC-INTEROP-HRR (2026-04-27): each path is tagged so interop logs name
+    /// the actual cause.
+    fn sharedSchemes(self: *const Context, ch_view: ClientHelloView) HandshakeError![]const tls13_full.SignatureScheme {
+        const ours = self.config.supported_signature_schemes;
+        if (ours.len == 0) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (server_config_empty): " ++
+                    "Config.supported_signature_schemes is empty (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        const theirs = ch_view.signature_algorithms orelse {
+            logger.debug(
+                "[TLS-HRR] negotiate MissingSignatureAlgorithms (peer_list_missing): " ++
+                    "ClientHello did not include signature_algorithms extension (hrr_sent={})",
+                .{self.hrr_sent},
+            );
+            return HandshakeError.MissingSignatureAlgorithms;
+        };
+        if (cipher_negotiation.chooseSignatureScheme(theirs, ours) == null) {
+            logger.debug(
+                "[TLS-HRR] negotiate NoSignatureScheme (no_overlap): " ++
+                    "client_offered={d} schemes, server_supports={d} schemes (hrr_sent={})",
+                .{ theirs.len, ours.len, self.hrr_sent },
+            );
+            return HandshakeError.NoSignatureScheme;
+        }
+        return theirs;
     }
 
     /// QUAL-095 step 2 / QUAL-317: thin adapter around
@@ -2606,10 +2635,7 @@ pub const Context = struct {
 
         traceHandshake("Server: Signing CertificateVerify with scheme: {s}\n", .{@tagName(sig_scheme)});
 
-        const priv_key = self.config.server_key_der orelse {
-            traceHandshake("Server: ERROR - No private key configured!\n", .{});
-            return HandshakeError.UnexpectedMessage;
-        };
+        const priv_key = self.config.server_key_der orelse return types.ConfigError.MismatchedCertificateAndKey;
 
         return server_flight_builders.buildCertificateVerifyMsg(self.scratch_arena.allocator(), .{
             .signature_scheme = sig_scheme,
@@ -2825,8 +2851,8 @@ pub const Context = struct {
     }
 
     /// GAP-0134: Send a warning-level `close_notify` alert per RFC 8446 §6.1
-    /// ("close_notify"). In `.tls` mode `pollCrypto(.Application)` then returns
-    /// its 2 bytes, for a record of type alert. In `.quic` mode nothing is
+    /// ("close_notify"). In `.tls` mode its 2 bytes are queued, for a record of
+    /// type alert, at the same level as by `sendFatalAlert`. In `.quic` mode nothing is
     /// queued: close with CONNECTION_CLOSE and NO_ERROR. The Context is
     /// transitioned to `.terminated`; no further handshake/application
     /// progress is accepted, and `exportSecret` and `sendKeyUpdate` fail.
@@ -2835,10 +2861,27 @@ pub const Context = struct {
     /// queued, and the traffic secrets stay in place to protect the alert until
     /// `deinit`. Called from a callback inside `processCrypto`, the secrets are
     /// wiped before that call returns; use the ones `on_secret_available` gave.
+    ///
+    /// On a context that is already `.terminated` it does nothing: the first
+    /// alert is final, and none is sent after a fatal one from the peer.
     pub fn sendCloseNotify(self: *Context) !void {
+        if (self.phase == .terminated) return;
         self.clearClientKeyShare();
         self.phase = .terminated;
-        try self.queueAlert(.Application, .{ .level = .warning, .description = .close_notify });
+        try self.queueAlert(self.sendLevel(), .{ .level = .warning, .description = .close_notify });
+    }
+
+    /// The highest level at which we have a key and the peer reads. A client's
+    /// server reads with Handshake keys until it has the client's Finished.
+    ///
+    /// For a server between its own Finished and the client's this is Handshake,
+    /// though the client already reads with Application keys; see
+    /// `sendFatalAlert`.
+    fn sendLevel(self: *const Context) EncryptionLevel {
+        const application = self.secrets.application.send.valid and
+            (self.config.role == .Server or self.flags.local_finished_sent);
+        if (application) return .Application;
+        return if (self.secrets.handshake.send.valid) .Handshake else .Initial;
     }
 
     /// Keep the alert for `sentAlert` and, over TLS records, queue its bytes. A
@@ -2865,19 +2908,27 @@ pub const Context = struct {
     /// is complete). Wipes all secrets (§6.2) and transitions the Context to
     /// `.terminated`.
     ///
+    /// Limit: once a server has sent its Finished, the client expects Application
+    /// keys, but the server gets those only with the client's Finished. A client
+    /// refused in between, for example because of its certificate, cannot read
+    /// the alert and sees a record it cannot decrypt. The key is not announced
+    /// earlier, because the application could take that for permission to send
+    /// to a client that is not authenticated yet.
+    ///
     /// Before the handshake is complete, our own handshake bytes that were not
     /// polled yet are dropped: they may be half a flight. If a hello was among
     /// them the peer has no Handshake keys, so the alert goes out at Initial.
     /// Afterwards nothing is dropped: the peer needs our Finished, and any
     /// KeyUpdate, to read the alert.
+    ///
+    /// On a context that is already `.terminated` it only wipes the secrets: the
+    /// first alert is final, and none is sent after a fatal one from the peer.
     pub fn sendFatalAlert(self: *Context, desc: alert_mod.AlertDescription) !void {
-        const level: EncryptionLevel = switch (self.phase) {
-            .initial => .Initial,
-            // A client with Handshake keys has had an answer to its hello; what
-            // it may still have queued at Initial is EndOfEarlyData.
-            .negotiating, .keys_installed => if (self.secrets.slot(.Handshake, .send).valid and
-                (self.config.role == .Client or self.streams.buffer(.Initial).outbound.items.len == 0)) .Handshake else .Initial,
-            .application_ready, .post_handshake, .terminated => .Application,
+        if (self.phase == .terminated) return self.abortHandshake();
+        const hello_pending = self.config.role == .Server and self.streams.buffer(.Initial).outbound.items.len != 0;
+        const level: EncryptionLevel = switch (self.sendLevel()) {
+            .Handshake => if (hello_pending) .Initial else .Handshake,
+            else => |level| level,
         };
         if (level != .Application) {
             for (&self.streams.buffers) |*stream| stream.outbound.clearRetainingCapacity();
@@ -3068,7 +3119,8 @@ pub const Context = struct {
             .alpn_protocols = self.config.alpn_protocols,
             // SONNY-7881: SNI in CH1 and, unchanged, in CH2 (RFC 8446 §4.1.2).
             .server_name = self.config.server_name,
-            .quic_transport_parameters = self.local_transport_parameters orelse self.config.quic_transport_parameters,
+            // RFC 9001 §8.2: not on a connection that does not use QUIC.
+            .quic_transport_parameters = if (self.config.transport_mode == .tls) null else self.localTransportParameters(),
             .request_ocsp = self.requestsOcsp(),
             .request_scts = self.requestsScts(),
             .cookie = cookie,
@@ -3288,6 +3340,7 @@ pub const Context = struct {
         // RFC 8446 §4.2.1: supported_versions is REQUIRED in ServerHello
         if (!found_supported_versions) return HandshakeError.UnsupportedVersion;
         if (pos != exts_end or exts_end != body.len) return HandshakeError.UnexpectedMessage;
+        try response_extensions.checkServerHello(.server_hello, body);
         const peer_share = server_share orelse return HandshakeError.MissingKeyShare;
 
         // RFC 8446 §4.2.11: Validate pre_shared_key extension from server
@@ -3649,17 +3702,6 @@ pub const Context = struct {
         return true; // Key update was triggered
     }
 
-    /// RFC 8446 §4.2: refuse a staple or SCT list, on any certificate of a
-    /// Certificate message, that this endpoint did not ask for.
-    fn refuseUnsolicited(self: *Context, body: []const u8, asked: struct { ocsp: bool, scts: bool }) !void {
-        const parsed = try tls13_full.parseCertificate(self.allocator, body);
-        defer self.allocator.free(parsed.entries);
-        for (parsed.entries) |entry| {
-            if (entry.ocsp_response != null and !asked.ocsp) return HandshakeError.UnsolicitedExtension;
-            if (entry.sct_list != null and !asked.scts) return HandshakeError.UnsolicitedExtension;
-        }
-    }
-
     /// RFC 8446 §4.4.2: Parse and store server Certificate message.
     /// The certificate chain will be validated when CertificateVerify is processed.
     fn handleCertificate(self: *Context, body: []const u8) !void {
@@ -3669,7 +3711,10 @@ pub const Context = struct {
         if (try cert_handlers.certificateRequestContextLen(body) != 0) {
             return HandshakeError.IllegalCertificateRequestContext;
         }
-        try self.refuseUnsolicited(body, .{ .ocsp = self.requestsOcsp(), .scts = self.requestsScts() });
+        try response_extensions.checkCertificate(body, .init(.{
+            .status_request = self.requestsOcsp(),
+            .signed_certificate_timestamp = self.requestsScts(),
+        }));
         // QUAL-317: delegate parsing to cert_handlers (pure module). Empty chain
         // is NOT allowed on the server-cert path (RFC 8446 §4.4.2) — the module
         // returns HandshakeError.EmptyCertificateChain for us.
@@ -3851,7 +3896,7 @@ pub const Context = struct {
             return HandshakeError.IllegalCertificateRequestContext;
         }
         // Our CertificateRequest never asks for a staple or SCTs.
-        try self.refuseUnsolicited(body, .{ .ocsp = false, .scts = false });
+        try response_extensions.checkCertificate(body, .initEmpty());
         // QUAL-317: delegate parsing to cert_handlers. Empty chain IS allowed
         // here per RFC 8446 §4.4.2 — the client signals "no cert" with an
         // empty Certificate, and handleClientCertificateVerify infers this
@@ -3925,6 +3970,7 @@ pub const Context = struct {
                     .client_auth,
                     self.cached_trust_store,
                 )) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 traceHandshake("Server: Client certificate chain validation failed: {}\n", .{err});
                 return HandshakeError.CertificateValidationFailed;
             };
@@ -3973,23 +4019,16 @@ pub const Context = struct {
     fn handleEncryptedExtensions(self: *Context, body: []const u8) !void {
         // Parse EncryptedExtensions message
         const parsed = try tls13_full.parseEncryptedExtensions(body);
+        try response_extensions.check(.encrypted_extensions, body[2..], .init(.{
+            .server_name = tls13_full.sniHostName(self.config.server_name) != null,
+            .supported_groups = true,
+            // Whether we sent these is checked below.
+            .alpn = true,
+            .early_data = true,
+            .quic_transport_parameters = true,
+        }));
 
-        // RFC 9001 §8.2: Extract quic_transport_parameters extension (mandatory for QUIC)
-        if (parsed.quic_transport_parameters) |tp| {
-            // Store peer transport parameters
-            const tp_copy = try self.allocator.dupe(u8, tp);
-            errdefer self.allocator.free(tp_copy);
-            if (self.peer_quic_transport_parameters) |old| {
-                self.allocator.free(old);
-            }
-            self.peer_quic_transport_parameters = tp_copy;
-        } else {
-            // RFC 8446 plain TLS: server EncryptedExtensions may omit transport
-            // parameters. (.quic mode requires them — RFC 9001 §8.2.)
-            if (self.config.transport_mode != .tls) {
-                return HandshakeError.MissingTransportParameters;
-            }
-        }
+        if (try self.transportParametersFrom(parsed.quic_transport_parameters)) |tp| try self.storePeerTransportParameters(tp);
 
         // RFC 7301: Store negotiated ALPN
         if (parsed.alpn) |alpn| {
