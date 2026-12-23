@@ -237,6 +237,66 @@ test "RFC 5280 §4.2.1.10: the work of checking many names is bounded" {
     );
 }
 
+// SEC-160. All of these stay far below the number of comparisons that used to
+// be the only limit, so they fail only if the length of the names counts too.
+test "SEC-160: the work of checking names is bounded by their length" {
+    const too_complex = error.NameConstraintsTooComplex;
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const long_name = ("a" ** 60 ++ ".") ** 4 ++ "test"; // 248 bytes
+
+    // Long names against short constraints: 60,000 comparisons.
+    var names: [200][]const u8 = undefined;
+    for (&names) |*n| n.* = try b.dns(a, long_name);
+    var trees: [300][]const u8 = undefined;
+    for (&trees, 0..) |*t, i| t.* = try b.dns(a, try std.fmt.allocPrint(a, "d{d}.example", .{i}));
+    const many = try b.constraints(a, &.{}, &trees);
+    try std.testing.expectError(too_complex, f.check(many, leaf, &names, ""));
+
+    // Short names against one long constraint: 200 comparisons.
+    var short: [200][]const u8 = undefined;
+    for (&short, 0..) |*n, i| n.* = try b.dns(a, try std.fmt.allocPrint(a, "h{d}.good.test", .{i}));
+    const dots = try b.constraints(a, &.{}, &.{ try b.dns(a, "x" ++ "." ** 30_000), try b.dns(a, "y" ++ "." ** 30_000) });
+    try std.testing.expectError(too_complex, f.check(dots, leaf, &short, ""));
+
+    // A long directory name, which is folded for every constraint: 300.
+    var dirs: [300][]const u8 = undefined;
+    for (&dirs, 0..) |*t, i| t.* = try b.dirName(a, try b.cn(a, try std.fmt.allocPrint(a, "d{d}", .{i})));
+    const spaces = try b.cn(a, " " ** 30_000 ++ "leaf");
+    try std.testing.expectError(too_complex, f.check(try b.constraints(a, &.{}, &dirs), spaces, &.{}, ""));
+
+    // Ordinary names in such numbers stay valid.
+    try f.check(many, leaf, short[0..100], "h0.good.test");
+}
+
+test "SEC-160: a dNSName longer than any host name does not pass name constraints" {
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const leaf = try b.cn(a, "leaf");
+    const nc = try b.constraints(a, &.{}, &.{try b.dns(a, "bad.test")});
+    const longest = "a." ** 124 ++ "abcde"; // 253 bytes
+    try f.check(nc, leaf, &.{try b.dns(a, longest)}, "");
+    try f.check(nc, leaf, &.{try b.dns(a, longest ++ ".")}, "");
+    for ([_][]const u8{ longest ++ "f", longest ++ "..", "." ** 32_000 }) |name| {
+        try std.testing.expectError(violation, f.check(nc, leaf, &.{try b.dns(a, name)}, ""));
+    }
+}
+
+test "SEC-160: names of unusual size match only byte for byte" {
+    const x509 = @import("x509");
+    var f = Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const short = try b.cn(a, "Example  CA");
+    try std.testing.expect(x509.namesMatch(short, try b.cn(a, "example CA")));
+    const long = try b.cn(a, "Example" ++ " " ** 5_000 ++ "CA");
+    try std.testing.expect(x509.namesMatch(long, long));
+    try std.testing.expect(!x509.namesMatch(long, short));
+}
+
 test "RFC 5280 §4.2.1.10: a dNSName or iPAddress with a constructed tag is constrained" {
     // The SAN parser goes by tag number, so such names do authenticate a host.
     var f = Fixture.init();
