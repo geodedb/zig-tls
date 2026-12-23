@@ -905,6 +905,9 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, test_info.name, "record")) {
             b.step("test-record", "Run the inline tests of the record module").dependOn(&run_test.step);
         }
+        if (std.mem.eql(u8, test_info.name, "quic_transport_params")) {
+            b.step("test-transport-params", "Run the inline tests of the quic_transport_params module").dependOn(&run_test.step);
+        }
         for (revocation_tests) |name| {
             if (std.mem.eql(u8, test_info.name, name)) revocation_step.dependOn(&run_test.step);
         }
@@ -1217,6 +1220,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_ocsp_unit_test = b.addRunArtifact(ocsp_unit_test);
     test_step.dependOn(&run_ocsp_unit_test.step);
+    revocation_step.dependOn(&run_ocsp_unit_test.step);
 
     // SCT unit tests
     const sct_unit_test = b.addTest(.{

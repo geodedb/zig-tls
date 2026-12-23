@@ -531,6 +531,46 @@ test "validateStapledResponse - including the issuer's certificate does not repl
     try testing.expectError(error.SignatureInvalid, validateDelegatedDer(&tampered));
 }
 
+test "validateStapledResponse - out of memory is not the responder's fault" {
+    const a = testing.allocator;
+    const now: i64 = 1812585600; // 2027-06-10
+    const leaf = try x509.parseCert(a, @embedFile("test_certs/ocsp_dg_leaf.der"));
+    defer leaf.deinit(a);
+    const ca = try x509.parseCert(a, @embedFile("test_certs/ocsp_dg_ca.der"));
+    defer ca.deinit(a);
+
+    // Two certificates: one whose SAN needs memory, then the signer's.
+    const signed = @embedFile("test_certs/ocsp_dg_direct_cert.der");
+    const response = try withCertificateFirst(a, signed, @embedFile("test_certs/ocsp_dg_ca.der"), @embedFile("test_certs/ocsp_dg_leaf.der"));
+    defer a.free(response);
+    try ocsp.validateStapledResponse(a, response, &leaf, "", .{ .cert = &ca }, now);
+    var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, ocsp.validateStapledResponse(failing.allocator(), response, &leaf, "", .{ .cert = &ca }, now));
+}
+
+/// `response` with `added` in front of `present`, the only certificate in it.
+fn withCertificateFirst(a: std.mem.Allocator, response: []const u8, present: []const u8, added: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, response, present).?;
+    const out = try std.mem.concat(a, u8, &.{ response[0..at], added, response[at..] });
+    // Every element open at `at` grows; walk down to them.
+    var pos: usize = 0;
+    while (pos < at) {
+        const long = response[pos + 1] >= 0x80;
+        const size: usize = if (long) response[pos + 1] & 0x7F else 0;
+        const header = 2 + size;
+        const length = if (long) std.mem.readVarInt(usize, response[pos + 2 ..][0..size], .big) else response[pos + 1];
+        const end = pos + header + length;
+        if (end <= at) {
+            pos = end; // ends before the certificate
+            continue;
+        }
+        if (size != 2) return error.TestUnsupportedLength;
+        std.mem.writeInt(u16, out[pos + 2 ..][0..2], @intCast(length + added.len), .big);
+        pos += header;
+    }
+    return out;
+}
+
 test "extractCertFromSequence - returns the complete certificate, header included" {
     const cert = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x07 };
     const second = [_]u8{ 0x30, 0x00 };
