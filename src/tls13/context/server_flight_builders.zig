@@ -68,6 +68,8 @@ pub const ServerHelloInput = struct {
 pub const EncryptedExtensionsInput = struct {
     alpn: ?[]const u8,
     quic_transport_parameters: ?[]const u8,
+    /// Confirm that 0-RTT was accepted (RFC 8446 §4.2.10).
+    early_data: bool = false,
 };
 
 /// Inputs for `buildCertificateVerifyMsg`.
@@ -110,11 +112,18 @@ pub fn buildEncryptedExtensionsMsg(
     alloc: std.mem.Allocator,
     input: EncryptedExtensionsInput,
 ) ![]u8 {
-    return tls13_full.buildEncryptedExtensions(
+    const body = try tls13_full.buildEncryptedExtensions(
         alloc,
         input.alpn,
         input.quic_transport_parameters,
     );
+    if (!input.early_data) return body;
+    defer alloc.free(body);
+    const out = try std.mem.concat(alloc, u8, &.{ body, &.{ 0x00, 0x2a, 0x00, 0x00 } });
+    errdefer alloc.free(out);
+    const extensions_len = std.math.cast(u16, out.len - 2) orelse return error.TooLarge;
+    std.mem.writeInt(u16, out[0..2], extensions_len, .big);
+    return out;
 }
 
 /// RFC 8446 §4.4.2: build server Certificate body (no handshake header).

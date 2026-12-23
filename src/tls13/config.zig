@@ -182,7 +182,10 @@ pub const Config = struct {
     /// Limits for 0-RTT early data (RFC 8446 §4.2.10, CWE-400 prevention).
     ///
     /// Controls the maximum amount of 0-RTT data that can be accepted to prevent
-    /// DoS attacks. The max_early_data_size value is enforced at the record layer.
+    /// DoS attacks. In .tls mode the record layer reports early data through
+    /// `Context.recordEarlyData`, which enforces the limit. In .quic mode the
+    /// transport's flow control limits it instead (RFC 9001 §4.6.1). Zero refuses
+    /// 0-RTT in both.
     ///
     /// ## Security Considerations
     ///

@@ -166,6 +166,9 @@ pub const EncryptedExtensions = struct {
     /// QUIC transport parameters from extension 0x0039
     /// This is a view into the input buffer, not owned memory
     quic_transport_parameters: ?[]const u8 = null,
+
+    /// Server accepted 0-RTT: early_data (0x002a) was present (RFC 8446 §4.2.10)
+    early_data: bool = false,
 };
 
 /// Parse EncryptedExtensions message (RFC 8446 §4.3.1).
@@ -279,6 +282,11 @@ pub fn parseEncryptedExtensions(body: []const u8) !EncryptedExtensions {
             // QUIC transport parameters (0x0039) - RFC 9001 §8.2
             0x0039 => {
                 result.quic_transport_parameters = ext_data;
+            },
+            // early_data (0x002a) - RFC 8446 §4.2.10: always empty here
+            0x002a => {
+                if (ext_data.len != 0) return error.MalformedExtensions;
+                result.early_data = true;
             },
             // Skip unknown extensions (forward compatibility)
             else => {},
