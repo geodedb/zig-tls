@@ -59,6 +59,41 @@ test "RFC 5280 §4.2.1.12: unrestricted intermediates and the trust anchor's own
     }
 }
 
+/// keyUsage values (§4.2.1.3).
+const signature_and_encipherment = "\x03\x02\x05\xA0"; // digitalSignature, keyEncipherment
+const only_encipherment = "\x03\x02\x05\x20"; // keyEncipherment
+const cert_and_crl_sign = "\x03\x02\x01\x06"; // keyCertSign, cRLSign
+const only_crl_sign = "\x03\x02\x01\x02"; // cRLSign
+
+/// Validates leaf, intermediate and root with these keyUsage values.
+fn checkKeyUsage(a: std.mem.Allocator, leaf_ku: []const u8, inter_ku: []const u8, root_ku: []const u8) !void {
+    const inter = try b.cn(a, "Intermediate");
+    const root = try b.cn(a, "Root");
+    return b.validate(&.{
+        try b.cert(a, .{ .subject = try b.cn(a, "leaf"), .issuer = inter, .key = 1, .signer = 2, .san = &.{try b.dns(a, "h.test")}, .extra = &.{try b.extension(a, 0x0F, leaf_ku)} }),
+        try b.cert(a, .{ .subject = inter, .issuer = root, .key = 2, .signer = 3, .ca = true, .extra = &.{try b.extension(a, 0x0F, inter_ku)} }),
+        try b.cert(a, .{ .subject = root, .issuer = root, .key = 3, .signer = 3, .ca = true, .extra = &.{try b.extension(a, 0x0F, root_ku)} }),
+    }, "h.test");
+}
+
+test "RFC 5280 §4.2.1.3: a leaf with a keyUsage needs digitalSignature" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try checkKeyUsage(a, signature_and_encipherment, cert_and_crl_sign, cert_and_crl_sign);
+    try std.testing.expectError(error.KuNotAllowed, checkKeyUsage(a, only_encipherment, cert_and_crl_sign, cert_and_crl_sign));
+}
+
+test "RFC 5280 §4.2.1.3: a CA with a keyUsage needs keyCertSign" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try checkKeyUsage(a, signature_and_encipherment, cert_and_crl_sign, cert_and_crl_sign);
+    // In an intermediate and in the root.
+    try std.testing.expectError(error.KuNotAllowed, checkKeyUsage(a, signature_and_encipherment, only_crl_sign, cert_and_crl_sign));
+    try std.testing.expectError(error.KuNotAllowed, checkKeyUsage(a, signature_and_encipherment, cert_and_crl_sign, only_crl_sign));
+}
+
 const path_len_0 = "\x30\x06\x01\x01\xFF\x02\x01\x00";
 
 test "RFC 5280 §4.2.1.9: the root's pathLenConstraint is enforced" {
