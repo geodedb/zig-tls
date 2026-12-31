@@ -13,7 +13,7 @@
 - **Category:** Performance
 - **Resolution:** `parseCert` fails if it cannot read the signature, so the fields are always
   set and the fallback is gone.
-- **Evidence:** 62d5e9f; `src/x509.zig` (`parseCert`, `validateSignatureChain`)
+- **Evidence:** a925e22; `src/x509.zig` (`parseCert`, `validateSignatureChain`)
 - **Resolved date:** 2026-12-22
 
 ### PERF-242: Extra copy of the key in AeadCipher.init [CLOSED]
@@ -22,7 +22,7 @@
 - **Category:** Performance
 - **Resolution:** `AeadCipher.initInPlace` writes the key straight into its destination. `init`
   builds on it and still returns the cipher by copy. The time saved was not measured.
-- **Evidence:** 480dfec; `src/record/aead.zig`, test "initInPlace leaves no copy of the key on
+- **Evidence:** 907c2bd; `src/record/aead.zig`, test "initInPlace leaves no copy of the key on
   the stack"
 - **Resolved date:** 2026-12-22
 
