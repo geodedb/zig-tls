@@ -6,57 +6,55 @@
   rules: &verification-rules
     - when: on_success
 
-# Require BOTH `company` and `linux` tags to exclude the macOS Lab runner
-# (which has `company` but not `linux`, is a shell executor ignoring
-# `image:`, and has no apt-get / GNU sha256sum). The Debian-based
-# install-zig template + bookworm-slim images require a Linux runner.
+# `container-build` selects the Docker executor that runs these Debian images as
+# root; every job needs a Linux runner (apt-get, GNU sha256sum).
 default:
   interruptible: true
   tags:
-    - company
+    - container-build
     - linux
     - amd64
 
 include:
-  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@87d9401f7dc52127d883094f7b5d6b3049ec5e75
     inputs:
       image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
   - project: platform/ci-catalog
     file: /workflow.yml
-    ref: v1.64.2
+    ref: 87d9401f7dc52127d883094f7b5d6b3049ec5e75 # v1.64.2
   # SEC-061: Components pinned to commit SHAs (not tags) so an upstream
   # re-tag cannot silently change our pipeline. Comments note the tag
   # that was resolved and the date of resolution. Bump via a deliberate
   # commit that updates SHA + comment together.
   #
   # Security scanning
-  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0  # was v1.55.8 (2026-10-10)
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: ["container-build", "linux", "amd64"]
 
   # Code quality
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0  # was v1.55.8 (2026-10-10)
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: ["container-build", "linux", "amd64"]
 
   # SBOM
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0  # was v1.55.8 (2026-10-10)
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
-  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0  # was v1.55.8 (2026-10-10)
+      tags: ["container-build", "linux", "amd64"]
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: ["container-build", "linux", "amd64"]
 
   # Release
-  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0  # was v1.55.8 (2026-10-10)
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: ["container-build", "linux", "amd64"]
       # Create the GitLab Release with CI_JOB_TOKEN: the group GITLAB_TOKEN
       # lacks api scope, so the default glab path fails with 403 (SONNY-2447).
       release_auth: job_token
-  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@a0d46ad1127d14a52d54d3a5a8e8381dbf58262c # v1.58.0
     inputs:
-      tags: ["company", "linux", amd64]
+      tags: ["container-build", "linux", "amd64"]
 
 variables:
   ZIG_VERSION: "0.16.0"
