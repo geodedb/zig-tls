@@ -43,8 +43,8 @@
         // algorithm-policy and KEM public-key wire fixes required by
         // SONNY-4779, SONNY-4781, SONNY-4782 and SONNY-4793.
         .fips = .{
-            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd",
-            .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD",
+            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.5#e7c5aa4c92d1337d98be90e0a49cf233e75d2c62",
+            .hash = "fips-0.1.5-1wf3nRWLCwDWShZ5fZ5_sx88FgGnyp1fEwCsBvueUbze",
             .lazy = true,
         },
         // See `zig fetch --save <url>` for a command-line interface for adding dependencies.
