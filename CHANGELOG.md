@@ -689,5 +689,6 @@ The project evolved through several development phases:
 5. **RFC Compliance** - Gap analysis and full RFC 8446/9001 coverage
 6. **Open Source Release** - Apache-2.0 licensing and public documentation
 
-[Unreleased]: https://gitlab.com/devnw/zig/tls/-/compare/main...HEAD
+[Unreleased]: https://gitlab.com/devnw/zig/tls/-/compare/v0.1.32...main
+[0.1.32]: https://gitlab.com/devnw/zig/tls/-/tags/v0.1.32
 [0.1.0]: https://gitlab.com/devnw/zig/tls/-/releases/v0.1.0
