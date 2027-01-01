@@ -59,7 +59,7 @@ module-dedup bug.
 ### Lazy `fips` dependency wiring
 
 `fips` is a lazy git dependency in `build.zig.zon`, pinned by tag, commit and
-hash (currently v0.1.4). `.lazy = true` keeps it out of the `-Dfips=false`
+hash (currently v0.1.5). `.lazy = true` keeps it out of the `-Dfips=false`
 build entirely: `b.lazyDependency("fips", ...)` only resolves it under
 `-Dfips=true`. Keep the pin aligned with `quic`, so that both share one provider
 module.

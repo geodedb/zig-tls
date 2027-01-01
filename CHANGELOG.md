@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.32] - 2027-01-01
+
+### Dependencies
+
+- fips v0.1.5, which `-Dfips=true` needs for RSA-PSS salt verification.
+
 ### Security
 
 - Over QUIC, a TLS KeyUpdate from the peer ends the connection, and
@@ -326,8 +332,6 @@ These valid peers were refused:
   and `sig.canSign`.
 - Internal, though public: `tls13.insecureModePermitted` (since 0.1.32),
   `tls13_full.sniHostName` and `x509.findIssuingAnchor`.
-
-## [0.1.32] - 2026-12-22
 
 ### Security
 
