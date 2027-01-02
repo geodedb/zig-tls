@@ -23,7 +23,7 @@
 *Counts reflect Cycle 8 / Phase 22 quality-issue-tracker (2026-04-27, second pass):* +3 Medium Open (QUAL-375 PS=60, QUAL-376 PS=48, QUAL-377 PS=48), +2 Low Open (QUAL-378 PS=16, QUAL-379 PS=24), +1 Info Open (QUAL-380 PS=16). QUAL-358 (#272) flipped to `status::resolved` (already Closed on tracker — net neutral on Open). QUAL-315 (#170) re-elevated Deferred → P1 (counted Medium Open both before and after). QUAL-NEW-D not filed (refuted as `resolution::metric-error`). QUAL-NEW-J subsumed under QUAL-315 re-elevation. QUAL-NEW-A and QUAL-NEW-E absorbed into QUAL-351 evidence. Net total: +6 Open (+3 Medium, +2 Low, +1 Info) and +6 Total.
 *Counts reflect Cycle 6 / Phase 19 gap-close (2026-04-20):* -1 High Open (+1 Closed: QUAL-346), -1 Medium Open (+1 Closed: QUAL-356), -5 Low Open (+5 Closed: QUAL-104, 348, 349, 352, 353). QUAL-347 remained Won't-Do; counts unchanged on that axis.
 
-### Code check at 89061ee (2026-12-22), open rows again at 6835037 (2026-12-23)
+### Code check at 92b4deb (2026-12-22), open rows again at 6835037 (2026-12-23)
 
 This covers every row that was still marked open. Open and Partial were
 recounted; Closed is what remains of each row's total. Older sections below keep

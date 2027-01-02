@@ -26,7 +26,7 @@
 The Open column was recounted on 2026-12-23. The other columns date from
 2026-04-27 and were not recounted; they do not add up with it.
 
-### Code check at 89061ee (2026-12-22), open rows again at 6835037 (2026-12-23)
+### Code check at 92b4deb (2026-12-22), open rows again at 6835037 (2026-12-23)
 
 This covers the entries listed as open in this ledger.
 
